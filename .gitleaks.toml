@@ -1,0 +1,19 @@
+# US-1206: secret scanning. Uses gitleaks' default rules, minus the obviously
+# fake values used by tests, the demo seed and documentation.
+title = "TillCloud gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test fixtures, demo data and examples"
+paths = [
+  '''app/test/.*''',
+  '''\.env\.example$''',
+  '''docs/.*\.md$''',
+]
+regexes = [
+  '''demo-client-secret''',
+  '''password123''',
+  '''admin12345''',
+]
