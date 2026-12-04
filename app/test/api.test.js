@@ -3180,8 +3180,9 @@ test('per-tenant health: requests and errors tagged with the business, latency, 
   assert.equal(grouped.last_request_id, 'req-b-2');
   assert.equal(d.registers.find((x) => x.queued_sales === 30).queued_sales, 30);
   // Requests are grouped by route pattern, not by id.
-  const ad = (await call(`/platform/health/${A.id}?minutes=15`, { token: admin })).data;
-  assert.ok(ad.routes.some((x) => x.route === 'GET /api/sales'), JSON.stringify(ad.routes.map((x) => x.route)));
+  const routesA = (await adminPool.query('SELECT DISTINCT route FROM tenant_request_metrics WHERE tenant_id = $1', [A.id])).rows.map((x) => x.route);
+  assert.ok(routesA.includes('GET /api/sales'), JSON.stringify(routesA));
+  assert.ok(!routesA.some((x) => /[0-9a-f]{8}-[0-9a-f]{4}-/.test(x)), 'no ids in route names');
   await adminPool.query('UPDATE registers SET queued_sales = 0 WHERE id = $1', [B.register]);
 });
 
@@ -3208,9 +3209,12 @@ test('zero downtime: readiness gates traffic; a stopping instance finishes in-fl
   await new Promise((r) => other.once('listening', r));
   const port = other.address().port;
   const payload = JSON.stringify({ email: 'nobody@example.test', password: 'x' });
-  let status = null;
-  const req = http.request({ port, method: 'POST', path: '/api/auth/login', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } },
-    (res) => { status = res.statusCode; res.resume(); });
+  let req;
+  const answered = new Promise((resolve) => {
+    req = http.request({ port, method: 'POST', path: '/api/auth/login', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } },
+      (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', (err) => resolve(err.code));
+  });
   req.write(payload.slice(0, 10)); // the body is still arriving
   await new Promise((r) => setTimeout(r, 100));
   assert.ok(lifecycle.inFlight >= 1);
@@ -3225,7 +3229,7 @@ test('zero downtime: readiness gates traffic; a stopping instance finishes in-fl
     req.end(payload.slice(10));
     await stopping;
     assert.equal(drained, true);
-    assert.equal(status, 401, 'the in-flight request was answered, not dropped');
+    assert.equal(await answered, 401, 'the in-flight request was answered, not dropped');
     await assert.rejects(fetch(`http://127.0.0.1:${port}/api/health`), 'no new connections after shutdown');
   } finally {
     lifecycle.draining = false;

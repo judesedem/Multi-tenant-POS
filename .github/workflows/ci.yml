@@ -54,7 +54,7 @@ jobs:
       - name: Scan history
         run: |
           docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.21.2 \
-            detect --source /repo --config /repo/.gitleaks.toml --redact --no-banner --exit-code 1
+            detect --source /repo --config /repo/.gitleaks.toml --redact --verbose --no-banner --exit-code 1
 
   test:
     name: Tests
