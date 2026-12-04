@@ -1,0 +1,492 @@
+// Loads demo tenants, staff, catalogs and ~30 days of trading history.
+//   npm run seed            -> seeds if the demo tenants are not there yet
+//   npm run seed -- --reset -> wipes ALL data first, then seeds
+// Every value here is fictional demo data.
+import bcrypt from 'bcryptjs';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { adminPool, withAdmin, closePools } from './db.js';
+import { migrate } from './migrate.js';
+import { provisionTenant } from './provision.js';
+import { computeBasket, settlePayments } from '../public/shared/calc.js';
+
+export const DEMO_PASSWORD = 'password123';
+const DAYS = 30;
+
+// Deterministic PRNG so every seed produces the same history.
+function rng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const TENANTS = [
+  {
+    slug: 'kofis-corner', business_name: "Kofi's Corner Shop", business_type: 'retail', currency: 'GHS', timezone: 'Africa/Accra',
+    address: '14 Oxford Street, Osu, Accra', phone: '+233 20 000 0001', tax_name: 'VAT', tax_rate: 15, tax_inclusive: false,
+    plan_code: 'starter', subscription_status: 'trialing', trial_days_left: 6, created_days_ago: 38,
+    owner: { name: 'Kofi Mensah', email: 'kofi@kofis-corner.test', pin: '1111' },
+    staff: [
+      { name: 'Abena Owusu', email: 'abena@kofis-corner.test', role: 'manager', pin: '2222' },
+      { name: 'Yaw Boateng', email: 'yaw@kofis-corner.test', role: 'cashier', pin: '3333' },
+      { name: 'Efua Asante', email: 'efua@books-and-tax.test', role: 'accountant' },
+    ],
+    stores: [{ name: 'Osu', registers: ['Till 1', 'Till 2'] }],
+    salesPerDay: [25, 45],
+    categories: ['Groceries', 'Drinks', 'Household', 'Personal care', 'Snacks'],
+    products: [
+      ['Groceries', 'Jasmine Rice 5kg', 'RICE-5KG', 18500, 14200],
+      ['Groceries', 'Vegetable Oil 1L', 'OIL-1L', 3800, 2900],
+      ['Groceries', 'Tomato Paste 400g', 'TOM-400', 1400, 950],
+      ['Groceries', 'Sugar 1kg', 'SUG-1KG', 1600, 1150],
+      ['Groceries', 'Spaghetti 500g', 'SPAG-500', 1200, 800],
+      ['Groceries', 'Sardines Tin', 'SARD-125', 1100, 750],
+      ['Groceries', 'Gari 2kg', 'GARI-2KG', 2400, 1700],
+      ['Drinks', 'Bottled Water 1.5L', 'WAT-1500', 600, 350],
+      ['Drinks', 'Malt Drink 330ml', 'MALT-330', 900, 600],
+      ['Drinks', 'Cola 500ml', 'COLA-500', 800, 520],
+      ['Drinks', 'Orange Juice 1L', 'OJ-1L', 2200, 1500],
+      ['Drinks', 'Evaporated Milk Tin', 'MILK-EVAP', 1300, 900],
+      ['Household', 'Laundry Soap Bar', 'SOAP-LAUN', 700, 450],
+      ['Household', 'Dish Liquid 750ml', 'DISH-750', 2100, 1450],
+      ['Household', 'Toilet Roll 4-pack', 'TP-4', 2600, 1800],
+      ['Household', 'Candles 6-pack', 'CAND-6', 1500, 900],
+      ['Personal care', 'Toothpaste 100ml', 'TPASTE-100', 1800, 1200],
+      ['Personal care', 'Body Lotion 400ml', 'LOT-400', 4500, 3100],
+      ['Personal care', 'Bath Soap', 'SOAP-BATH', 900, 600],
+      ['Snacks', 'Plantain Chips', 'CHIP-PLN', 500, 300],
+      ['Snacks', 'Groundnuts Pack', 'NUTS-PK', 700, 400],
+      ['Snacks', 'Biscuits', 'BISC-200', 600, 380],
+      ['Snacks', 'Chocolate Bar', 'CHOC-50', 1000, 650],
+    ],
+  },
+  {
+    slug: 'ama-cafe', business_name: "Ama's Café", business_type: 'cafe', currency: 'GHS', timezone: 'Africa/Accra',
+    address: '7 Ring Road, East Legon, Accra', phone: '+233 20 000 0002', tax_name: 'VAT (incl.)', tax_rate: 15, tax_inclusive: true,
+    plan_code: 'growth', subscription_status: 'active', created_days_ago: 120,
+    owner: { name: 'Ama Darko', email: 'ama@ama-cafe.test', pin: '1111' },
+    staff: [
+      { name: 'Kwame Adjei', email: 'kwame@ama-cafe.test', role: 'manager', pin: '2222' },
+      { name: 'Esi Quaye', email: 'esi@ama-cafe.test', role: 'cashier', pin: '3333' },
+      { name: 'Nana Ofori', email: 'nana@ama-cafe.test', role: 'cashier', pin: '4444' },
+      { name: 'Efua Asante', email: 'efua@books-and-tax.test', role: 'accountant' },
+    ],
+    stores: [{ name: 'East Legon', registers: ['Counter', 'Patio'] }, { name: 'Airport City', registers: ['Counter'] }],
+    salesPerDay: [40, 70],
+    categories: ['Coffee', 'Tea', 'Pastries', 'Cold drinks', 'Breakfast'],
+    products: [
+      ['Coffee', 'Latte', 'LAT', null, null, [['Small', 2800, 900], ['Medium', 3400, 1100], ['Large', 3900, 1300]]],
+      ['Coffee', 'Cappuccino', 'CAP', null, null, [['Small', 2800, 900], ['Medium', 3400, 1100], ['Large', 3900, 1300]]],
+      ['Coffee', 'Americano', 'AME', null, null, [['Small', 2200, 600], ['Large', 2900, 800]]],
+      ['Coffee', 'Espresso', 'ESP', 1800, 500],
+      ['Coffee', 'Mocha', 'MOC', 4200, 1500],
+      ['Tea', 'Lemongrass Tea', 'TEA-LEM', 1800, 400],
+      ['Tea', 'Hibiscus (Sobolo)', 'SOB', 2000, 500],
+      ['Tea', 'Chai Latte', 'CHAI', 3200, 1000],
+      ['Pastries', 'Croissant', 'CRO', 2200, 900],
+      ['Pastries', 'Chocolate Muffin', 'MUF-CHO', 2000, 800],
+      ['Pastries', 'Banana Bread Slice', 'BAN-BR', 1800, 600],
+      ['Pastries', 'Meat Pie', 'MPIE', 2500, 1100],
+      ['Cold drinks', 'Iced Latte', 'ICE-LAT', 3800, 1200],
+      ['Cold drinks', 'Fresh Pineapple Juice', 'JUI-PIN', 2600, 900],
+      ['Cold drinks', 'Mango Smoothie', 'SMO-MAN', 3500, 1300],
+      ['Cold drinks', 'Sparkling Water', 'SPK-WAT', 1500, 600],
+      ['Breakfast', 'Egg & Avocado Toast', 'BRK-AVO', 5500, 2200],
+      ['Breakfast', 'Waakye Bowl', 'BRK-WAA', 4800, 1900],
+      ['Breakfast', 'Pancake Stack', 'BRK-PAN', 4500, 1600],
+    ],
+  },
+  {
+    slug: 'healthplus', business_name: 'HealthPlus Pharmacy', business_type: 'pharmacy', currency: 'NGN', timezone: 'Africa/Lagos',
+    address: '22 Admiralty Way, Lekki, Lagos', phone: '+234 800 000 0003', tax_name: 'VAT', tax_rate: 7.5, tax_inclusive: false,
+    plan_code: 'growth', subscription_status: 'active', created_days_ago: 75,
+    extraTaxes: [{ name: 'Zero-rated (medicines)', rate: 0 }],
+    owner: { name: 'Chidi Okafor', email: 'chidi@healthplus.test', pin: '1111' },
+    staff: [
+      { name: 'Ngozi Eze', email: 'ngozi@healthplus.test', role: 'manager', pin: '2222' },
+      { name: 'Tunde Bello', email: 'tunde@healthplus.test', role: 'cashier', pin: '3333' },
+      { name: 'Aisha Musa', email: 'aisha@healthplus.test', role: 'readonly' },
+    ],
+    stores: [{ name: 'Lekki', registers: ['Front counter'] }, { name: 'Ikeja', registers: ['Counter 1'] }],
+    salesPerDay: [20, 35],
+    categories: ['Prescription', 'Over the counter', 'Vitamins', 'Personal care', 'Baby'],
+    products: [
+      ['Prescription', 'Amoxicillin 500mg x21', 'RX-AMOX', 350000, 210000, null, 'zero'],
+      ['Prescription', 'Metformin 500mg x28', 'RX-METF', 280000, 160000, null, 'zero'],
+      ['Prescription', 'Amlodipine 5mg x30', 'RX-AMLO', 320000, 190000, null, 'zero'],
+      ['Prescription', 'Artemether/Lumefantrine', 'RX-ACT', 450000, 270000, null, 'zero'],
+      ['Over the counter', 'Paracetamol 500mg x16', 'OTC-PARA', 80000, 45000, null, 'zero'],
+      ['Over the counter', 'Ibuprofen 200mg x24', 'OTC-IBU', 120000, 70000, null, 'zero'],
+      ['Over the counter', 'Oral Rehydration Salts', 'OTC-ORS', 50000, 25000, null, 'zero'],
+      ['Over the counter', 'Cough Syrup 100ml', 'OTC-COUGH', 180000, 105000],
+      ['Over the counter', 'Antacid Tablets', 'OTC-ANTA', 95000, 52000],
+      ['Vitamins', 'Vitamin C 1000mg x30', 'VIT-C', 250000, 140000],
+      ['Vitamins', 'Multivitamin x60', 'VIT-MULTI', 520000, 300000],
+      ['Vitamins', 'Zinc 50mg x30', 'VIT-ZINC', 180000, 95000],
+      ['Personal care', 'Hand Sanitizer 500ml', 'PC-SAN', 150000, 80000],
+      ['Personal care', 'Sunscreen SPF50', 'PC-SUN', 650000, 400000],
+      ['Personal care', 'Face Masks x50', 'PC-MASK', 300000, 160000],
+      ['Baby', 'Baby Diapers x40', 'BABY-DIA', 850000, 600000],
+      ['Baby', 'Baby Wipes x80', 'BABY-WIP', 220000, 140000],
+    ],
+  },
+  {
+    slug: 'bella-salon', business_name: 'Bella Hair Studio', business_type: 'salon', currency: 'USD', timezone: 'America/New_York',
+    address: '410 Atlantic Ave, Brooklyn, NY', phone: '+1 555 000 0004', tax_name: 'Sales tax', tax_rate: 8.875, tax_inclusive: false,
+    plan_code: 'starter', subscription_status: 'past_due', created_days_ago: 60, suspended: true,
+    owner: { name: 'Isabella Romero', email: 'bella@bella-salon.test', pin: '1111' },
+    staff: [{ name: 'Maya Chen', email: 'maya@bella-salon.test', role: 'cashier', pin: '3333' }],
+    stores: [{ name: 'Brooklyn', registers: ['Front desk'] }],
+    salesPerDay: [6, 12],
+    stopSalesDaysAgo: 12,
+    categories: ['Services', 'Products'],
+    products: [
+      ['Services', 'Haircut', 'SVC-CUT', 4500, 0],
+      ['Services', 'Blow-dry', 'SVC-BLOW', 3500, 0],
+      ['Services', 'Colour', 'SVC-COL', 12000, 2500],
+      ['Services', 'Braids', 'SVC-BRAID', 18000, 2000],
+      ['Products', 'Argan Oil Shampoo', 'PRD-SHAM', 2400, 1100],
+      ['Products', 'Leave-in Conditioner', 'PRD-COND', 2200, 1000],
+      ['Products', 'Edge Control', 'PRD-EDGE', 1200, 500],
+    ],
+  },
+];
+
+const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
+
+async function reset() {
+  await adminPool.query(`TRUNCATE audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+    sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
+}
+
+function pickWeighted(rand, items) {
+  // Earlier products in the list sell more (simple long tail).
+  const weights = items.map((_, i) => 1 / Math.sqrt(i + 1));
+  const total = weights.reduce((a, b) => a + b, 0);
+  let x = rand() * total;
+  for (let i = 0; i < items.length; i++) {
+    x -= weights[i];
+    if (x <= 0) return items[i];
+  }
+  return items[items.length - 1];
+}
+
+async function seedTenant(def, index) {
+  const rand = rng(1000 + index * 7919);
+  const passwordHash = await bcrypt.hash(DEMO_PASSWORD, 10);
+  const now = new Date();
+  const createdAt = new Date(now.getTime() - def.created_days_ago * 86_400_000);
+  const trialEnds = def.subscription_status === 'trialing'
+    ? new Date(now.getTime() + def.trial_days_left * 86_400_000)
+    : new Date(createdAt.getTime() + 14 * 86_400_000);
+
+  return withAdmin(async (client) => {
+    const base = await provisionTenant(client, {
+      ...def, owner_name: def.owner.name, email: def.owner.email, password: DEMO_PASSWORD, owner_pin: def.owner.pin,
+      store_name: def.stores[0].name, register_name: def.stores[0].registers[0], categories: def.categories,
+      trial_ends_at: trialEnds, created_at: createdAt,
+    });
+    const tid = base.tenant.id;
+    const q = (sql, params) => client.query(sql, params);
+
+    // Staff (a person can belong to several businesses, e.g. the accountant).
+    const members = [{ id: base.memberId, role: 'owner', name: def.owner.name }];
+    for (const s of def.staff) {
+      let user = (await q('SELECT id FROM users WHERE email = $1', [s.email])).rows[0];
+      if (!user) {
+        user = (await q('INSERT INTO users (email, password_hash, full_name) VALUES ($1, $2, $3) RETURNING id',
+          [s.email, passwordHash, s.name])).rows[0];
+      }
+      const m = (await q(`INSERT INTO memberships (tenant_id, user_id, role, pin_hash, created_at)
+                          VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+      [tid, user.id, s.role, s.pin ? await bcrypt.hash(s.pin, 10) : null, createdAt])).rows[0];
+      members.push({ id: m.id, role: s.role, name: s.name });
+    }
+    const sellers = members.filter((m) => ['owner', 'manager', 'cashier'].includes(m.role));
+    const cashiers = sellers.filter((m) => m.role !== 'owner');
+    const manager = members.find((m) => m.role === 'manager') || members[0];
+
+    // Stores and registers.
+    const registers = [];
+    for (const [si, s] of def.stores.entries()) {
+      const storeId = si === 0 ? base.storeId
+        : (await q('INSERT INTO stores (tenant_id, name, address) VALUES ($1, $2, $3) RETURNING id', [tid, s.name, def.address])).rows[0].id;
+      for (const [ri, name] of s.registers.entries()) {
+        const id = si === 0 && ri === 0 ? base.registerId
+          : (await q('INSERT INTO registers (tenant_id, store_id, name) VALUES ($1, $2, $3) RETURNING id', [tid, storeId, name])).rows[0].id;
+        registers.push({ id, storeId, name, busy: si === 0 ? 1 : 0.6 });
+      }
+    }
+
+    // Taxes.
+    const defaultTax = (await q('SELECT * FROM tax_rates WHERE id = $1', [base.taxRateId])).rows[0];
+    const taxes = { default: defaultTax };
+    for (const t of def.extraTaxes || []) {
+      taxes.zero = (await q('INSERT INTO tax_rates (tenant_id, name, rate, inclusive) VALUES ($1, $2, $3, $4) RETURNING *',
+        [tid, t.name, t.rate / 100, defaultTax.inclusive])).rows[0];
+    }
+
+    // Catalog (with variants for the café).
+    const cats = new Map((await q('SELECT id, name FROM categories WHERE tenant_id = $1', [tid])).rows.map((c) => [c.name, c.id]));
+    const sellable = [];
+    let barcode = 6001000000000 + index * 100000;
+    for (const [cat, name, sku, price, cost, variants, taxKey] of def.products) {
+      const tax = taxes[taxKey] || defaultTax;
+      if (variants) {
+        const parent = (await q(
+          `INSERT INTO products (tenant_id, category_id, tax_rate_id, name, sku, price_cents, cost_cents, active, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, false, $8) RETURNING id`,
+          [tid, cats.get(cat), tax.id, name, `${sku}-PARENT`, variants[0][1], variants[0][2], createdAt])).rows[0];
+        for (const [vName, vPrice, vCost] of variants) {
+          const p = (await q(
+            `INSERT INTO products (tenant_id, category_id, tax_rate_id, parent_id, name, variant_name, sku, barcode,
+                                   price_cents, cost_cents, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+            [tid, cats.get(cat), tax.id, parent.id, name, vName, `${sku}-${vName[0]}`, String(barcode++), vPrice, vCost, createdAt])).rows[0];
+          sellable.push({ ...p, category_name: cat, tax });
+        }
+      } else {
+        const p = (await q(
+          `INSERT INTO products (tenant_id, category_id, tax_rate_id, name, sku, barcode, price_cents, cost_cents, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+          [tid, cats.get(cat), tax.id, name, sku, String(barcode++), price, cost, createdAt])).rows[0];
+        sellable.push({ ...p, category_name: cat, tax });
+      }
+    }
+
+    // Trading history: one shift per register per day; today's shifts stay open.
+    let receiptSeq = 0;
+    const stats = { sales: 0, refunds: 0 };
+    const localMidnight = async (daysAgo) => (await q(
+      `SELECT ((now() AT TIME ZONE $1)::date - $2::int)::timestamp AT TIME ZONE $1 AS t`, [def.timezone, daysAgo])).rows[0].t;
+    const localNowMinutes = (await q(
+      `SELECT extract(hour FROM now() AT TIME ZONE $1) * 60 + extract(minute FROM now() AT TIME ZONE $1) AS m`,
+      [def.timezone])).rows[0].m;
+    const minutes = (d, m) => new Date(d.getTime() + m * 60_000);
+    const recentSales = [];
+
+    for (let daysAgo = DAYS; daysAgo >= 0; daysAgo--) {
+      if (def.stopSalesDaysAgo && daysAgo < def.stopSalesDaysAgo) break;
+      const midnight = await localMidnight(daysAgo);
+      const isToday = daysAgo === 0;
+      const openMin = 7 * 60 + 30;
+      const closeMin = isToday ? Math.min(21 * 60, localNowMinutes - 5) : 21 * 60;
+      if (closeMin <= openMin + 30) continue; // too early today for any trade
+      const weekend = [0, 6].includes(new Date(midnight.getTime() + 12 * 3_600_000).getUTCDay());
+
+      for (const reg of registers) {
+        const opener = cashiers.length ? cashiers[Math.floor(rand() * cashiers.length)] : members[0];
+        const float = def.currency === 'NGN' ? 2_000_000 : def.currency === 'USD' ? 15_000 : 20_000;
+        const shift = (await q(
+          `INSERT INTO shifts (tenant_id, register_id, opened_by, opening_float_cents, opened_at)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id`, [tid, reg.id, opener.id, float, minutes(midnight, openMin)])).rows[0];
+        let cashNet = 0;
+        let movementsOut = 0;
+
+        const [lo, hi] = def.salesPerDay;
+        const fullDay = Math.round((lo + rand() * (hi - lo)) * reg.busy * (weekend ? 1.25 : 1));
+        const n = Math.max(1, Math.round(fullDay * ((closeMin - openMin) / (21 * 60 - openMin))));
+        const times = Array.from({ length: n }, () => {
+          // Busier around lunch and after work.
+          const peak = rand() < 0.5 ? 12.5 * 60 : 17.5 * 60;
+          const t = rand() < 0.6 ? peak + (rand() - 0.5) * 180 : openMin + rand() * (closeMin - openMin);
+          return Math.min(closeMin, Math.max(openMin + 2, t));
+        }).sort((a, b) => a - b);
+
+        for (const t of times) {
+          const soldAt = minutes(midnight, t);
+          const seller = rand() < 0.85 ? opener : sellers[Math.floor(rand() * sellers.length)];
+          const count = 1 + Math.floor(rand() * rand() * 5);
+          const picked = new Map();
+          for (let i = 0; i < count; i++) {
+            const p = pickWeighted(rand, sellable);
+            picked.set(p.id, (picked.get(p.id) || 0) + 1 + (rand() < 0.15 ? 1 : 0));
+          }
+          const discountPct = rand() < 0.06 ? [5, 10, 15][Math.floor(rand() * 3)] : 0;
+          const lines = [...picked].map(([id, qty]) => {
+            const p = sellable.find((x) => x.id === id);
+            return {
+              product_id: p.id, name: p.variant_name ? `${p.name} (${p.variant_name})` : p.name, sku: p.sku,
+              category_name: p.category_name, qty, unit_price_cents: p.price_cents, unit_cost_cents: p.cost_cents,
+              tax_name: p.tax.name, tax_rate: Number(p.tax.rate), tax_inclusive: p.tax.inclusive,
+            };
+          });
+          const basket = computeBasket(lines, { basket_discount_pct: discountPct });
+          const r = rand();
+          const method = r < 0.5 ? 'cash' : r < 0.78 ? 'card' : def.currency === 'USD' ? 'card' : 'mobile_money';
+          let tendered = basket.total_cents;
+          if (method === 'cash') {
+            const note = def.currency === 'NGN' ? 100_000 : def.currency === 'USD' ? 500 : 1_000;
+            tendered = Math.ceil(basket.total_cents / note) * note;
+          }
+          const settled = settlePayments(basket.total_cents, [{ method, amount_cents: tendered }]);
+          receiptSeq++;
+          const approvedBy = discountPct > 10 && seller.role === 'cashier' ? manager.id : null;
+          const sale = (await q(
+            `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, receipt_no,
+                                idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, sold_at, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13) RETURNING id`,
+            [tid, reg.storeId, reg.id, shift.id, seller.id, approvedBy, `R${String(receiptSeq).padStart(6, '0')}`,
+              crypto.randomUUID(), basket.subtotal_cents, basket.discount_cents, basket.tax_cents, basket.total_cents, soldAt])).rows[0];
+          const lineIds = [];
+          for (const l of basket.lines) {
+            lineIds.push((await q(
+              `INSERT INTO sale_lines (tenant_id, sale_id, product_id, name, sku, category_name, qty, unit_price_cents,
+                                       unit_cost_cents, discount_cents, tax_name, tax_rate, tax_inclusive, tax_cents, total_cents)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
+              [tid, sale.id, l.product_id, l.name, l.sku, l.category_name, l.qty, l.unit_price_cents, l.unit_cost_cents,
+                l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents])).rows[0].id);
+          }
+          for (const p of settled.payments) {
+            await q(`INSERT INTO payments (tenant_id, sale_id, method, amount_cents, change_cents, reference)
+                     VALUES ($1,$2,$3,$4,$5,$6)`,
+            [tid, sale.id, p.method, p.amount_cents, p.change_cents,
+              p.method === 'cash' ? '' : `MOCK-${p.method === 'card' ? 'CARD' : 'MOMO'}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`]);
+            if (p.method === 'cash') cashNet += p.amount_cents - p.change_cents;
+          }
+          stats.sales++;
+          recentSales.push({ id: sale.id, at: soldAt });
+
+          // ~2% of sales get a partial refund a little later the same shift.
+          if (rand() < 0.02) {
+            const l = basket.lines[0];
+            const share = (c) => -Math.round(c / l.qty);
+            receiptSeq++;
+            const refundAt = minutes(soldAt, 20 + rand() * 60);
+            const refund = (await q(
+              `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, kind, original_sale_id,
+                                  receipt_no, idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, note,
+                                  sold_at, created_at)
+               VALUES ($1,$2,$3,$4,$5,$6,'refund',$7,$8,$9,$10,$11,$12,$13,$14,$15,$15) RETURNING id`,
+              [tid, reg.storeId, reg.id, shift.id, seller.id, manager.id, sale.id, `R${String(receiptSeq).padStart(6, '0')}`,
+                crypto.randomUUID(), -l.unit_price_cents, share(l.discount_cents), share(l.tax_cents), share(l.total_cents),
+                ['Damaged item', 'Customer changed mind', 'Wrong item'][Math.floor(rand() * 3)], refundAt])).rows[0];
+            await q(
+              `INSERT INTO sale_lines (tenant_id, sale_id, product_id, original_line_id, name, sku, category_name, qty,
+                                       unit_price_cents, unit_cost_cents, discount_cents, tax_name, tax_rate, tax_inclusive,
+                                       tax_cents, total_cents)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,-1,$8,$9,$10,$11,$12,$13,$14,$15)`,
+              [tid, refund.id, l.product_id, lineIds[0], l.name, l.sku, l.category_name, l.unit_price_cents, l.unit_cost_cents,
+                share(l.discount_cents), l.tax_name, l.tax_rate, l.tax_inclusive, share(l.tax_cents), share(l.total_cents)]);
+            await q(`INSERT INTO payments (tenant_id, sale_id, method, amount_cents, reference) VALUES ($1,$2,'cash',$3,$4)`,
+              [tid, refund.id, share(l.total_cents), 'REFUND']);
+            cashNet += share(l.total_cents);
+            await q(`INSERT INTO audit_log (tenant_id, member_id, actor_name, action, entity, entity_id, details, created_at)
+                     VALUES ($1,$2,$3,'sale.refunded','sale',$4,$5,$6)`,
+            [tid, seller.id, seller.name, sale.id, { refund_id: refund.id, total_cents: share(l.total_cents) }, refundAt]);
+            stats.refunds++;
+          }
+        }
+
+        // Occasional paid-out and a mid-day cash drop.
+        if (rand() < 0.3) {
+          const amt = Math.round(float * (0.1 + rand() * 0.3));
+          await q(`INSERT INTO cash_movements (tenant_id, shift_id, type, amount_cents, reason, created_by, approved_by, created_at)
+                   VALUES ($1,$2,'paid_out',$3,$4,$5,$6,$7)`,
+          [tid, shift.id, amt, ['Cleaning supplies', 'Delivery tip', 'Petty cash: water'][Math.floor(rand() * 3)],
+            opener.id, manager.id, minutes(midnight, openMin + 240)]);
+          movementsOut += amt;
+        }
+        if (cashNet > float * 3) {
+          const amt = Math.round(cashNet / 2);
+          await q(`INSERT INTO cash_movements (tenant_id, shift_id, type, amount_cents, reason, created_by, created_at)
+                   VALUES ($1,$2,'cash_drop',$3,'Mid-day safe drop',$4,$5)`, [tid, shift.id, amt, opener.id, minutes(midnight, 14 * 60)]);
+          movementsOut += amt;
+        }
+
+        if (!isToday) {
+          const expected = float + cashNet - movementsOut;
+          const variance = rand() < 0.8 ? 0 : Math.round((rand() - 0.6) * float * 0.05);
+          await q(`UPDATE shifts SET closed_at = $1, closed_by = $2, expected_cash_cents = $3, counted_cash_cents = $4 WHERE id = $5`,
+            [minutes(midnight, 21 * 60 + 10), opener.id, expected, expected + variance, shift.id]);
+        }
+      }
+    }
+    await q('UPDATE tenants SET receipt_seq = $1 WHERE id = $2', [receiptSeq, tid]);
+
+    if (def.subscription_status === 'active' || def.subscription_status === 'past_due') {
+      const plan = (await q('SELECT * FROM plans WHERE code = $1', [def.plan_code])).rows[0];
+      for (let m = Math.floor(def.created_days_ago / 30); m >= 0; m--) {
+        const start = new Date(trialEnds.getTime() + (Math.floor(def.created_days_ago / 30) - m) * 30 * 86_400_000);
+        if (start > now) break;
+        const failed = def.subscription_status === 'past_due' && m === 0;
+        await q(`INSERT INTO subscription_invoices (tenant_id, plan_code, amount_cents, status, period_start, period_end, reference, created_at)
+                 VALUES ($1, $2, $3, $4, $5::date, $5::date + interval '1 month', $6, $5)`,
+        [tid, plan.code, plan.price_cents, failed ? 'failed' : 'paid', start, `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`]);
+      }
+    }
+    if (def.suspended) {
+      await q("UPDATE tenants SET status = 'suspended' WHERE id = $1", [tid]);
+      await q(`INSERT INTO audit_log (tenant_id, actor_name, action, entity, entity_id, details)
+               VALUES ($1, 'Platform: Platform Admin', 'tenant.suspended', 'tenant', $3, $2)`,
+      [tid, { reason: 'Subscription unpaid after dunning' }, String(tid)]);
+    }
+
+    // A few illustrative audit entries.
+    const last = recentSales.at(-1);
+    if (last) {
+      await q(`INSERT INTO audit_log (tenant_id, member_id, actor_name, action, entity, entity_id, details, created_at)
+               VALUES ($1, $2, $3, 'product.price_changed', 'product', $4, $5, $6)`,
+      [tid, manager.id, manager.name, sellable[0].id,
+        { price_cents: { from: Math.round(sellable[0].price_cents * 0.9), to: sellable[0].price_cents } },
+        new Date(now.getTime() - 3 * 86_400_000)]);
+      await q(`INSERT INTO audit_log (tenant_id, member_id, actor_name, action, entity, entity_id, details, created_at)
+               VALUES ($1, $2, $3, 'basket.voided', 'register', $4, $5, $6)`,
+      [tid, cashiers[0]?.id || members[0].id, cashiers[0]?.name || members[0].name, registers[0].id,
+        { reason: 'Customer left', total_cents: sellable[1].price_cents * 2 }, new Date(now.getTime() - 86_400_000)]);
+    }
+
+    return { slug: def.slug, ...stats, products: sellable.length, registers: registers.length, staff: members.length };
+  });
+}
+
+export async function seed({ resetFirst = false } = {}) {
+  await migrate();
+  if (resetFirst) {
+    console.log('[seed] wiping existing data');
+    await reset();
+  } else {
+    const existing = (await adminPool.query('SELECT slug FROM tenants WHERE slug = ANY($1)', [TENANTS.map((t) => t.slug)])).rows;
+    if (existing.length) {
+      console.log(`[seed] demo tenants already exist (${existing.map((r) => r.slug).join(', ')}). Use --reset to reload.`);
+      return;
+    }
+  }
+  await adminPool.query(
+    `INSERT INTO users (email, password_hash, full_name, is_platform_admin) VALUES ($1, $2, $3, true)
+     ON CONFLICT (email) DO UPDATE SET is_platform_admin = true`,
+    [PLATFORM_ADMIN.email, await bcrypt.hash(PLATFORM_ADMIN.password, 10), PLATFORM_ADMIN.name]);
+
+  for (const [i, def] of TENANTS.entries()) {
+    const started = Date.now();
+    const r = await seedTenant(def, i);
+    console.log(`[seed] ${r.slug}: ${r.sales} sales, ${r.refunds} refunds, ${r.products} products, ` +
+      `${r.registers} registers, ${r.staff} staff (${((Date.now() - started) / 1000).toFixed(1)}s)`);
+  }
+
+  console.log(`
+Demo logins (password for every staff account: ${DEMO_PASSWORD})
+  Platform admin ... ${PLATFORM_ADMIN.email} / ${PLATFORM_ADMIN.password}
+  kofis-corner ..... kofi@kofis-corner.test (owner)  abena@ (manager)  yaw@ (cashier)
+  ama-cafe ......... ama@ama-cafe.test (owner)  kwame@ (manager)  esi@ / nana@ (cashiers)
+  healthplus ....... chidi@healthplus.test (owner)  ngozi@ (manager)  tunde@ (cashier)
+  bella-salon ...... bella@bella-salon.test (tenant is SUSPENDED, login is refused)
+  Two businesses ... efua@books-and-tax.test (accountant at kofis-corner and ama-cafe)
+Till PINs: owner 1111, manager 2222, cashier 3333 (ama-cafe also has 4444)`);
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+  seed({ resetFirst: process.argv.includes('--reset') })
+    .then(() => closePools())
+    .catch(async (err) => {
+      console.error('[seed] failed:', err);
+      await closePools().catch(() => {});
+      process.exit(1);
+    });
+}

@@ -1,0 +1,114 @@
+// Sales history, receipts and refunds (US-405, US-407).
+import { api, failedSales } from '../api.js';
+import { can, currentRegister } from '../state.js';
+import {
+  esc, money, fmtDateTime, localToday, modal, receiptHtml, printReceipt, toast, errorToast, withApproval, statusBadge,
+  formValues,
+} from '../ui.js';
+
+export async function render(root) {
+  const failed = failedSales();
+  root.innerHTML = `
+    <div class="row between"><h1>Sales</h1></div>
+    ${failed.length ? `<div class="banner warn" style="margin-bottom:1rem">${failed.length} offline sale(s) were rejected when syncing
+      (${esc(failed[0].error)}). They are kept on this device for review.</div>` : ''}
+    <form class="row" data-filter style="margin-bottom:1rem">
+      <label class="field"><span>From</span><input type="date" name="from" value="${localToday(-6)}"></label>
+      <label class="field"><span>To</span><input type="date" name="to" value="${localToday()}"></label>
+      <label class="field"><span>Type</span><select name="kind"><option value="">All</option><option value="sale">Sales</option><option value="refund">Refunds</option></select></label>
+      <label class="field grow"><span>Receipt number</span><input type="search" name="q" placeholder="R000123"></label>
+      <button class="btn primary" style="align-self:flex-end">Show</button>
+    </form>
+    <div data-list></div>`;
+
+  const form = root.querySelector('[data-filter]');
+  async function load() {
+    const v = formValues(form);
+    const qs = new URLSearchParams(Object.entries(v).filter(([, x]) => x)).toString();
+    const list = root.querySelector('[data-list]');
+    list.innerHTML = '<div class="empty">Loading…</div>';
+    const rows = await api(`/sales?${qs}`);
+    const total = rows.reduce((s, r) => s + r.total_cents, 0);
+    list.innerHTML = rows.length ? `
+      <p class="muted small">${rows.length} transaction(s)${rows.length === 500 ? ' (showing the latest 500)' : ''} · net ${money(total)}</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Receipt</th><th>Time</th><th>Store / register</th><th>Cashier</th><th>Paid by</th><th class="num">Total</th></tr></thead>
+        <tbody>${rows.map((r) => `
+          <tr class="clickable" data-id="${r.id}">
+            <td><b>${esc(r.receipt_no)}</b> ${r.kind === 'refund' ? statusBadge('refund', 'warn') : ''}${r.has_refund ? statusBadge('refunded', '') : ''}${r.offline ? statusBadge('offline', 'brand') : ''}</td>
+            <td>${esc(fmtDateTime(r.sold_at))}</td>
+            <td>${esc(r.store_name)} · ${esc(r.register_name)}</td>
+            <td>${esc(r.cashier_name)}</td>
+            <td>${esc((r.methods || '').replace('mobile_money', 'mobile money'))}</td>
+            <td class="num">${money(r.total_cents)}</td>
+          </tr>`).join('')}</tbody></table></div>` : '<div class="card empty">No sales in this period.</div>';
+  }
+  form.addEventListener('submit', (e) => { e.preventDefault(); load().catch(errorToast); });
+  root.querySelector('[data-list]').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-id]');
+    if (row) openSale(row.dataset.id, load);
+  });
+  await load();
+}
+
+async function openSale(id, reload) {
+  let sale;
+  try { sale = await api(`/sales/${id}`); } catch (err) { return errorToast(err); }
+  const refundable = sale.kind === 'sale' && sale.lines.some((l) => l.qty > l.refunded_qty) && can('pos.sell');
+  modal({
+    title: `${sale.kind === 'refund' ? 'Refund' : 'Sale'} ${sale.receipt_no}`,
+    body: `${receiptHtml(sale)}
+      ${sale.refunds?.length ? `<p class="muted small" style="margin-top:1rem">Refunds: ${sale.refunds.map((r) => `${esc(r.receipt_no)} (${money(r.total_cents)})`).join(', ')}</p>` : ''}`,
+    foot: `<button class="btn" data-print>Print</button>${refundable ? '<button class="btn danger" data-refund>Refund items</button>' : ''}<button class="btn primary" data-close>Close</button>`,
+    onOpen: (el, close) => {
+      el.querySelector('[data-print]').addEventListener('click', () => printReceipt(sale));
+      el.querySelector('[data-refund]')?.addEventListener('click', () => { close(); refund(sale, reload); });
+    },
+  });
+}
+
+function refund(sale, reload) {
+  const register = currentRegister();
+  if (!register) return toast('Choose a register on the Sell screen first', 'error');
+  modal({
+    title: `Refund from ${sale.receipt_no}`,
+    wide: true,
+    body: `<form data-f class="stack">
+      <div class="table-wrap"><table>
+        <thead><tr><th>Item</th><th class="num">Sold</th><th class="num">Already refunded</th><th class="num">Paid per item</th><th>Refund qty</th></tr></thead>
+        <tbody>${sale.lines.map((l) => {
+          const left = l.qty - l.refunded_qty;
+          return `<tr><td>${esc(l.name)}</td><td class="num">${l.qty}</td><td class="num">${l.refunded_qty}</td>
+            <td class="num">${money(Math.round(l.total_cents / l.qty))}</td>
+            <td><input type="number" min="0" max="${left}" value="0" data-line="${l.id}" ${left ? '' : 'disabled'} style="max-width:90px"></td></tr>`;
+        }).join('')}</tbody></table></div>
+      <div class="form-grid">
+        <label class="field"><span>Refund to</span><select name="method">
+          <option value="cash">Cash</option><option value="card">Card</option><option value="mobile_money">Mobile money</option><option value="other">Other</option></select></label>
+        <label class="field"><span>Reason</span><select name="reason">
+          <option>Damaged item</option><option>Customer changed mind</option><option>Wrong item</option><option>Expired</option><option>Other</option></select></label>
+      </div>
+      <p class="muted small">Refunds are taken from register ${esc(register.name)}. Cashiers need a manager PIN.</p></form>`,
+    foot: '<button class="btn" data-close>Cancel</button><button class="btn danger solid" data-go>Refund</button>',
+    onOpen: (el, close) => el.querySelector('[data-go]').addEventListener('click', async () => {
+      const f = el.querySelector('[data-f]');
+      const lines = [...f.querySelectorAll('[data-line]')].map((i) => ({ line_id: i.dataset.line, qty: Number(i.value) || 0 }))
+        .filter((l) => l.qty > 0);
+      if (!lines.length) return toast('Enter a quantity to refund', 'error');
+      const body = { register_id: register.id, lines, method: f.method.value, reason: f.reason.value, idempotency_key: crypto.randomUUID() };
+      try {
+        const r = await withApproval((pin) => api(`/sales/${sale.id}/refund`, { method: 'POST', body: { ...body, approval_pin: pin } }), 'this refund');
+        close();
+        toast(`Refunded ${money(Math.abs(r.total_cents))}`, 'ok');
+        modal({
+          title: `Refund ${r.receipt_no}`, body: receiptHtml(r),
+          foot: '<button class="btn" data-print>Print</button><button class="btn primary" data-close>Done</button>',
+          onOpen: (m) => m.querySelector('[data-print]').addEventListener('click', () => printReceipt(r)),
+        });
+        reload();
+      } catch (err) {
+        if (err.message !== 'Approval cancelled') errorToast(err);
+      }
+    }),
+  });
+}

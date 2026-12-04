@@ -1,0 +1,43 @@
+name: tillcloud
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-pos}
+      POSTGRES_USER: ${DB_OWNER_USER:-pos_owner}
+      POSTGRES_PASSWORD: ${DB_OWNER_PASSWORD:?Run ./build.sh to create .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    # Not published to the host by default (port 5432 is often already in use).
+    # Use `./build.sh psql` to open a shell, or uncomment to expose on 5433.
+    # ports:
+    #   - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: ./app
+    image: tillcloud-pos:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: 8080
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: ${DB_NAME:-pos}
+      DB_OWNER_USER: ${DB_OWNER_USER:-pos_owner}
+      DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD:?Run ./build.sh to create .env}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Run ./build.sh to create .env}
+      JWT_SECRET: ${JWT_SECRET:?Run ./build.sh to create .env}
+    ports:
+      - "${APP_PORT:-8080}:8080"
+
+volumes:
+  db-data:

@@ -1,0 +1,312 @@
+import { Router } from 'express';
+import crypto from 'node:crypto';
+import { requirePermission, resolveApproval } from '../auth.js';
+import { HttpError, audit, badRequest, conflict, int, notFound, str, tx, uuid, date } from '../http.js';
+import { DISCOUNT_LIMIT_PCT, can } from '../permissions.js';
+import { computeBasket, settlePayments } from '../../public/shared/calc.js';
+
+const router = Router();
+const METHODS = ['cash', 'card', 'mobile_money', 'other'];
+
+async function nextReceiptNo(client) {
+  const { receipt_seq: seq } = (await client.query('UPDATE tenants SET receipt_seq = receipt_seq + 1 RETURNING receipt_seq')).rows[0];
+  return `R${String(seq).padStart(6, '0')}`;
+}
+
+async function openShift(client, registerId) {
+  return (await client.query('SELECT * FROM shifts WHERE register_id = $1 AND closed_at IS NULL', [registerId])).rows[0];
+}
+
+/**
+ * Mock card / mobile-money gateway. A real build calls the provider here (or
+ * confirms a payment the terminal already captured) and fails the sale if the
+ * payment is declined (US-502, US-503).
+ */
+function authorizeExternalPayment(p) {
+  if (p.method === 'card' || p.method === 'mobile_money') {
+    if (String(p.reference || '').toUpperCase() === 'DECLINE') {
+      throw new HttpError(402, `${p.method === 'card' ? 'Card' : 'Mobile money'} payment was declined`);
+    }
+    return p.reference || `MOCK-${p.method === 'card' ? 'CARD' : 'MOMO'}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  }
+  return p.reference || '';
+}
+
+// ---------------------------------------------------------------- create sale (US-401..407, US-501, US-902)
+
+router.post('/', requirePermission('pos.sell'), async (req, res) => {
+  const b = req.body || {};
+  const key = str(b.idempotency_key, { field: 'idempotency_key', required: true, max: 80 });
+  const registerId = uuid(b.register_id, 'register_id');
+  if (!Array.isArray(b.lines) || b.lines.length === 0) throw badRequest('The basket is empty');
+  if (b.lines.length > 500) throw badRequest('Too many lines in one sale');
+  if (!Array.isArray(b.payments) || b.payments.length === 0) throw badRequest('Add a payment');
+  if (!req.auth.subscriptionOk) {
+    throw new HttpError(402, 'Your free trial has ended. Choose a plan in Settings to keep selling.');
+  }
+
+  // Offline sales carry the time they were rung up on the till.
+  let soldAt = new Date();
+  if (b.sold_at) {
+    const t = new Date(b.sold_at);
+    if (Number.isNaN(t.getTime())) throw badRequest('sold_at is not a valid time');
+    if (t < Date.now() + 5 * 60_000 && t > Date.now() - 7 * 86_400_000) soldAt = t;
+  }
+
+  const result = await tx(req, async (client) => {
+    // US-902: replays of the same sale (offline sync retries) return the original.
+    const existing = (await client.query('SELECT id FROM sales WHERE idempotency_key = $1', [key])).rows[0];
+    if (existing) return { id: existing.id, replayed: true };
+
+    const register = (await client.query('SELECT * FROM registers WHERE id = $1 AND active', [registerId])).rows[0];
+    if (!register) throw notFound('Register not found');
+    const shift = await openShift(client, registerId);
+    if (!shift) throw conflict('Open a shift on this register before selling');
+
+    const ids = b.lines.map((l) => uuid(l.product_id, 'product_id'));
+    const products = new Map((await client.query(
+      `SELECT p.*, c.name AS category_name, t.name AS tax_name, t.rate AS tax_rate, t.inclusive AS tax_inclusive
+         FROM products p LEFT JOIN categories c ON c.id = p.category_id LEFT JOIN tax_rates t ON t.id = p.tax_rate_id
+        WHERE p.id = ANY($1::uuid[])`, [ids])).rows.map((p) => [p.id, p]));
+
+    const lines = b.lines.map((l) => {
+      const p = products.get(l.product_id);
+      if (!p) throw badRequest('A product in the basket no longer exists');
+      const qty = int(l.qty, { field: 'Quantity', min: 1, max: 100000 });
+      return {
+        product_id: p.id,
+        name: p.variant_name ? `${p.name} (${p.variant_name})` : p.name,
+        sku: p.sku,
+        category_name: p.category_name || '',
+        qty,
+        unit_price_cents: p.price_cents,
+        unit_cost_cents: p.cost_cents,
+        discount_pct: Number(l.discount_pct) || 0,
+        tax_name: p.tax_name || '',
+        tax_rate: Number(p.tax_rate) || 0,
+        tax_inclusive: Boolean(p.tax_inclusive),
+      };
+    });
+
+    const basket = computeBasket(lines, { basket_discount_pct: Number(b.basket_discount_pct) || 0 });
+
+    // US-403 / US-205: discounts above the role's limit need a manager's PIN.
+    let approvedBy = null;
+    if (basket.max_discount_pct > (DISCOUNT_LIMIT_PCT[req.auth.role] ?? 0) + 1e-9) {
+      approvedBy = await resolveApproval(client, req, b.approval_pin, `give a ${basket.max_discount_pct.toFixed(0)}% discount`);
+    }
+
+    for (const p of b.payments) {
+      if (!METHODS.includes(p.method)) throw badRequest(`Unknown payment method ${p.method}`);
+      int(p.amount_cents, { field: 'Payment amount', min: 1, max: 1_000_000_000 });
+    }
+    const settled = settlePayments(basket.total_cents, b.payments);
+    if (settled.overpaid_non_cash) throw badRequest('Card and mobile money payments cannot exceed the amount due');
+    if (settled.balance_cents > 0) throw badRequest('Payments do not cover the total', { balance_cents: settled.balance_cents });
+
+    const receiptNo = await nextReceiptNo(client);
+    const sale = (await client.query(
+      `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, kind, receipt_no,
+                          idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, customer_email,
+                          note, offline, sold_at)
+       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'sale', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+       RETURNING id`,
+      [register.store_id, registerId, shift.id, req.auth.memberId, approvedBy, receiptNo, key, basket.subtotal_cents,
+        basket.discount_cents, basket.tax_cents, basket.total_cents, str(b.customer_email, { field: 'Email', max: 200 }) || null,
+        str(b.note, { field: 'Note', max: 300 }), Boolean(b.offline), soldAt],
+    )).rows[0];
+
+    for (const l of basket.lines) {
+      await client.query(
+        `INSERT INTO sale_lines (tenant_id, sale_id, product_id, name, sku, category_name, qty, unit_price_cents,
+                                 unit_cost_cents, discount_cents, tax_name, tax_rate, tax_inclusive, tax_cents, total_cents)
+         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+        [sale.id, l.product_id, l.name, l.sku, l.category_name, l.qty, l.unit_price_cents, l.unit_cost_cents,
+          l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents]);
+    }
+    for (const p of settled.payments) {
+      await client.query(
+        `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, change_cents, reference)
+         VALUES (current_tenant_id(), $1, $2, $3, $4, $5)`,
+        [sale.id, p.method, p.amount_cents, p.change_cents, authorizeExternalPayment(p)]);
+    }
+    if (approvedBy && approvedBy !== req.auth.memberId) {
+      await audit(client, req, 'sale.discount_approved', 'sale', sale.id, { approved_by: approvedBy, pct: basket.max_discount_pct });
+    }
+    if (b.customer_email) {
+      // Stand-in for the email provider (US-407).
+      await audit(client, req, 'receipt.emailed', 'sale', sale.id, { to: b.customer_email });
+    }
+    return { id: sale.id, replayed: false };
+  });
+
+  const sale = await tx(req, (client) => loadSale(client, result.id));
+  res.status(result.replayed ? 200 : 201).json({ ...sale, replayed: result.replayed });
+});
+
+async function loadSale(client, id) {
+  const sale = (await client.query(
+    `SELECT s.*, st.name AS store_name, r.name AS register_name, u.full_name AS cashier_name
+       FROM sales s
+       JOIN stores st ON st.id = s.store_id
+       JOIN registers r ON r.id = s.register_id
+       JOIN memberships m ON m.id = s.cashier_id
+       JOIN users u ON u.id = m.user_id
+      WHERE s.id = $1`, [id])).rows[0];
+  if (!sale) throw notFound('Sale not found');
+  sale.lines = (await client.query('SELECT * FROM sale_lines WHERE sale_id = $1 ORDER BY ctid', [id])).rows;
+  sale.payments = (await client.query('SELECT * FROM payments WHERE sale_id = $1', [id])).rows;
+  sale.refunds = (await client.query(
+    'SELECT id, receipt_no, total_cents, sold_at FROM sales WHERE original_sale_id = $1 ORDER BY sold_at', [id])).rows;
+  if (sale.kind === 'sale') {
+    const refunded = (await client.query(
+      `SELECT rl.original_line_id, -sum(rl.qty)::int AS qty
+         FROM sale_lines rl JOIN sales r ON r.id = rl.sale_id
+        WHERE r.original_sale_id = $1 GROUP BY rl.original_line_id`, [id])).rows;
+    const map = new Map(refunded.map((r) => [r.original_line_id, r.qty]));
+    for (const l of sale.lines) l.refunded_qty = map.get(l.id) || 0;
+  }
+  return sale;
+}
+
+// ---------------------------------------------------------------- list & detail
+
+router.get('/', requirePermission('sales.view'), async (req, res) => {
+  const today = new Date().toISOString().slice(0, 10);
+  const from = date(req.query.from, null);
+  const to = date(req.query.to, today);
+  const q = req.query.q ? `%${String(req.query.q).toUpperCase()}%` : null;
+  const rows = await tx(req, async (c) => (await c.query(
+    `SELECT s.id, s.kind, s.receipt_no, s.total_cents, s.discount_cents, s.tax_cents, s.sold_at, s.offline,
+            st.name AS store_name, r.name AS register_name, u.full_name AS cashier_name,
+            (SELECT string_agg(DISTINCT p.method, ', ') FROM payments p WHERE p.sale_id = s.id) AS methods,
+            EXISTS (SELECT 1 FROM sales x WHERE x.original_sale_id = s.id) AS has_refund
+       FROM sales s
+       JOIN stores st ON st.id = s.store_id
+       JOIN registers r ON r.id = s.register_id
+       JOIN memberships m ON m.id = s.cashier_id
+       JOIN users u ON u.id = m.user_id
+       CROSS JOIN (SELECT timezone FROM tenants) t
+      WHERE ($1::date IS NULL OR (s.sold_at AT TIME ZONE t.timezone)::date >= $1::date)
+        AND (s.sold_at AT TIME ZONE t.timezone)::date <= $2::date
+        AND ($3::text IS NULL OR s.receipt_no LIKE $3)
+        AND ($4::text IS NULL OR s.kind = $4)
+      ORDER BY s.sold_at DESC LIMIT 500`,
+    [from, to, q, ['sale', 'refund'].includes(req.query.kind) ? req.query.kind : null])).rows);
+  res.json(rows);
+});
+
+router.get('/:id', requirePermission('sales.view'), async (req, res) => {
+  const id = uuid(req.params.id);
+  res.json(await tx(req, (c) => loadSale(c, id)));
+});
+
+// ---------------------------------------------------------------- refunds (US-405)
+
+router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const b = req.body || {};
+  const registerId = uuid(b.register_id, 'register_id');
+  const method = METHODS.includes(b.method) ? b.method : 'cash';
+  const reason = str(b.reason, { field: 'Reason', required: true, max: 200 });
+  if (!Array.isArray(b.lines) || !b.lines.length) throw badRequest('Choose at least one item to refund');
+
+  const refundId = await tx(req, async (client) => {
+    const original = await loadSale(client, id);
+    if (original.kind !== 'sale') throw badRequest('Only sales can be refunded');
+    const register = (await client.query('SELECT * FROM registers WHERE id = $1', [registerId])).rows[0];
+    if (!register) throw notFound('Register not found');
+    const shift = await openShift(client, registerId);
+    if (!shift) throw conflict('Open a shift on this register before refunding');
+
+    // Refunds always need someone with refund + approve rights (US-205).
+    const approvedBy = can(req.auth.role, 'sales.refund')
+      ? req.auth.memberId
+      : await resolveApproval(client, req, b.approval_pin, 'refund a sale');
+
+    const refundLines = [];
+    for (const rl of b.lines) {
+      const line = original.lines.find((l) => l.id === rl.line_id);
+      if (!line) throw badRequest('A refund line does not belong to this sale');
+      const qty = int(rl.qty, { field: 'Refund quantity', min: 1, max: 100000 });
+      const remaining = line.qty - line.refunded_qty;
+      if (qty > remaining) throw badRequest(`Only ${remaining} of "${line.name}" can still be refunded`);
+      // Refund the exact share of what the customer paid, including discounts and tax.
+      const share = (cents) => -Math.round((cents * qty) / line.qty);
+      refundLines.push({ ...line, original_line_id: line.id, qty: -qty, discount_cents: share(line.discount_cents),
+        tax_cents: share(line.tax_cents), total_cents: share(line.total_cents) });
+    }
+    const total = refundLines.reduce((s, l) => s + l.total_cents, 0);
+    const tax = refundLines.reduce((s, l) => s + l.tax_cents, 0);
+    const discount = refundLines.reduce((s, l) => s + l.discount_cents, 0);
+    const subtotal = refundLines.reduce((s, l) => s + l.qty * l.unit_price_cents, 0);
+
+    const receiptNo = await nextReceiptNo(client);
+    const refund = (await client.query(
+      `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, kind, original_sale_id,
+                          receipt_no, idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, note)
+       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'refund', $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
+      [register.store_id, registerId, shift.id, req.auth.memberId, approvedBy, id, receiptNo,
+        b.idempotency_key || crypto.randomUUID(), subtotal, discount, tax, total, reason])).rows[0];
+    for (const l of refundLines) {
+      await client.query(
+        `INSERT INTO sale_lines (tenant_id, sale_id, product_id, original_line_id, name, sku, category_name, qty,
+                                 unit_price_cents, unit_cost_cents, discount_cents, tax_name, tax_rate, tax_inclusive,
+                                 tax_cents, total_cents)
+         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+        [refund.id, l.product_id, l.original_line_id, l.name, l.sku, l.category_name, l.qty, l.unit_price_cents,
+          l.unit_cost_cents, l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents]);
+    }
+    await client.query(
+      `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, reference)
+       VALUES (current_tenant_id(), $1, $2, $3, $4)`, [refund.id, method, total, `REFUND ${original.receipt_no}`]);
+    await audit(client, req, 'sale.refunded', 'sale', id,
+      { refund_id: refund.id, receipt_no: receiptNo, total_cents: total, reason, approved_by: approvedBy });
+    return refund.id;
+  });
+  res.status(201).json(await tx(req, (c) => loadSale(c, refundId)));
+});
+
+// ---------------------------------------------------------------- voids (US-406)
+
+// A basket that is abandoned before payment is never saved as a sale, but the
+// void is logged so managers can spot patterns.
+router.post('/void', requirePermission('pos.sell'), async (req, res) => {
+  const b = req.body || {};
+  await tx(req, (client) => audit(client, req, 'basket.voided', 'register', b.register_id || '', {
+    reason: str(b.reason, { field: 'Reason', max: 200 }) || 'not given',
+    lines: Array.isArray(b.lines) ? b.lines.slice(0, 100) : [],
+    total_cents: Number(b.total_cents) || 0,
+  }));
+  res.status(204).end();
+});
+
+// ---------------------------------------------------------------- held baskets (US-404)
+
+router.get('/held/list', requirePermission('pos.sell'), async (req, res) => {
+  const registerId = uuid(req.query.register_id, 'register_id');
+  res.json(await tx(req, async (c) => (await c.query(
+    `SELECT h.*, u.full_name AS cashier_name FROM held_baskets h
+       JOIN memberships m ON m.id = h.cashier_id JOIN users u ON u.id = m.user_id
+      WHERE h.register_id = $1 ORDER BY h.created_at`, [registerId])).rows));
+});
+
+router.post('/held', requirePermission('pos.sell'), async (req, res) => {
+  const registerId = uuid(req.body?.register_id, 'register_id');
+  const label = str(req.body?.label, { field: 'Label', max: 60 }) || `Basket ${new Date().toLocaleTimeString()}`;
+  if (!req.body?.payload || typeof req.body.payload !== 'object') throw badRequest('Nothing to hold');
+  const row = await tx(req, async (c) => (await c.query(
+    `INSERT INTO held_baskets (tenant_id, register_id, cashier_id, label, payload)
+     VALUES (current_tenant_id(), $1, $2, $3, $4) RETURNING *`,
+    [registerId, req.auth.memberId, label, req.body.payload])).rows[0]);
+  res.status(201).json(row);
+});
+
+router.delete('/held/:id', requirePermission('pos.sell'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const row = await tx(req, async (c) => (await c.query('DELETE FROM held_baskets WHERE id = $1 RETURNING *', [id])).rows[0]);
+  if (!row) throw notFound('Held basket not found (someone may have recalled it)');
+  res.json(row);
+});
+
+export default router;

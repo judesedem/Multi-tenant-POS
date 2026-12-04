@@ -1,0 +1,157 @@
+import { Router } from 'express';
+import { requirePermission } from '../auth.js';
+import { badRequest, date, tx, uuid } from '../http.js';
+
+const router = Router();
+router.use(requirePermission('reports.view'));
+
+// Filters shared by all reports: tenant-local date range and optional store.
+function filters(req) {
+  const today = new Date().toISOString().slice(0, 10);
+  const from = date(req.query.from, new Date(Date.now() - 29 * 86_400_000).toISOString().slice(0, 10));
+  const to = date(req.query.to, today);
+  if (from > to) throw badRequest('"From" must be on or before "to"');
+  const storeId = req.query.store_id ? uuid(req.query.store_id, 'store_id') : null;
+  return { from, to, storeId };
+}
+
+const LOCAL = '(s.sold_at AT TIME ZONE t.timezone)';
+const RANGE = `${LOCAL}::date BETWEEN $1::date AND $2::date AND ($3::uuid IS NULL OR s.store_id = $3)`;
+
+// US-801: today at a glance, plus the last 30 days for context.
+router.get('/dashboard', async (req, res) => {
+  const storeId = req.query.store_id ? uuid(req.query.store_id, 'store_id') : null;
+  const out = await tx(req, async (c) => {
+    const today = (await c.query(
+      `SELECT coalesce(sum(s.total_cents), 0)::int AS net_sales_cents,
+              count(*) FILTER (WHERE s.kind = 'sale')::int AS transactions,
+              coalesce(sum(s.total_cents) FILTER (WHERE s.kind = 'sale'), 0)::int AS gross_sales_cents,
+              coalesce(-sum(s.total_cents) FILTER (WHERE s.kind = 'refund'), 0)::int AS refunds_cents,
+              coalesce(sum(s.discount_cents), 0)::int AS discounts_cents,
+              coalesce(sum(s.tax_cents), 0)::int AS tax_cents
+         FROM sales s CROSS JOIN (SELECT timezone FROM tenants) t
+        WHERE ${LOCAL}::date = (now() AT TIME ZONE t.timezone)::date AND ($1::uuid IS NULL OR s.store_id = $1)`,
+      [storeId])).rows[0];
+    today.avg_basket_cents = today.transactions ? Math.round(today.gross_sales_cents / today.transactions) : 0;
+
+    const yesterday = (await c.query(
+      `SELECT coalesce(sum(s.total_cents), 0)::int AS net_sales_cents,
+              count(*) FILTER (WHERE s.kind = 'sale')::int AS transactions
+         FROM sales s CROSS JOIN (SELECT timezone FROM tenants) t
+        WHERE ${LOCAL}::date = (now() AT TIME ZONE t.timezone)::date - 1
+          AND ${LOCAL}::time <= (now() AT TIME ZONE t.timezone)::time
+          AND ($1::uuid IS NULL OR s.store_id = $1)`, [storeId])).rows[0];
+
+    const daily = (await c.query(
+      `SELECT d::date AS day, coalesce(x.net_cents, 0)::int AS net_cents, coalesce(x.n, 0)::int AS transactions
+         FROM (SELECT timezone FROM tenants) t
+         CROSS JOIN generate_series((now() AT TIME ZONE t.timezone)::date - 29, (now() AT TIME ZONE t.timezone)::date, '1 day') d
+         LEFT JOIN (
+           SELECT (s.sold_at AT TIME ZONE tt.timezone)::date AS day, sum(s.total_cents) AS net_cents,
+                  count(*) FILTER (WHERE s.kind = 'sale') AS n
+             FROM sales s CROSS JOIN (SELECT timezone FROM tenants) tt
+            WHERE s.sold_at > now() - interval '31 days' AND ($1::uuid IS NULL OR s.store_id = $1)
+            GROUP BY 1) x ON x.day = d::date
+        ORDER BY d`, [storeId])).rows;
+
+    const hourly = (await c.query(
+      `SELECT h AS hour, coalesce(x.net_cents, 0)::int AS net_cents
+         FROM generate_series(0, 23) h
+         LEFT JOIN (
+           SELECT extract(hour FROM ${LOCAL})::int AS hour, sum(s.total_cents) AS net_cents
+             FROM sales s CROSS JOIN (SELECT timezone FROM tenants) t
+            WHERE ${LOCAL}::date = (now() AT TIME ZONE t.timezone)::date AND ($1::uuid IS NULL OR s.store_id = $1)
+            GROUP BY 1) x ON x.hour = h
+        ORDER BY h`, [storeId])).rows;
+
+    const top = (await c.query(
+      `SELECT l.name, sum(l.qty)::int AS qty, sum(l.total_cents)::int AS net_cents
+         FROM sale_lines l JOIN sales s ON s.id = l.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
+        WHERE ${LOCAL}::date > (now() AT TIME ZONE t.timezone)::date - 7 AND ($1::uuid IS NULL OR s.store_id = $1)
+        GROUP BY l.name ORDER BY net_cents DESC LIMIT 5`, [storeId])).rows;
+
+    const tenders = (await c.query(
+      `SELECT p.method, sum(p.amount_cents - p.change_cents)::int AS net_cents
+         FROM payments p JOIN sales s ON s.id = p.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
+        WHERE ${LOCAL}::date = (now() AT TIME ZONE t.timezone)::date AND ($1::uuid IS NULL OR s.store_id = $1)
+        GROUP BY p.method ORDER BY net_cents DESC`, [storeId])).rows;
+
+    return { today, yesterday, daily, hourly, top, tenders };
+  });
+  res.json(out);
+});
+
+// US-802 / US-804: sales grouped by product, category, cashier, store or day.
+const GROUPS = {
+  product: { key: 'l.sku', label: "max(l.name)", lines: true },
+  category: { key: "coalesce(nullif(l.category_name, ''), 'Uncategorised')", label: "coalesce(nullif(max(l.category_name), ''), 'Uncategorised')", lines: true },
+  cashier: { key: 'u.full_name', label: 'u.full_name', lines: false },
+  store: { key: 'st.name', label: 'st.name', lines: false },
+  day: { key: `${LOCAL}::date`, label: `to_char(${LOCAL}::date, 'YYYY-MM-DD')`, lines: false },
+  payment: { key: 'p.method', label: 'p.method', lines: false, payments: true },
+};
+
+router.get('/sales', async (req, res) => {
+  const { from, to, storeId } = filters(req);
+  const group = GROUPS[req.query.group] ? req.query.group : 'product';
+  const g = GROUPS[group];
+  let sql;
+  if (g.lines) {
+    sql = `SELECT ${g.label} AS label, sum(l.qty)::int AS qty, sum(l.unit_price_cents * l.qty)::int AS gross_cents,
+                  sum(l.discount_cents)::int AS discount_cents, sum(l.tax_cents)::int AS tax_cents,
+                  sum(l.total_cents)::int AS net_cents,
+                  sum(l.unit_cost_cents * l.qty)::int AS cost_cents,
+                  -- Revenue excluding tax, minus cost (same formula for inclusive and exclusive tax).
+                  sum(l.total_cents - l.tax_cents - l.unit_cost_cents * l.qty)::int AS profit_cents
+             FROM sale_lines l JOIN sales s ON s.id = l.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
+            WHERE ${RANGE} GROUP BY ${g.key} ORDER BY net_cents DESC`;
+  } else if (g.payments) {
+    sql = `SELECT ${g.label} AS label, count(DISTINCT s.id)::int AS transactions,
+                  sum(p.amount_cents - p.change_cents)::int AS net_cents
+             FROM payments p JOIN sales s ON s.id = p.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
+            WHERE ${RANGE} GROUP BY ${g.key} ORDER BY net_cents DESC`;
+  } else {
+    sql = `SELECT ${g.label} AS label, count(*) FILTER (WHERE s.kind = 'sale')::int AS transactions,
+                  count(*) FILTER (WHERE s.kind = 'refund')::int AS refunds,
+                  sum(s.subtotal_cents)::int AS gross_cents, sum(s.discount_cents)::int AS discount_cents,
+                  sum(s.tax_cents)::int AS tax_cents, sum(s.total_cents)::int AS net_cents
+             FROM sales s JOIN stores st ON st.id = s.store_id
+             JOIN memberships m ON m.id = s.cashier_id JOIN users u ON u.id = m.user_id
+             CROSS JOIN (SELECT timezone FROM tenants) t
+            WHERE ${RANGE} GROUP BY ${g.key} ORDER BY ${group === 'day' ? g.key : 'net_cents DESC'}`;
+  }
+  const rows = await tx(req, async (c) => (await c.query(sql, [from, to, storeId])).rows);
+  send(req, res, rows, `sales-by-${group}-${from}-to-${to}`);
+});
+
+// US-803: tax collected by rate. Net of refunds, so it matches receipts exactly.
+router.get('/tax', async (req, res) => {
+  const { from, to, storeId } = filters(req);
+  const rows = await tx(req, async (c) => (await c.query(
+    `SELECT coalesce(nullif(l.tax_name, ''), 'No tax') AS label, (l.tax_rate * 100)::numeric(6,2) AS rate_pct,
+            l.tax_inclusive AS inclusive,
+            sum(l.total_cents - l.tax_cents)::int AS taxable_cents,
+            sum(l.tax_cents)::int AS tax_cents,
+            sum(l.total_cents)::int AS gross_cents
+       FROM sale_lines l JOIN sales s ON s.id = l.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
+      WHERE ${RANGE}
+      GROUP BY 1, 2, 3 ORDER BY 1`, [from, to, storeId])).rows);
+  send(req, res, rows, `tax-${from}-to-${to}`);
+});
+
+function send(req, res, rows, name) {
+  if (req.query.format !== 'csv') return res.json(rows);
+  const cols = rows.length ? Object.keys(rows[0]) : ['label'];
+  const cell = (v) => {
+    const s = v == null ? '' : String(v);
+    // Neutralise spreadsheet formula injection and quote when needed.
+    const safe = /^[=+\-@]/.test(s) && !/^-?\d/.test(s) ? `'${s}` : s;
+    return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+  };
+  const body = [cols.join(','), ...rows.map((r) => cols.map((c) => cell(r[c])).join(','))].join('\n');
+  res.set('Content-Type', 'text/csv; charset=utf-8');
+  res.set('Content-Disposition', `attachment; filename="${name}.csv"`);
+  res.send(body);
+}
+
+export default router;

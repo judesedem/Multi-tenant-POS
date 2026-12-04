@@ -1,1 +1,80 @@
-My Project
+# TillCloud POS (MVP)
+
+A multi-tenant cloud point of sale: many businesses share one platform, and each business's data is isolated from the others by PostgreSQL row-level security. The product plan is in [docs/product-backlog.md](docs/product-backlog.md).
+
+## Quick start
+
+Requirements: Docker with Compose v2, and about 1 GB of free disk space.
+
+```bash
+./build.sh          # build, start, load demo data
+```
+
+Then open http://localhost:8080. To use a different port, set `APP_PORT` in `.env`.
+
+| Command | What it does |
+|---|---|
+| `./build.sh` | First run: creates `.env` with random secrets, builds the images, starts the stack, loads demo data |
+| `./build.sh up` | Start or restart without seeding |
+| `./build.sh seed` | Load demo data if it isn't there yet |
+| `./build.sh reseed` | Wipe **all** data and load fresh demo data |
+| `./build.sh test` | Run the automated tests inside the app container |
+| `./build.sh logs` / `psql` / `status` | Follow app logs, open a database shell, show containers |
+| `./build.sh down` | Stop (data is kept) |
+| `./build.sh destroy` | Stop and delete the database volume (asks first) |
+
+## Demo accounts
+
+Every staff password is `password123`.
+
+| Business | Type and currency | Logins |
+|---|---|---|
+| `kofis-corner`: Kofi's Corner Shop | Retail, GHS, 15% VAT added at the till, **trial with 6 days left** | `kofi@kofis-corner.test` owner, `abena@…` manager, `yaw@…` cashier |
+| `ama-cafe`: Ama's Café | Café, GHS, VAT included in prices, 2 stores, 3 tills, size variants | `ama@ama-cafe.test` owner, `kwame@…` manager, `esi@…` and `nana@…` cashiers |
+| `healthplus`: HealthPlus Pharmacy | Pharmacy, NGN, 7.5% VAT plus zero-rated medicines, 2 stores | `chidi@healthplus.test` owner, `ngozi@…` manager, `tunde@…` cashier, `aisha@…` read-only |
+| `bella-salon`: Bella Hair Studio | Salon, USD, **suspended** for non-payment | `bella@bella-salon.test`: sign-in is refused |
+
+- `efua@books-and-tax.test` is an accountant at both Kofi's and Ama's, so she is asked to choose a business when she signs in.
+- `admin@tillcloud.test` / `admin12345` opens the platform console, where tenants can be suspended and reactivated.
+- Till PINs (use **Switch user** and the manager-approval prompts): owner `1111`, manager `2222`, cashier `3333`.
+
+Each business has about 30 days of trading history: sales, split tenders, discounts, refunds, shifts with cash counts, paid-outs and audit entries. Today's shifts are left open so you can sell straight away. All demo data is fictional.
+
+## What the MVP covers
+
+| Area | Backlog stories |
+|---|---|
+| Self-serve sign-up wizard (resumable), business profile, 14-day trial | US-101, 102, 104, 1103 |
+| Tenant isolation with PostgreSQL RLS, plus automated cross-tenant tests | US-103 |
+| Roles (owner, manager, cashier, accountant, read-only), staff invites, till PIN with lockout, manager PIN approvals | US-201, 202, 204, 205 |
+| Stores, registers, products, variants, categories, tax rates (inclusive or exclusive), CSV import with dry run | US-301, 302, 303, 304, 307 |
+| Till: scan, tap or search; quantities; line and basket discounts; hold and recall; void; refunds against the receipt; printable receipts | US-401 to 407 |
+| Cash, card and mobile money tenders, split payments, shifts, paid-outs and cash drops, drawer reconciliation | US-501, 504, 505, 506, 408 |
+| Offline selling: catalog cached on the device, sales queued and synced with idempotency keys | US-901, 902 |
+| Dashboard, sales by product, category, cashier, store, day or payment method, profit, tax report, CSV export | US-801, 802, 803, 804 |
+| Plans with enforced limits, subscription checkout, invoices | US-1101, 1102 |
+| Append-only audit log | US-1201 |
+| Platform console: tenants, MRR, suspend and reactivate | US-105, 1301 |
+
+**Simulated in this MVP:**
+- **Card and mobile-money payments** don't call a real provider. Entering the reference `DECLINE` simulates a declined payment.
+- **Subscription payments** are simulated too.
+- **Emailed receipts and staff invitations** are written to the audit log, and new staff get a one-time temporary password shown on screen.
+
+## Architecture
+
+```
+app/
+  db/migrations/   SQL schema, RLS policies, append-only audit trigger
+  src/
+    server.js      Express app, security headers, error handling
+    db.js          two pools: pos_app (RLS enforced) and the owner pool (sign-up, platform console, seeding)
+    auth.js        JWT sessions, role checks, manager PIN approvals, PIN lockout
+    routes/        auth, settings/staff/billing, products, sales, shifts, reports, platform
+    seed.js        demo data
+  public/          browser app (plain ES modules, no build step)
+    shared/calc.js basket and tax maths shared by the browser and the server
+  test/            node:test suites (isolation, checkout, approvals, refunds, shifts, maths)
+```
+
+Every tenant request runs in a transaction that sets `app.tenant_id`. The application connects as `pos_app`, a role that is neither a superuser nor a table owner, so PostgreSQL applies the RLS policies to every query it makes, even if the application code has a bug.
