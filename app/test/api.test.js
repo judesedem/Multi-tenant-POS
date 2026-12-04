@@ -10,6 +10,8 @@ import { outbox } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
 import { acquirer, capturePending } from '../src/acquirer.js';
 import { deliverDue, checkUrl } from '../src/webhooks.js';
+import { deliverCampaigns } from '../src/campaigns.js';
+import { smsOutbox } from '../src/sms.js';
 import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gateway } from '../src/billing.js';
 import bcrypt from 'bcryptjs';
 import { computeMetrics, reconciliation } from '../src/metrics.js';
@@ -81,8 +83,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -1994,4 +1996,110 @@ test('stock transfers: dispatch takes stock out, in transit is visible and not s
 
   assert.equal((await api('/stock-transfers?status=received')).data.length, 1);
   assert.equal((await call(`/stock-transfers/${draft.data.id}`, { token: A.token })).status, 404, 'other businesses cannot see it');
+});
+
+// ---------------------------------------------------------------- US-705 campaigns
+
+test('campaigns: segments by last visit and spend, consenting customers only, delivery statistics', async () => {
+  const G = { slug: `test-g-${run}`, email: `owner-g-${run}@example.test` };
+  await signup(G);
+  const api = (path, method = 'GET', body, token = G.token) => call(path, { token, method, body });
+  assert.equal((await api('/shifts/open', 'POST', { register_id: G.register, opening_float_cents: 0 })).status, 201);
+  const customer = async (name, contact, consent) => {
+    const r = await api('/customers', 'POST', { name, ...contact, marketing_consent: consent, force: true });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    return r.data.id;
+  };
+  const buy = async (customerId, qty, daysAgo) => {
+    const r = await api('/sales', 'POST', { register_id: G.register, idempotency_key: crypto.randomUUID(), customer_id: customerId,
+      lines: [{ product_id: G.product, qty }], payments: [{ method: 'cash', amount_cents: qty * 1100 }] });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    await adminPool.query("UPDATE sales SET sold_at = now() - make_interval(days => $2) WHERE id = $1", [r.data.id, daysAgo]);
+  };
+  const ama = await customer('Ama Lapsed', { email: `ama-${run}@example.test` }, true);
+  const kofi = await customer('Kofi Lapsed', { email: `kofi-${run}@example.test` }, false);   // no consent
+  const esi = await customer('Esi Recent', { email: `esi-${run}@example.test` }, true);
+  const yaw = await customer('Yaw Bounce', { email: `yaw-${run}@nowhere.invalid` }, true);
+  const abena = await customer('Abena Sms', { phone: '+233 24 412 3456' }, true);
+  const short = await customer('Email Only', { email: `only-${run}@example.test` }, true);
+  await buy(ama, 5, 60); await buy(ama, 3, 45);   // 88.00 over 2 visits, last 45 days ago
+  await buy(kofi, 10, 50);
+  await buy(esi, 1, 2);
+  await buy(yaw, 2, 40);
+  await buy(abena, 4, 70);
+  await buy(short, 1, 90);
+
+  // Segment: not seen for 30 days and spent at least 20.00. Kofi matches but never agreed.
+  const seg = { not_visited_for_days: 30, min_spend_cents: 2000 };
+  const pv = (await api('/campaigns/preview', 'POST', { channel: 'email', segment: seg })).data;
+  assert.deepEqual([pv.matching, pv.no_consent, pv.unreachable, pv.recipients], [4, 1, 1, 2], JSON.stringify(pv));
+  assert.match(pv.segment_text, /not visited for 30 days, spent at least 20\.00/);
+  assert.equal((await api('/campaigns/preview', 'POST', { channel: 'email', segment: { visited_within_days: 10, not_visited_for_days: 30 } })).status, 400);
+  const recent = (await api('/campaigns/preview', 'POST', { channel: 'email', segment: { visited_within_days: 7 } })).data;
+  assert.deepEqual(recent.sample.map((x) => x.name), ['Esi Recent']);
+
+  assert.equal((await api('/campaigns', 'POST', { name: 'x', channel: 'email', body: 'Hi' })).status, 400, 'email needs a subject');
+  const email = await api('/campaigns', 'POST', { name: 'We miss you', channel: 'email', subject: '{{first_name}}, come back',
+    body: 'Hi {{first_name}}, you have {{points}} points at {{business}}.', segment: seg });
+  assert.equal(email.status, 201, JSON.stringify(email.data));
+  const draft = (await api(`/campaigns/${email.data.id}`)).data;
+  assert.equal(draft.preview.recipients, 2);
+  assert.match(draft.example.text, /Hi Ama, you have 120 points at Test test-g-/);
+
+  // Scheduled for later; Ama opts out before it goes: skipped, not sent.
+  assert.equal((await api(`/campaigns/${email.data.id}/send`, 'POST', { send_at: '2001-01-01T00:00:00Z' })).status, 400);
+  const sent = await api(`/campaigns/${email.data.id}/send`, 'POST', { send_at: new Date(Date.now() + 3_600_000).toISOString() });
+  assert.equal(sent.status, 200, JSON.stringify(sent.data));
+  assert.deepEqual([sent.data.recipients, sent.data.status], [2, 'scheduled']);
+  assert.equal((await api(`/campaigns/${email.data.id}/send`, 'POST')).status, 409, 'sent once');
+  await deliverCampaigns();
+  assert.equal((await api(`/campaigns/${email.data.id}`)).data.stats.queued, 2, 'not before its time');
+  await api(`/customers/${ama}/consent`, 'POST', { consented: false });
+  await adminPool.query("UPDATE campaigns SET sent_at = now() - interval '1 minute' WHERE id = $1", [email.data.id]);
+  await deliverCampaigns();
+  let d = (await api(`/campaigns/${email.data.id}`)).data;
+  assert.equal(d.status, 'sent');
+  assert.deepEqual([d.stats.recipients, d.stats.delivered, d.stats.failed, d.stats.skipped], [2, 0, 1, 1], JSON.stringify(d.stats));
+  assert.equal(d.messages.find((m) => m.name === 'Ama Lapsed').error, 'Consent withdrawn before sending');
+  assert.equal(d.messages.find((m) => m.name === 'Yaw Bounce').status, 'bounced');
+  assert.ok(!outbox.some((m) => m.to === `ama-${run}@example.test` && m.subject.includes('come back')));
+
+  // Ama agrees again; a second email goes, with a working opt-out link.
+  await api(`/customers/${ama}/consent`, 'POST', { consented: true });
+  const again = (await api('/campaigns', 'POST', { name: 'Second try', channel: 'email', subject: 'Hello {{name}}', body: 'Come in', segment: { min_visits: 2 } })).data;
+  await api(`/campaigns/${again.id}/send`, 'POST');
+  await deliverCampaigns();
+  const mail = outbox.findLast((m) => m.to === `ama-${run}@example.test`);
+  assert.equal(mail.subject, 'Hello Ama Lapsed');
+  assert.match(mail.headers['List-Unsubscribe'], /campaign-unsubscribe/);
+  const token = mail.text.match(/campaign-unsubscribe\/([\w-]+)/)[1];
+  // She comes back and buys within the fortnight.
+  await buy(ama, 2, 0);
+  d = (await api(`/campaigns/${again.id}`)).data;
+  assert.deepEqual([d.stats.delivered, d.stats.delivery_rate_pct, d.stats.returned], [1, 100, 1]);
+  assert.equal(d.stats.revenue_cents, 2200);
+
+  const unsub = await fetch(`${base}/api/campaign-unsubscribe/${token}`);
+  assert.equal(unsub.status, 200);
+  assert.match(await unsub.text(), /will not send you marketing/);
+  const profile = (await api(`/customers/${ama}`)).data;
+  assert.equal(profile.marketing_consent, false);
+  assert.equal(profile.consent_history[0].source, 'unsubscribe_link');
+  assert.equal((await api(`/campaigns/${again.id}`)).data.stats.unsubscribed, 1);
+  assert.equal((await fetch(`${base}/api/campaign-unsubscribe/not-a-real-token-at-all`)).status, 404);
+
+  // SMS: only customers with a usable number; the provider rejects bad ones.
+  const sms = (await api('/campaigns', 'POST', { name: 'Text', channel: 'sms', body: 'Hi {{first_name}}! 2-for-1 today.', segment: { not_visited_for_days: 60 } })).data;
+  await api(`/campaigns/${sms.id}/send`, 'POST');
+  await deliverCampaigns();
+  d = (await api(`/campaigns/${sms.id}`)).data;
+  assert.deepEqual(d.messages.map((m) => m.name), ['Abena Sms'], 'a customer with no mobile number is not reachable by SMS');
+  const text = smsOutbox.findLast((m) => m.to === '+233 24 412 3456');
+  assert.match(text.text, /^Hi Abena! 2-for-1 today\.\nOpt out: http/);
+
+  // Erased customers never appear; cashiers cannot run campaigns.
+  assert.equal((await api('/staff', 'POST', { email: `cashier-g-${run}@example.test`, full_name: 'Gee Cashier', role: 'cashier', pin: '7777' })).status, 201);
+  const cashier = (await pinSwitch(G, '7777')).data.token;
+  assert.equal((await call('/campaigns', { token: cashier })).status, 403);
+  assert.equal((await call(`/campaigns/${sms.id}`, { token: A.token })).status, 404);
 });

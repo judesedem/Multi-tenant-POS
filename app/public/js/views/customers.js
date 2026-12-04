@@ -15,7 +15,7 @@ export async function render(root, [id] = []) {
   let q = '';
   root.innerHTML = `
     <div class="row between"><h1>Customers</h1>
-      <div class="row">${can('settings.manage') ? '<a class="btn" href="#/privacy">Privacy requests</a>' : ''}<button class="btn" data-export>Export marketing list</button>
+      <div class="row">${can('settings.manage') ? '<a class="btn" href="#/privacy">Privacy requests</a>' : ''}<a class="btn" href="#/campaigns">Campaigns</a><button class="btn" data-export>Export marketing list</button>
         <button class="btn primary" data-new>New customer</button></div></div>
     <div class="row" style="margin-bottom:1rem">
       <input type="search" placeholder="Search name, phone or email" data-q class="grow" aria-label="Search customers"></div>
