@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
-import { withAdmin } from '../db.js';
-import { requirePermission } from '../auth.js';
+import { adminPool, withAdmin } from '../db.js';
+import { requirePermission, revokeSessions } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, notFound, str, tx, uuid, int } from '../http.js';
 import { ROLES } from '../permissions.js';
 
@@ -61,6 +61,23 @@ router.put('/tenant', requirePermission('settings.manage'), async (req, res) => 
     return row;
   });
   res.json(tenant);
+});
+
+// ---------------------------------------------------------------- sign-in security (US-206, US-207)
+
+router.put('/tenant/security', requirePermission('settings.manage'), async (req, res) => {
+  const requireMfa = Boolean(req.body?.require_mfa);
+  const idle = int(req.body?.idle_lock_minutes, { field: 'Lock after', min: 1, max: 720 });
+  if (requireMfa && !req.auth.mfaEnabled) {
+    throw conflict('Turn on two-factor sign-in for your own account first (Settings → My account).');
+  }
+  const out = await tx(req, async (c) => {
+    const row = (await c.query(
+      'UPDATE tenants SET require_mfa = $1, idle_lock_minutes = $2 RETURNING require_mfa, idle_lock_minutes', [requireMfa, idle])).rows[0];
+    await audit(c, req, 'settings.security_updated', 'tenant', req.auth.tenantId, row);
+    return row;
+  });
+  res.json(out);
 });
 
 // ---------------------------------------------------------------- stores & registers (US-301)
@@ -146,9 +163,30 @@ router.post('/categories', requirePermission('products.manage'), async (req, res
 // ---------------------------------------------------------------- staff (US-201, US-202, US-204)
 
 router.get('/staff', requirePermission('staff.manage'), async (req, res) => {
-  res.json(await tx(req, async (c) => (await c.query(
-    `SELECT m.id, m.role, m.active, (m.pin_hash IS NOT NULL) AS has_pin, m.created_at, u.full_name, u.email
-       FROM memberships m JOIN users u ON u.id = m.user_id ORDER BY m.active DESC, u.full_name`)).rows));
+  const rows = await tx(req, async (c) => (await c.query(
+    `SELECT m.id, m.role, m.active, (m.pin_hash IS NOT NULL) AS has_pin, m.created_at, u.full_name, u.email,
+            (u.totp_enabled_at IS NOT NULL) AS mfa_enabled
+       FROM memberships m JOIN users u ON u.id = m.user_id ORDER BY m.active DESC, u.full_name`)).rows);
+  // Sessions are kept away from the app role, so they are counted here.
+  const counts = new Map((await adminPool.query(
+    `SELECT member_id, count(*)::int AS n FROM sessions
+      WHERE tenant_id = $1 AND revoked_at IS NULL AND expires_at > now() GROUP BY member_id`,
+    [req.auth.tenantId])).rows.map((r) => [r.member_id, r.n]));
+  res.json(rows.map((r) => ({ ...r, active_sessions: counts.get(r.id) || 0 })));
+});
+
+// US-207: sign a staff member out on every device (lost phone, left the business...).
+router.post('/staff/:id/revoke-sessions', requirePermission('staff.manage'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const member = await tx(req, async (c) => {
+    const m = (await c.query('SELECT id, role FROM memberships WHERE id = $1', [id])).rows[0];
+    if (!m) throw notFound('Staff member not found');
+    if (m.role === 'owner' && req.auth.role !== 'owner') throw new HttpError(403, 'Only an owner can sign out another owner');
+    return m;
+  });
+  const r = await revokeSessions('member_id = $1 AND tenant_id = $2', [member.id, req.auth.tenantId], 'revoked by staff manager');
+  await tx(req, (c) => audit(c, req, 'staff.sessions_revoked', 'membership', id, { sessions: r.rowCount }));
+  res.json({ revoked: r.rowCount });
 });
 
 async function pinInUse(client, pin, exceptMemberId) {

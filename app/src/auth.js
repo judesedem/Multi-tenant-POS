@@ -6,15 +6,50 @@ import { HttpError, forbidden } from './http.js';
 import { can, permissionsFor } from './permissions.js';
 
 export function signToken(payload) {
-  return jwt.sign(payload, config.jwtSecret, { expiresIn: config.tokenTtl });
+  return jwt.sign(payload, config.jwtSecret, { expiresIn: `${config.sessionHours}h` });
+}
+
+const PLATFORM_IDLE_MINUTES = 30;
+// While a session must finish setting up two-factor sign-in, only these work.
+const MFA_SETUP_PATHS = ['/api/auth/me', '/api/auth/logout', '/api/auth/mfa/', '/api/auth/sessions'];
+
+/**
+ * US-207: every sign-in is a row in `sessions`; the token only carries its id.
+ * That lets a session lock after inactivity, end at its absolute expiry, or be
+ * revoked (sign out, password reset, owner action) with immediate effect.
+ */
+export async function createSession(req, { userId, tenantId = null, memberId = null, scope, method, mfa = false }) {
+  const row = (await adminPool.query(
+    `INSERT INTO sessions (user_id, tenant_id, member_id, scope, method, mfa, user_agent, ip, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(hours => $9)) RETURNING id`,
+    [userId, tenantId, memberId, scope, method, mfa, String(req.get('user-agent') || '').slice(0, 200),
+      String(req.ip || ''), config.sessionHours])).rows[0];
+  return signToken(scope === 'tenant'
+    ? { scope, sid: row.id, uid: userId, tid: tenantId, mid: memberId }
+    : { scope, sid: row.id, uid: userId });
+}
+
+export function revokeSessions(where, params, reason) {
+  return adminPool.query(
+    `UPDATE sessions SET revoked_at = now(), revoked_reason = $${params.length + 1}
+      WHERE revoked_at IS NULL AND ${where}`, [...params, reason]);
 }
 
 /**
  * Authenticates every /api request except the public auth endpoints.
- * Loads the membership fresh from the database on each request so that role
- * changes, deactivations and tenant suspensions take effect immediately.
+ * Loads the session and membership fresh on each request so that sign-outs,
+ * role changes, deactivations and suspensions take effect immediately.
+ * With allowLocked, a session locked by inactivity is accepted (only for
+ * unlocking it with a PIN).
  */
-export async function authenticate(req, _res, next) {
+export function authenticate(req, res, next) {
+  return authenticateWith(req, res, next, false);
+}
+export function authenticateAllowLocked(req, res, next) {
+  return authenticateWith(req, res, next, true);
+}
+
+async function authenticateWith(req, _res, next, allowLocked) {
   const header = req.get('authorization') || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return next(new HttpError(401, 'Please sign in'));
@@ -24,41 +59,69 @@ export async function authenticate(req, _res, next) {
   } catch {
     return next(new HttpError(401, 'Your session has expired, please sign in again'));
   }
+  if (!claims.sid || !['tenant', 'platform'].includes(claims.scope)) return next(new HttpError(401, 'Please sign in'));
 
-  // A password reset revokes every session issued before it.
-  const revoked = (changedAt) => changedAt && claims.iat * 1000 < new Date(changedAt).getTime() - 1000;
+  const session = (await adminPool.query(
+    `SELECT s.*, t.idle_lock_minutes, extract(epoch FROM now() - s.last_seen_at) AS idle_seconds
+       FROM sessions s LEFT JOIN tenants t ON t.id = s.tenant_id WHERE s.id = $1`, [claims.sid])).rows[0];
+  if (!session || session.revoked_at || new Date(session.expires_at) <= new Date()) {
+    return next(new HttpError(401, 'You have been signed out. Please sign in again.', { session_ended: true }));
+  }
+  const idleMinutes = session.scope === 'platform' ? PLATFORM_IDLE_MINUTES : session.idle_lock_minutes;
+  const locked = Number(session.idle_seconds) > idleMinutes * 60;
+  if (locked && session.scope === 'platform') {
+    await revokeSessions('id = $1', [session.id], 'idle');
+    return next(new HttpError(401, 'Signed out after inactivity. Please sign in again.', { session_ended: true }));
+  }
+  if (locked && !allowLocked) {
+    return next(new HttpError(401, 'Locked after inactivity. Enter your PIN to continue.', { locked: true }));
+  }
+  // Record activity at most every 30 seconds to keep writes down.
+  if (!locked && Number(session.idle_seconds) > 30) {
+    await adminPool.query('UPDATE sessions SET last_seen_at = now() WHERE id = $1', [session.id]);
+  }
 
-  if (claims.scope === 'platform') {
-    const { rows } = await adminPool.query(
-      'SELECT id, full_name, is_platform_admin, password_changed_at FROM users WHERE id = $1', [claims.uid]);
+  if (session.scope === 'platform') {
+    const { rows } = await adminPool.query('SELECT id, full_name, is_platform_admin FROM users WHERE id = $1', [session.user_id]);
     if (!rows[0]?.is_platform_admin) return next(new HttpError(401, 'Please sign in'));
-    if (revoked(rows[0].password_changed_at)) return next(new HttpError(401, 'Your password was changed, please sign in again'));
-    req.auth = { scope: 'platform', userId: rows[0].id, name: rows[0].full_name, isPlatformAdmin: true, permissions: [] };
+    req.auth = { scope: 'platform', sessionId: session.id, userId: rows[0].id, name: rows[0].full_name,
+      isPlatformAdmin: true, permissions: [], locked };
     return next();
   }
 
   const { rows } = await adminPool.query(
-    `SELECT m.id AS member_id, m.role, m.active, u.id AS user_id, u.full_name, u.is_platform_admin, u.password_changed_at,
-            t.id AS tenant_id, t.status, t.subscription_status, t.trial_ends_at
+    `SELECT m.id AS member_id, m.role, m.active, u.id AS user_id, u.full_name, u.is_platform_admin, u.totp_enabled_at,
+            t.id AS tenant_id, t.status, t.subscription_status, t.trial_ends_at, t.require_mfa
        FROM memberships m
        JOIN users u ON u.id = m.user_id
        JOIN tenants t ON t.id = m.tenant_id
       WHERE m.id = $1 AND t.id = $2`,
-    [claims.mid, claims.tid],
+    [session.member_id, session.tenant_id],
   );
   const m = rows[0];
   if (!m || !m.active) return next(new HttpError(401, 'Your account is no longer active in this business'));
-  if (revoked(m.password_changed_at)) return next(new HttpError(401, 'Your password was changed, please sign in again'));
   if (m.status === 'suspended') return next(new HttpError(403, 'This business account is suspended. Please contact support.'));
+
+  // US-206: owners and managers of a business that requires two-factor
+  // sign-in must set it up before doing anything else.
+  const mfaSetupRequired = m.require_mfa && ['owner', 'manager'].includes(m.role) && !m.totp_enabled_at;
+  if (mfaSetupRequired && !MFA_SETUP_PATHS.some((p) => req.originalUrl.startsWith(p))) {
+    return next(new HttpError(403, 'Your business requires two-factor sign-in. Set it up to continue.', { mfa_setup_required: true }));
+  }
 
   req.auth = {
     scope: 'tenant',
+    sessionId: session.id,
+    sessionMethod: session.method,
+    locked,
     tenantId: m.tenant_id,
     memberId: m.member_id,
     userId: m.user_id,
     name: m.full_name,
     role: m.role,
     isPlatformAdmin: m.is_platform_admin,
+    mfaEnabled: Boolean(m.totp_enabled_at),
+    mfaSetupRequired,
     permissions: permissionsFor(m.role),
     subscriptionOk: m.subscription_status === 'active' || (m.subscription_status === 'trialing' && new Date(m.trial_ends_at) > new Date()),
   };

@@ -16,7 +16,8 @@ export const config = {
     appPassword: required('DB_APP_PASSWORD'),
   },
   jwtSecret: required('JWT_SECRET'),
-  tokenTtl: process.env.TOKEN_TTL || '12h',
+  // Absolute session lifetime; idle locking is configured per business.
+  sessionHours: Number(process.env.SESSION_HOURS || 12),
   // Public address of the app, used in links inside emails. Deliberately not
   // taken from the request's Host header, which a client can forge.
   appUrl: (process.env.APP_URL || 'http://localhost:8080').replace(/\/+$/, ''),

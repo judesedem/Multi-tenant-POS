@@ -1,8 +1,8 @@
 // US-101 / US-102: sign-up wizard. Progress is kept in this browser so the
 // owner can close the tab and resume (passwords are never stored).
 import { api } from '../api.js';
-import { signIn } from '../app.js';
-import { esc, formValues } from '../ui.js';
+import { signIn, go } from '../app.js';
+import { esc, formValues, toast } from '../ui.js';
 import { rememberEmail } from './forgot.js';
 import { checkEmailHtml, bindResend } from './verify.js';
 
@@ -108,6 +108,11 @@ export function render(root) {
             <div class="brand"><span class="brand-mark">T</span><span>TillCloud POS</span></div>
             ${checkEmailHtml(res.email)}`;
           return bindResend(root, res.email);
+        }
+        if (res.mfa_required) {
+          // An existing login with two-factor sign-in added this business.
+          toast('Business created. Sign in to open it.', 'ok');
+          return go('login');
         }
         await signIn(res.token);
       } catch (err) {

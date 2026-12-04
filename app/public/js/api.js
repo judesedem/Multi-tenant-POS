@@ -31,13 +31,20 @@ export async function api(path, { method = 'GET', body, raw = false } = {}) {
     throw new NetworkError();
   }
   setOnline(true);
-  if (res.status === 401 && state.token && !path.startsWith('/auth/login') && !path.startsWith('/auth/pin')) {
-    setToken(null);
-    window.dispatchEvent(new CustomEvent('pos:signed-out'));
-  }
   if (raw && res.ok) return res;
   if (res.status === 204) return null;
   const data = await res.json().catch(() => ({}));
+  const authCall = ['/auth/login', '/auth/pin', '/auth/mfa/verify', '/auth/logout'].some((p) => path.startsWith(p));
+  if (res.status === 401 && state.token && !authCall) {
+    if (data.locked) {
+      // US-207: idle lock. Keep the token: it can still be unlocked with a PIN.
+      window.dispatchEvent(new CustomEvent('pos:locked'));
+    } else {
+      setToken(null);
+      window.dispatchEvent(new CustomEvent('pos:signed-out'));
+    }
+  }
+  if (res.status === 403 && data.mfa_setup_required) window.dispatchEvent(new CustomEvent('pos:mfa-setup'));
   if (!res.ok) throw new ApiError(res.status, data);
   return data;
 }
