@@ -176,7 +176,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -539,6 +539,46 @@ async function seedTenant(def, index) {
       await group('Milk', true, false, [['Whole milk', 0], ['Skimmed', 0], ['Oat', 500], ['Almond', 500]], milky, 1);
       await group('Sugar', false, false, [['No sugar', 0], ['1 sugar', 0], ['2 sugars', 0], ['Honey', 300]], hot, 2);
       await group('Extras', false, true, [['Extra shot', 600], ['Vanilla syrup', 400], ['Caramel syrup', 400], ['Whipped cream', 300]], coffee, 3);
+
+      // Table service (US-409): tables at both stores, and one table mid-meal
+      // with its drinks done and breakfast waiting in the kitchen.
+      const storeRows = (await q('SELECT id, name FROM stores WHERE tenant_id = $1 ORDER BY created_at', [tid])).rows;
+      const tableIds = {};
+      for (const st of storeRows) {
+        const layout = st.name === 'East Legon'
+          ? [...[1, 2, 3, 4, 5, 6].map((n) => [`T${n}`, 'Inside', n <= 4 ? 2 : 4]), ...[1, 2, 3, 4].map((n) => [`P${n}`, 'Patio', 4])]
+          : [1, 2, 3, 4].map((n) => [`T${n}`, 'Inside', 2]);
+        for (const [i, [name, area, seats]] of layout.entries()) {
+          tableIds[`${st.name}/${name}`] = (await q(
+            `INSERT INTO dining_tables (tenant_id, store_id, name, area, seats, sort_order) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+            [tid, st.id, name, area, seats, i])).rows[0].id;
+        }
+      }
+      const eastLegon = storeRows.find((st) => st.name === 'East Legon');
+      const waiter = cashiers[0] || members[0];
+      const opened = new Date(now.getTime() - 25 * 60_000);
+      const order = (await q(
+        `INSERT INTO table_orders (tenant_id, store_id, table_id, guests, opened_by, opened_at) VALUES ($1, $2, $3, 2, $4, $5) RETURNING id`,
+        [tid, eastLegon.id, tableIds['East Legon/P2'], waiter.id, opened])).rows[0];
+      const byName = (n) => sellable.find((p) => `${p.name}${p.variant_name ? ` (${p.variant_name})` : ''}` === n);
+      const addItem = async (name, course, status, ticketId, note = '') => {
+        const p = byName(name);
+        await q(`INSERT INTO table_order_items (tenant_id, order_id, product_id, name, qty, course, status, ticket_id, note, added_by, created_at)
+                 VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10)`, [tid, order.id, p.id, name, course, status, ticketId, note, waiter.id, opened]);
+      };
+      const ticket = async (number, course, status, firedMinsAgo) => (await q(
+        `INSERT INTO kitchen_tickets (tenant_id, store_id, order_id, number, course, status, fired_by, fired_at, done_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+        [tid, eastLegon.id, order.id, number, course, status, waiter.id, new Date(now.getTime() - firedMinsAgo * 60_000),
+          status === 'done' ? new Date(now.getTime() - 15 * 60_000) : null])).rows[0].id;
+      const drinks = await ticket(1, 1, 'done', 22);
+      await addItem('Americano (Large)', 1, 'served', drinks);
+      await addItem('Fresh Pineapple Juice', 1, 'served', drinks);
+      const food = await ticket(2, 2, 'new', 6);
+      await addItem('Egg & Avocado Toast', 2, 'fired', food, 'No chilli');
+      await addItem('Waakye Bowl', 2, 'fired', food);
+      await addItem('Chocolate Muffin', 3, 'held', null);
+      await q('UPDATE tenants SET ticket_seq = 2 WHERE id = $1', [tid]);
     }
     if (def.business_type === 'cafe') {
       const airport = await priceList('Airport', 'Airport City store prices', 1.1);

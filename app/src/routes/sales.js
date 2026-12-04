@@ -78,6 +78,16 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       customer = (await client.query('SELECT * FROM customers WHERE id = $1 FOR UPDATE', [uuid(b.customer_id, 'customer_id')])).rows[0];
       if (!customer) throw badRequest('That customer no longer exists');
     }
+    // US-409: a table's bill. Paying it (or the last part of a split bill) closes the order.
+    let tableOrder = null;
+    if (b.table_order_id) {
+      tableOrder = (await client.query('SELECT * FROM table_orders WHERE id = $1 FOR UPDATE', [uuid(b.table_order_id, 'table_order_id')])).rows[0];
+      if (!tableOrder) throw badRequest('That table order no longer exists');
+      // An offline bill that syncs after someone else closed the table still records the sale.
+      if (tableOrder.status !== 'open' && !b.offline) throw conflict('This table has already been paid or cancelled');
+      if (tableOrder.status !== 'open') tableOrder = { ...tableOrder, id: tableOrder.id, alreadyClosed: true };
+      if (tableOrder.store_id !== register.store_id) throw badRequest('That table is in another store');
+    }
     // US-306: the customer's price list, then the store's, then the product price.
     const store = (await client.query('SELECT price_list_id FROM stores WHERE id = $1', [register.store_id])).rows[0];
     const listIds = [customer?.price_list_id, store?.price_list_id].filter(Boolean);
@@ -154,13 +164,20 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     const sale = (await client.query(
       `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, kind, receipt_no,
                           idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, customer_email,
-                          note, offline, sold_at, customer_id, points_earned, points_redeemed, loyalty_discount_cents)
-       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'sale', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                          note, offline, sold_at, customer_id, points_earned, points_redeemed, loyalty_discount_cents,
+                          table_order_id)
+       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'sale', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
        RETURNING id`,
       [register.store_id, registerId, shift.id, req.auth.memberId, approvedBy, receiptNo, key, basket.subtotal_cents,
         basket.discount_cents, basket.tax_cents, basket.total_cents, str(b.customer_email, { field: 'Email', max: 200 }) || null,
-        str(b.note, { field: 'Note', max: 300 }), Boolean(b.offline), soldAt, customer?.id || null, earned, redeem, basket.reward_cents],
+        str(b.note, { field: 'Note', max: 300 }), Boolean(b.offline), soldAt, customer?.id || null, earned, redeem, basket.reward_cents,
+        tableOrder?.id || null],
     )).rows[0];
+    // US-409: the last payment for a table closes its order and frees the table.
+    if (tableOrder && !tableOrder.alreadyClosed && b.close_table_order !== false) {
+      await client.query(`UPDATE table_orders SET status = 'paid', closed_at = now(), sale_id = $2 WHERE id = $1`, [tableOrder.id, sale.id]);
+      await client.query("UPDATE kitchen_tickets SET status = 'done', done_at = now() WHERE order_id = $1 AND status = 'new'", [tableOrder.id]);
+    }
     if (redeem) {
       await movePoints(client, { customerId: customer.id, change: -redeem, reason: 'redeem', saleId: sale.id,
         note: receiptNo, memberId: req.auth.memberId });

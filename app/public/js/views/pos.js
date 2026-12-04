@@ -2,6 +2,7 @@
 // hold & recall, void, split tenders, receipts, and offline selling.
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '/shared/calc.js';
 import { api, enqueueSale } from '../api.js';
+import { pickModifiers } from '../modifierPicker.js';
 import { state, can, currentRegister, setRegister, tenantKey, storeName } from '../state.js';
 import {
   esc, money, toCents, fromCents, modal, toast, errorToast, withApproval, receiptHtml, printReceipt,
@@ -60,7 +61,7 @@ export async function render(root) {
   let query = '';
 
   function emptyBasket() {
-    return { lines: [], basket_discount_pct: 0, customer_email: '', customer: null, redeem_points: 0 };
+    return { lines: [], basket_discount_pct: 0, customer_email: '', customer: null, redeem_points: 0, table: null };
   }
   // US-306: the store's price list, and the customer's if they have one.
   const storeListId = state.me.stores.find((st) => st.id === register.store_id)?.price_list_id || null;
@@ -106,7 +107,8 @@ export async function render(root) {
       </section>
       <aside class="basket">
         <div class="basket-head">
-          <div><b>${esc(register.name)}</b> <span class="muted small">${esc(storeName(register.store_id))}</span></div>
+          <div><b>${esc(register.name)}</b> <span class="muted small">${esc(storeName(register.store_id))}</span>
+            <span data-table-tag></span></div>
           <div class="row">
             <button class="btn sm ghost" data-change-reg title="Use this device as another register">Change</button>
           </div>
@@ -189,6 +191,15 @@ export async function render(root) {
     $('[data-totals]').querySelector('[data-points]')?.addEventListener('click', togglePoints);
     $('[data-totals]').querySelector('[data-cust-open]')?.addEventListener('click', openCustomer);
     $('[data-customer]').textContent = basket.customer ? 'Change customer' : 'Customer';
+    // US-409: a table's bill brought over from Tables.
+    $('[data-table-tag]').innerHTML = basket.table ? `<span class="badge brand">Bill: ${esc(basket.table.name)}</span>
+      <button class="btn sm ghost" data-table-back title="Back to the table without paying">Back to table</button>` : '';
+    $('[data-table-back]')?.addEventListener('click', () => {
+      const t = basket.table;
+      basket = emptyBasket();
+      saveBasket();
+      location.hash = `#/tables/${t.order_id}`;
+    });
     $('[data-pay]').textContent = b.lines.length ? `Pay ${money(b.total_cents)}` : 'Pay';
     $('[data-pay]').disabled = !b.lines.length || (shiftKnown && !shift);
     saveBasket();
@@ -376,37 +387,7 @@ export async function render(root) {
   }
 
   function chooseModifiers(p, preset, done) {
-    const selected = new Set(preset);
-    modal({
-      title: p.variant_name ? `${p.name} (${p.variant_name})` : p.name,
-      body: `<div class="stack" data-mods>${p.modifier_groups.map((g) => `
-        <fieldset class="mod-group"><legend><b>${esc(g.name)}</b>
-          <span class="muted small">${g.required ? 'required' : 'optional'}${g.multiple ? ', choose any' : ', choose one'}</span></legend>
-          <div class="mod-options">${g.options.map((o) => `<label class="mod-option">
-            <input type="${g.multiple ? 'checkbox' : 'radio'}" name="g-${g.id}" value="${o.id}" ${selected.has(o.id) ? 'checked' : ''}>
-            <span>${esc(o.name)}</span>${o.price_cents ? `<span class="muted small">${o.price_cents > 0 ? '+' : ''}${money(o.price_cents)}</span>` : ''}
-          </label>`).join('')}
-          ${!g.required && !g.multiple ? `<label class="mod-option"><input type="radio" name="g-${g.id}" value="" ${g.options.some((o) => selected.has(o.id)) ? '' : 'checked'}><span class="muted">None</span></label>` : ''}
-          </div></fieldset>`).join('')}
-        <p class="error-text" data-err></p></div>`,
-      foot: `<button class="btn" data-close>Cancel</button><button class="btn primary lg" data-ok>${preset.length ? 'Update' : 'Add'} · <span data-price></span></button>`,
-      onOpen: (el, close) => {
-        const ids = () => [...el.querySelectorAll('[data-mods] input:checked')].map((i) => i.value).filter(Boolean);
-        const showPrice = () => {
-          const r = applyModifiers(p, ids());
-          el.querySelector('[data-price]').textContent = money(priceOf(p) + (r.extra_cents || 0));
-        };
-        el.querySelector('[data-mods]').addEventListener('change', showPrice);
-        showPrice();
-        el.querySelector('[data-ok]').addEventListener('click', () => {
-          const chosen = ids();
-          const r = applyModifiers(p, chosen);
-          if (r.error) { el.querySelector('[data-err]').textContent = r.error; return; }
-          close();
-          done(chosen);
-        });
-      },
-    });
+    pickModifiers(p, { preset, basePrice: priceOf(p) }).then((r) => { if (r) done(r.ids); });
   }
 
   // ---------------------------------------------------------------- events
@@ -715,6 +696,9 @@ export async function render(root) {
       payments,
       customer_email: basket.customer_email || undefined,
       customer_id: basket.customer?.id,
+      table_order_id: basket.table?.order_id,
+      // The table is closed by the payment that leaves nothing in the basket.
+      close_table_order: !partLines || partLines.reduce((s2, l) => s2 + l.qty, 0) === basket.lines.reduce((s2, l) => s2 + l.qty, 0),
       // Points are used on the whole basket, not on one person's share.
       redeem_points: partLines ? 0 : basket.redeem_points || 0,
       sold_at: new Date().toISOString(),

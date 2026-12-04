@@ -11,6 +11,9 @@ const ROUTES = {
   verify: { load: () => import('./views/verify.js'), public: true, anyone: true },
   pos: { load: () => import('./views/pos.js'), label: 'Sell', perm: 'pos.sell', full: true },
   sales: { load: () => import('./views/sales.js'), label: 'Sales', perm: 'sales.view' },
+  // US-409: table service, only shown when a store has tables.
+  tables: { load: () => import('./views/tables.js'), label: 'Tables', perm: 'pos.sell', when: (me) => me.stores?.some((s) => s.has_tables) },
+  kitchen: { load: () => import('./views/kitchen.js'), label: 'Kitchen', perm: 'pos.sell', when: (me) => me.stores?.some((s) => s.has_tables) },
   shift: { load: () => import('./views/shift.js'), label: 'Shift', perm: 'shift.operate' },
   products: { load: () => import('./views/products.js'), label: 'Products', perm: 'products.manage' },
   modifiers: { load: () => import('./views/modifiers.js'), perm: 'products.manage' },
@@ -111,6 +114,7 @@ function renderShell(root, active) {
   const links = Object.entries(ROUTES)
     .filter(([, r]) => !r.public && r.label)
     .filter(([, r]) => (r.platform ? me.is_platform_admin : !platform && (!r.perm || can(r.perm))))
+    .filter(([, r]) => !r.when || r.when(me))
     .map(([k, r]) => `<a href="#/${k}" class="${k === active ? 'active' : ''}">${r.label}</a>`).join('');
   const reg = currentRegister();
   const trial = !platform && me.tenant.subscription_status === 'trialing'

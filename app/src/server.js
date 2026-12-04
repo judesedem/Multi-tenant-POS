@@ -16,6 +16,7 @@ import purchasingRoutes from './routes/purchasing.js';
 import customerRoutes from './routes/customers.js';
 import priceListRoutes from './routes/priceLists.js';
 import modifierRoutes from './routes/modifiers.js';
+import tableRoutes from './routes/tables.js';
 import platformRoutes from './routes/platform.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -51,6 +52,7 @@ export function createApp() {
   app.use('/api/customers', customerRoutes);
   app.use('/api/price-lists', priceListRoutes);
   app.use('/api/modifiers', modifierRoutes);
+  app.use('/api/tables', tableRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
   app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));
