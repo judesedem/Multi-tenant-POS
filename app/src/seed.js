@@ -161,7 +161,7 @@ const TENANTS = [
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -207,6 +207,12 @@ async function seedTenant(def, index) {
                           VALUES ($1, $2, $3, $4, $5) RETURNING id`,
       [tid, user.id, s.role, s.pin ? await bcrypt.hash(s.pin, 10) : null, createdAt])).rows[0];
       members.push({ id: m.id, role: s.role, name: s.name });
+    }
+    // US-203: an example custom role for shops (assign it from the Staff screen).
+    if (['retail', 'cafe'].includes(def.business_type)) {
+      await q(`INSERT INTO roles (tenant_id, name, description, permissions, discount_limit_pct, created_at)
+               VALUES ($1, 'Supervisor', 'Senior cashier who can approve refunds and discounts on the shop floor', $2, 25, $3)`,
+      [tid, ['approve', 'pos.sell', 'reports.view', 'sales.refund', 'sales.view', 'shift.operate'], createdAt]);
     }
     const sellers = members.filter((m) => ['owner', 'manager', 'cashier'].includes(m.role));
     const cashiers = sellers.filter((m) => m.role !== 'owner');
