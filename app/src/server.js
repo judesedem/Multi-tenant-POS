@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { adminPool } from './db.js';
-import { authenticate, requireTenant } from './auth.js';
+import { authenticate, authenticateBackground, requireTenant } from './auth.js';
 import { HttpError } from './http.js';
 import authRoutes from './routes/auth.js';
 import settingsRoutes from './routes/settings.js';
@@ -17,6 +17,7 @@ import customerRoutes from './routes/customers.js';
 import priceListRoutes from './routes/priceLists.js';
 import modifierRoutes from './routes/modifiers.js';
 import tableRoutes from './routes/tables.js';
+import registerRoutes, { checkSilentRegisters, heartbeat } from './routes/registers.js';
 import momoRoutes, { momoWebhook } from './routes/momo.js';
 import { reconcilePending } from './momo.js';
 import { capturePending } from './acquirer.js';
@@ -44,6 +45,8 @@ export function createApp() {
   });
 
   app.post('/api/webhooks/momo', momoWebhook);
+  // US-904: background heartbeat; accepted on a locked screen and not counted as activity.
+  app.post('/api/registers/:id/heartbeat', authenticateBackground, requireTenant, heartbeat);
   app.use('/api/auth', authRoutes);
   app.use('/api/platform', authenticate, platformRoutes);
   app.use('/api', authenticate, requireTenant);
@@ -59,6 +62,7 @@ export function createApp() {
   app.use('/api/modifiers', modifierRoutes);
   app.use('/api/tables', tableRoutes);
   app.use('/api/momo', momoRoutes);
+  app.use('/api/registers', registerRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
   app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));
@@ -79,6 +83,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   app.listen(config.port, () => console.log(`[server] TillCloud POS listening on :${config.port}`));
   // US-503: catch lost mobile money webhooks and expire unanswered requests.
   setInterval(() => reconcilePending().catch((err) => console.error('[momo] reconciliation failed', err)), 30_000).unref();
+  // US-904: alert managers about registers in use that stopped reporting in.
+  setInterval(() => checkSilentRegisters().catch((err) => console.error('[registers] check failed', err)), 60_000).unref();
   // US-903: capture offline card payments once the gateway can be reached.
   setInterval(() => capturePending().catch((err) => console.error('[cards] capture failed', err)), 30_000).unref();
 }

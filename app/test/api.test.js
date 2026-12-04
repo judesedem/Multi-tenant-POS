@@ -1032,3 +1032,42 @@ test('offline cards: kept as pending, captured when the gateway answers, limited
   await api(`/sales/payments/${overIssue.id}/resolve`, 'POST', { note: 'Test tidy-up' });
   await policy('0');
 });
+
+// ---------------------------------------------------------------- US-904 register heartbeat
+
+test('registers: heartbeat does not keep a session awake; silent registers with a shift alert once', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const beat = (token, queued = 0) => api(`/registers/${A.register}/heartbeat`, 'POST', { queued_sales: queued }, token);
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await beat(cashier, 2)).status, 204);
+  let reg = (await api('/registers/status')).data.registers.find((r) => r.id === A.register);
+  assert.deepEqual([reg.status, reg.queued_sales], ['online', 2]);
+  assert.equal((await api('/registers/status', 'GET', undefined, cashier)).status, 403);
+
+  // A heartbeat from a locked screen is accepted and does not unlock or refresh the session.
+  await adminPool.query("UPDATE sessions SET last_seen_at = now() - interval '2 hours' WHERE id = (SELECT id FROM sessions WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 1)");
+  assert.equal((await beat(cashier)).status, 204);
+  assert.equal((await api('/sales', 'GET', undefined, cashier)).data.locked, true, 'still locked');
+
+  // Silent for longer than the business allows, with a shift open: one alert to managers.
+  assert.equal((await api('/registers/silence', 'PUT', { minutes: 2 })).status, 400);
+  assert.equal((await api('/registers/silence', 'PUT', { minutes: 10 })).status, 200);
+  await adminPool.query("UPDATE registers SET last_seen_at = now() - interval '11 minutes' WHERE id = $1", [A.register]);
+  const { checkSilentRegisters } = await import('../src/routes/registers.js');
+  const before = outbox.length;
+  assert.ok((await checkSilentRegisters()) >= 1);
+  const mail = outbox.slice(before).find((m) => m.to === A.email);
+  assert.ok(mail, 'the owner was emailed');
+  assert.match(mail.subject, /has not been in touch/);
+  assert.equal(await checkSilentRegisters(), 0, 'only once per silence');
+  reg = (await api('/registers/status')).data.registers.find((r) => r.id === A.register);
+  assert.equal(reg.status, 'silent');
+
+  // It comes back: the alert clears and the return is logged.
+  assert.equal((await beat(A.token)).status, 204);
+  reg = (await api('/registers/status')).data.registers.find((r) => r.id === A.register);
+  assert.deepEqual([reg.status, reg.silence_alerted_at], ['online', null]);
+  const back = await withTenant(A.id, async (c) => (await c.query("SELECT 1 FROM audit_log WHERE action = 'register.back_online'")).rowCount);
+  assert.equal(back, 1);
+  await api('/registers/silence', 'PUT', { minutes: 30 });
+});

@@ -107,7 +107,7 @@ export async function render(root) {
   async function stores(el) {
     const [data, lists] = await Promise.all([api('/stores'), api('/price-lists')]);
     el.innerHTML = `<div class="row end" style="margin-bottom:1rem">
-        <button class="btn" data-add-store>Add store</button><button class="btn primary" data-add-reg>Add register</button></div>
+        <a class="btn" href="#/registers">Register status</a><button class="btn" data-add-store>Add store</button><button class="btn primary" data-add-reg>Add register</button></div>
       <div class="grid-2">${data.stores.map((s) => `<div class="card"><h2>${esc(s.name)}</h2><p class="muted small">${esc(s.address)}</p>
         <label class="field" style="margin-bottom:.75rem"><span>Prices</span><select data-store-list="${s.id}">
           <option value="">Normal prices</option>${lists.map((l) => `<option value="${l.id}" ${l.id === s.price_list_id ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}

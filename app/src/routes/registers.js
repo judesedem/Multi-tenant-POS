@@ -1,0 +1,106 @@
+// US-904: register heartbeats, the register status page, and alerts when a
+// register in use stops reporting in.
+import { Router } from 'express';
+import { requirePermission } from '../auth.js';
+import { withAdmin } from '../db.js';
+import { audit, int, notFound, str, tx, uuid } from '../http.js';
+import { sendMail } from '../mailer.js';
+import { config } from '../config.js';
+import { sqlHasPermission, sqlHasPermissionParams } from '../permissions.js';
+
+const router = Router();
+const ONLINE_SECONDS = 150; // a till beats every minute; two missed beats count as quiet
+
+/** POST /api/registers/:id/heartbeat (mounted with background authentication). */
+export async function heartbeat(req, res) {
+  if (!req.auth.permissions.includes('pos.sell')) return res.status(403).json({ error: 'You do not have permission to do that' });
+  const id = uuid(req.params.id);
+  const queued = int(req.body?.queued_sales ?? 0, { field: 'Queued sales', min: 0, max: 100000 });
+  const version = str(req.body?.app_version, { field: 'Version', max: 40 });
+  await tx(req, async (c) => {
+    const r = (await c.query(
+      `UPDATE registers SET last_seen_at = now(), last_seen_by = $2, queued_sales = $3, app_version = $4
+        WHERE id = $1 AND active RETURNING name, silence_alerted_at AS alerted`,
+      [id, req.auth.memberId, queued, version])).rows[0];
+    if (!r) throw notFound('Register not found');
+    if (r.alerted) {
+      await c.query('UPDATE registers SET silence_alerted_at = NULL WHERE id = $1', [id]);
+      await audit(c, req, 'register.back_online', 'register', id, { register: r.name, queued_sales: queued });
+    }
+  });
+  res.status(204).end();
+}
+
+// The register status page: every till, when it last reported, open shift, offline sales waiting.
+router.get('/status', requirePermission('reports.view'), async (req, res) => {
+  res.json(await tx(req, async (c) => {
+    const { register_silence_minutes: minutes } = (await c.query('SELECT register_silence_minutes FROM tenants')).rows[0];
+    const rows = (await c.query(
+      `SELECT r.id, r.name, st.name AS store_name, r.last_seen_at, r.queued_sales, r.app_version, r.silence_alerted_at,
+              extract(epoch FROM now() - r.last_seen_at)::int AS silent_seconds, u.full_name AS last_seen_by_name,
+              sh.id AS shift_id, sh.opened_at AS shift_opened_at, ou.full_name AS shift_opened_by
+         FROM registers r JOIN stores st ON st.id = r.store_id
+         LEFT JOIN memberships m ON m.id = r.last_seen_by LEFT JOIN users u ON u.id = m.user_id
+         LEFT JOIN shifts sh ON sh.register_id = r.id AND sh.closed_at IS NULL
+         LEFT JOIN memberships om ON om.id = sh.opened_by LEFT JOIN users ou ON ou.id = om.user_id
+        WHERE r.active ORDER BY st.name, r.name`)).rows;
+    return {
+      silence_minutes: minutes,
+      registers: rows.map((r) => ({
+        ...r,
+        status: r.last_seen_at == null ? 'never'
+          : r.silent_seconds <= ONLINE_SECONDS ? 'online'
+            : r.silent_seconds > minutes * 60 ? (r.shift_id ? 'silent' : 'off') : 'quiet',
+      })),
+    };
+  }));
+});
+
+router.put('/silence', requirePermission('settings.manage'), async (req, res) => {
+  const minutes = int(req.body?.minutes, { field: 'Minutes', min: 5, max: 1440 });
+  await tx(req, async (c) => {
+    await c.query('UPDATE tenants SET register_silence_minutes = $1', [minutes]);
+    await audit(c, req, 'settings.register_silence_changed', 'tenant', req.auth.tenantId, { minutes });
+  });
+  res.json({ silence_minutes: minutes });
+});
+
+export default router;
+
+/**
+ * Finds registers with an open shift that have not reported in for longer
+ * than their business allows and emails the people who manage settings, once
+ * per silence. Runs for every active business; returns the alerts sent.
+ */
+export async function checkSilentRegisters() {
+  const silent = await withAdmin(async (c) => (await c.query(
+    `UPDATE registers r SET silence_alerted_at = now()
+       FROM tenants t, stores st, shifts sh
+      WHERE t.id = r.tenant_id AND st.id = r.store_id AND sh.register_id = r.id AND sh.closed_at IS NULL
+        AND t.status = 'active' AND r.active AND r.silence_alerted_at IS NULL
+        AND coalesce(r.last_seen_at, sh.opened_at) < now() - make_interval(mins => t.register_silence_minutes)
+      RETURNING r.id, r.tenant_id, r.name, r.last_seen_at, r.queued_sales, st.name AS store_name, t.name AS business,
+                t.register_silence_minutes AS minutes`)).rows);
+  for (const r of silent) {
+    const recipients = await withAdmin(async (c) => (await c.query(
+      `SELECT u.email, u.full_name FROM memberships m JOIN users u ON u.id = m.user_id
+        WHERE m.tenant_id = $3 AND m.active AND ${sqlHasPermission('m', 1)}`,
+      [...sqlHasPermissionParams('settings.manage'), r.tenant_id])).rows);
+    await withAdmin((c) => c.query(
+      `INSERT INTO audit_log (tenant_id, actor_name, action, entity, entity_id, details)
+       VALUES ($1, 'System', 'register.silent', 'register', $2, $3)`,
+      [r.tenant_id, String(r.id), { register: r.name, store: r.store_name, last_seen_at: r.last_seen_at, minutes: r.minutes }]));
+    for (const to of recipients) {
+      await sendMail({
+        to: to.email,
+        subject: `${r.name} at ${r.store_name} has not been in touch for ${r.minutes}+ minutes`,
+        text: `Hi ${to.full_name},\n\n${r.name} at ${r.store_name} (${r.business}) has an open shift but has not reported in `
+          + `${r.last_seen_at ? `since ${new Date(r.last_seen_at).toISOString().replace('T', ' ').slice(0, 16)} UTC` : 'since the shift opened'}.\n`
+          + `It may be offline, switched off, or have lost power. Sales made offline are kept on the device and sync when it reconnects`
+          + `${r.queued_sales ? ` (${r.queued_sales} were waiting at its last check-in)` : ''}.\n\n`
+          + `Register status: ${config.appUrl}/#/registers`,
+      }).catch((err) => console.error('[registers] alert email failed:', err.message));
+    }
+  }
+  return silent.length;
+}

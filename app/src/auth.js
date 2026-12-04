@@ -48,8 +48,16 @@ export function authenticate(req, res, next) {
 export function authenticateAllowLocked(req, res, next) {
   return authenticateWith(req, res, next, true);
 }
+/**
+ * For automatic background calls (the register heartbeat, US-904): accepted
+ * while the screen is locked, and never counted as someone using the device,
+ * so it cannot keep a session from locking.
+ */
+export function authenticateBackground(req, res, next) {
+  return authenticateWith(req, res, next, true, true);
+}
 
-async function authenticateWith(req, _res, next, allowLocked) {
+async function authenticateWith(req, _res, next, allowLocked, background = false) {
   const header = req.get('authorization') || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return next(new HttpError(401, 'Please sign in'));
@@ -77,7 +85,7 @@ async function authenticateWith(req, _res, next, allowLocked) {
     return next(new HttpError(401, 'Locked after inactivity. Enter your PIN to continue.', { locked: true }));
   }
   // Record activity at most every 30 seconds to keep writes down.
-  if (!locked && Number(session.idle_seconds) > 30) {
+  if (!locked && !background && Number(session.idle_seconds) > 30) {
     await adminPool.query('UPDATE sessions SET last_seen_at = now() WHERE id = $1', [session.id]);
   }
 

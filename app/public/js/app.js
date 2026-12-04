@@ -18,6 +18,7 @@ const ROUTES = {
   products: { load: () => import('./views/products.js'), label: 'Products', perm: 'products.manage' },
   modifiers: { load: () => import('./views/modifiers.js'), perm: 'products.manage' },
   'price-lists': { load: () => import('./views/priceLists.js'), perm: 'products.manage' },
+  registers: { load: () => import('./views/registers.js'), perm: 'reports.view' },
   customers: { load: () => import('./views/customers.js'), label: 'Customers', perm: 'customers.manage' },
   inventory: { load: () => import('./views/inventory.js'), label: 'Inventory', perm: 'inventory.manage' },
   purchasing: { load: () => import('./views/purchasing.js'), label: 'Purchasing', perm: 'inventory.manage' },
@@ -218,6 +219,16 @@ setInterval(() => {
     api('/auth/me').catch(() => {});
   }
 }, 15_000);
+
+// US-904: a device that is a register reports in every minute (also while
+// locked), with the number of offline sales it is holding.
+function registerHeartbeat() {
+  const reg = state.me?.scope === 'tenant' && can('pos.sell') ? currentRegister() : null;
+  if (!reg || !state.online) return;
+  api(`/registers/${reg.id}/heartbeat`, { method: 'POST', body: { queued_sales: queuedSales().length, app_version: '1' } }).catch(() => {});
+}
+setInterval(registerHeartbeat, 60_000);
+setTimeout(registerHeartbeat, 5_000);
 
 window.addEventListener('pos:locked', lock);
 window.addEventListener('pos:mfa-setup', () => { if (!location.hash.startsWith('#/account')) loadMe().then(() => go('account')).catch(() => {}); });

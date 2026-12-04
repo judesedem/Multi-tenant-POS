@@ -548,6 +548,17 @@ async function seedTenant(def, index) {
       }
     }
 
+    // Register heartbeats (US-904): tills with an open shift reported in a
+    // moment ago, except the café's Patio till, which went quiet with 3
+    // offline sales on it (managers were alerted).
+    await q(`UPDATE registers r SET last_seen_at = now() - (random() * interval '50 seconds'),
+                    last_seen_by = (SELECT opened_by FROM shifts sh WHERE sh.register_id = r.id AND sh.closed_at IS NULL LIMIT 1)
+              WHERE r.tenant_id = $1 AND EXISTS (SELECT 1 FROM shifts sh WHERE sh.register_id = r.id AND sh.closed_at IS NULL)`, [tid]);
+    if (def.business_type === 'cafe') {
+      await q(`UPDATE registers SET last_seen_at = now() - interval '47 minutes', queued_sales = 3,
+                      silence_alerted_at = now() - interval '17 minutes' WHERE tenant_id = $1 AND name = 'Patio'`, [tid]);
+    }
+
     // Price lists (US-306), set up after the trading history above: trade
     // prices at the corner shop for two regulars, and dearer airport prices
     // at the café's Airport City store.
