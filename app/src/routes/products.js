@@ -5,6 +5,14 @@ import { moveStock } from '../inventory.js';
 import { modifierGroupsSql } from './modifiers.js';
 
 const router = Router();
+// US-1402: the catalog is head office's. Staff limited to some stores change
+// prices and the menu for their stores through store overrides instead.
+router.use((req, res, next) => {
+  if (req.method !== 'GET' && req.auth?.storeIds) {
+    return res.status(403).json({ error: 'The catalog is managed by head office. Use Store catalog to change prices or the menu in your store.' });
+  }
+  next();
+});
 
 const SELECT = `
   SELECT p.*, c.name AS category_name, c.color AS category_color,
@@ -20,8 +28,10 @@ router.get('/', async (req, res) => {
   const includeInactive = req.query.all === '1';
   const q = req.query.q ? `%${String(req.query.q).toLowerCase()}%` : null;
   const storeId = req.query.store_id ? uuid(req.query.store_id, 'store_id') : null;
+  const till = req.query.till === '1';
   const rows = await tx(req, async (c) => (await c.query(
     `SELECT x.*, CASE WHEN x.track_stock THEN coalesce(sl.qty, 0) END AS stock_qty,
+            so.price_cents AS store_price_cents, coalesce(so.available, true) AS available_here,
             (SELECT coalesce(jsonb_object_agg(i.price_list_id, i.price_cents), '{}')
                FROM price_list_items i WHERE i.product_id = x.id) AS list_prices,
             ${modifierGroupsSql('x')} AS modifier_groups
@@ -29,8 +39,10 @@ router.get('/', async (req, res) => {
      WHERE ($1 OR p.active)
        AND ($2::text IS NULL OR lower(p.name) LIKE $2 OR lower(p.sku) LIKE $2 OR p.barcode LIKE $2)) x
        LEFT JOIN stock_levels sl ON sl.product_id = x.id AND sl.store_id = $3
+       LEFT JOIN store_product_overrides so ON so.product_id = x.id AND so.store_id = $3
+     WHERE NOT ($4 AND so.available IS FALSE)
      ORDER BY (SELECT sort_order FROM categories WHERE id = x.category_id) NULLS LAST, x.name, x.variant_name`,
-    [includeInactive, q, storeId])).rows);
+    [includeInactive, q, storeId, till])).rows);
   res.json(rows);
 });
 

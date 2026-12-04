@@ -43,6 +43,7 @@ import domainRoutes, { branding } from './routes/domains.js';
 import { runDomainJobs } from './domains.js';
 import helpRoutes from './routes/help.js';
 import headOfficeRoutes from './routes/headOffice.js';
+import storeCatalogRoutes from './routes/storeCatalog.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
 import { tx } from './http.js';
@@ -116,6 +117,7 @@ export function createApp() {
   app.use('/api/accounting', accountingRoutes);
   app.use('/api/ecommerce', ecommerceRoutes);
   app.use('/api/head-office', headOfficeRoutes);
+  app.use('/api/store-catalog', storeCatalogRoutes);
   app.use('/api/domains', requireFeature('custom_domains'), domainRoutes);
   app.use('/api/purchasing', purchasingRoutes);
   app.use('/api/customers', customerRoutes);

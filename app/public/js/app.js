@@ -19,6 +19,7 @@ const ROUTES = {
   products: { load: () => import('./views/products.js'), label: 'Products', perm: 'products.manage' },
   modifiers: { load: () => import('./views/modifiers.js'), perm: 'products.manage' },
   'price-lists': { load: () => import('./views/priceLists.js'), perm: 'products.manage' },
+  'store-catalog': { load: () => import('./views/storeCatalog.js'), label: 'Store catalog', perm: 'products.manage', when: (me) => me.stores?.length > 1 || Boolean(me.user?.store_ids) },
   privacy: { load: () => import('./views/privacy.js'), perm: 'settings.manage' },
   registers: { load: () => import('./views/registers.js'), perm: 'reports.view' },
   customers: { load: () => import('./views/customers.js'), label: 'Customers', perm: 'customers.manage' },

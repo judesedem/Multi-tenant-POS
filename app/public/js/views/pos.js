@@ -34,7 +34,7 @@ export async function render(root) {
   const catalogKey = tenantKey('catalog');
   let products = [];
   try {
-    products = await api(`/products?store_id=${register.store_id}`);
+    products = await api(`/products?store_id=${register.store_id}&till=1`);
     localStorage.setItem(catalogKey, JSON.stringify(products));
   } catch (err) {
     if (!err.network) throw err;

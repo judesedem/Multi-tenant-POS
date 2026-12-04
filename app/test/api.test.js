@@ -25,6 +25,8 @@ import { purgeClosedAccounts } from '../src/routes/account.js';
 import { periodFor, runScheduledReports } from '../src/scheduledReports.js';
 import zlib from 'node:zlib';
 import http from 'node:http';
+import { resolvePrice } from '../public/shared/calc.js';
+import { withinLimit } from '../src/routes/storeCatalog.js';
 
 const run = crypto.randomBytes(3).toString('hex');
 const A = { slug: `test-a-${run}`, email: `owner-a-${run}@example.test` };
@@ -87,8 +89,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -2598,3 +2600,126 @@ test('head office: every store today against last week; staff limited to their s
   assert.equal((await api('/head-office', 'GET', undefined, mgr)).data.stores.length, 2);
   assert.equal((await api('/staff')).data.find((s) => s.id === added.data.id).store_ids, null);
 });
+
+// ---------------------------------------------------------------- US-1402 franchise catalog
+
+test('store prices: customer list, then store price, then store list, then central; limits are inclusive', () => {
+  const p = { price_cents: 1000, store_price_cents: 1150, list_prices: { c: 800, s: 900 } };
+  assert.deepEqual(resolvePrice(p, { customerListId: 'c', storeListId: 's' }), { cents: 800, listId: 'c' });
+  assert.equal(resolvePrice(p, { storeListId: 's' }).cents, 1150);
+  assert.equal(resolvePrice({ ...p, store_price_cents: null }, { storeListId: 's' }).cents, 900);
+  assert.equal(resolvePrice({ price_cents: 1000 }).cents, 1000);
+  assert.equal(withinLimit(1200, 1000, 20), true);
+  assert.equal(withinLimit(1201, 1000, 20), false);
+  assert.equal(withinLimit(800, 1000, 20), true);
+  assert.equal(withinLimit(5000, 1000, null), true);
+});
+
+test('franchise catalog: central catalog, store overrides within head office rules, visible and audited', async () => {
+  const M = { slug: `test-m-${run}`, email: `owner-m-${run}@example.test` };
+  await signup(M);
+  await adminPool.query("UPDATE tenants SET plan_code = 'growth' WHERE id = $1", [M.id]);
+  const api = (path, method = 'GET', body, token = M.token) => call(path, { token, method, body });
+  const uptown = (await api('/stores', 'POST', { name: 'Uptown' })).data.id;
+  const reg = await api('/registers', 'POST', { store_id: uptown, name: 'Uptown till' });
+  assert.equal(reg.status, 201, JSON.stringify(reg.data));
+  const gadget = await api('/products', 'POST', { name: 'Gadget', sku: 'G-1', price: '20.00', track_stock: false });
+  assert.equal(gadget.status, 201, JSON.stringify(gadget.data));
+  const G = gadget.data.id;
+  await api('/inventory/adjustments', 'POST', { store_id: uptown, product_id: M.product, reason: 'received', qty: 20 });
+
+  assert.deepEqual((await api('/store-catalog/rules')).data, { mode: 'price_and_menu', max_pct: null });
+  assert.equal((await api('/store-catalog/rules', 'PUT', { mode: 'any' })).status, 400);
+  assert.deepEqual((await api('/store-catalog/rules', 'PUT', { mode: 'price_and_menu', max_pct: 20 })).data, { mode: 'price_and_menu', max_pct: 20 });
+
+  // A franchisee manager for Uptown only.
+  const added = await api('/staff', 'POST', { full_name: 'Uma Manager', email: `mgr-m-${run}@example.test`, role: 'manager', store_ids: [uptown] });
+  assert.equal(added.status, 201);
+  const mgr = (await call('/auth/login', { method: 'POST', body: { email: `mgr-m-${run}@example.test`, password: added.data.temp_password } })).data.token;
+  const as = (path, method = 'GET', body) => api(path, method, body, mgr);
+
+  // The central catalog is head office's.
+  assert.equal((await as(`/products/${M.product}`, 'PUT', { name: 'Widget', sku: 'W-1', price: '5.00' })).status, 403);
+  assert.equal((await as('/products', 'POST', { name: 'Local thing', sku: 'L-1', price: '1.00' })).status, 403);
+  assert.equal((await as('/store-catalog/rules', 'PUT', { mode: 'off' })).status, 403);
+
+  // Overrides within the rules, with a reason.
+  assert.equal((await as(`/store-catalog/${uptown}/${M.product}`, 'PUT', { price_cents: 1300, reason: 'Rent' })).status, 400, 'more than 20% above');
+  assert.equal((await as(`/store-catalog/${uptown}/${M.product}`, 'PUT', { price_cents: 1150 })).status, 400, 'a reason is required');
+  const set = await as(`/store-catalog/${uptown}/${M.product}`, 'PUT', { price_cents: 1150, reason: 'Higher rent uptown' });
+  assert.equal(set.status, 200, JSON.stringify(set.data));
+  assert.equal(set.data.price_cents, 1150);
+  assert.equal((await as(`/store-catalog/${uptown}/${G}`, 'PUT', { available: false, reason: 'Not stocked here' })).status, 200);
+  assert.equal((await as(`/store-catalog/${M.store}/${M.product}`, 'PUT', { price_cents: 1100, reason: 'x' })).status, 403, 'not their store');
+
+  // The till at Uptown sells at the store price and without the gadget; the main store is unchanged.
+  const tillUp = (await api(`/products?store_id=${uptown}&till=1`)).data;
+  assert.equal(tillUp.find((p) => p.id === M.product).store_price_cents, 1150);
+  assert.equal(tillUp.some((p) => p.id === G), false);
+  assert.equal((await api(`/products?store_id=${uptown}`)).data.find((p) => p.id === G).available_here, false);
+  const tillMain = (await api(`/products?store_id=${M.store}&till=1`)).data;
+  assert.equal(tillMain.find((p) => p.id === M.product).store_price_cents, null);
+  assert.equal(tillMain.some((p) => p.id === G), true);
+
+  for (const r of [M.register, reg.data.id]) assert.equal((await api('/shifts/open', 'POST', { register_id: r, opening_float_cents: 0 })).status, 201);
+  const sale = (register, product, extra = {}) => api('/sales', 'POST', { register_id: register, idempotency_key: crypto.randomUUID(),
+    lines: [{ product_id: product, qty: 1 }], payments: [{ method: 'cash', amount_cents: 5000 }], ...extra });
+  const up = await sale(reg.data.id, M.product);
+  assert.equal(up.status, 201, JSON.stringify(up.data));
+  assert.equal(up.data.lines[0].unit_price_cents, 1150);
+  assert.equal((await sale(M.register, M.product)).data.lines[0].unit_price_cents, 1000);
+  assert.equal((await sale(reg.data.id, G)).status, 400, 'off the menu here');
+  assert.equal((await sale(reg.data.id, G, { offline: true })).status, 201, 'an offline sale made before the change still counts');
+  assert.equal((await sale(M.register, G)).status, 201);
+  // A store price list does not undercut the store's own price.
+  const list = (await api('/price-lists', 'POST', { name: 'Uptown list' })).data;
+  await api(`/price-lists/${list.id}/items`, 'PUT', { items: [{ product_id: M.product, price: '9.00' }] });
+  await adminPool.query('UPDATE stores SET price_list_id = $1 WHERE id = $2', [list.id, uptown]);
+  assert.equal((await sale(reg.data.id, M.product)).data.lines[0].unit_price_cents, 1150);
+
+  // Head office tightens the rules: prices only. Taking more items off is refused; putting one back is allowed.
+  await api('/store-catalog/rules', 'PUT', { mode: 'price', max_pct: 20 });
+  assert.equal((await as(`/store-catalog/${uptown}/${M.product}`, 'PUT', { available: false, reason: 'x' })).status, 403);
+  assert.equal((await as(`/store-catalog/${uptown}/${G}`, 'PUT', { available: true, reason: 'Back in stock' })).data.cleared, true);
+
+  // The central price moves: the store price is now more than 20% below and is flagged.
+  assert.equal((await api(`/products/${M.product}`, 'PUT', { name: 'Widget', sku: 'W-1', price: '15.00' })).status, 200);
+  const view = (await as(`/store-catalog?store_id=${uptown}`)).data;
+  const w = view.rows.find((r) => r.id === M.product);
+  assert.equal(w.central_price_cents, 1500);
+  assert.equal(w.store_price_cents, 1150);
+  assert.equal(w.diff_pct, -23.3);
+  assert.equal(w.out_of_range, true);
+  assert.equal(view.summary.out_of_range, 1);
+  assert.equal((await as(`/store-catalog?store_id=${M.store}`)).status, 403);
+
+  // Visible: head office sees every store's overrides; the franchisee only theirs.
+  await api(`/store-catalog/${M.store}/${G}`, 'PUT', { price_cents: 2100, reason: 'Flagship' });
+  assert.equal((await api('/store-catalog/overview')).data.rows.length, 2);
+  assert.deepEqual((await as('/store-catalog/overview')).data.rows.map((r) => r.store_name), ['Uptown']);
+
+  // Auditable: the history keeps every change with who, why and the central price then.
+  const hist = (await api(`/store-catalog/history?product_id=${M.product}`)).data;
+  assert.equal(hist.length, 1);
+  assert.equal(hist[0].actor_name, 'Uma Manager');
+  assert.equal(hist[0].reason, 'Higher rent uptown');
+  assert.equal(hist[0].central_price_cents, 1000);
+  assert.equal(hist[0].new_price_cents, 1150);
+  const gh = (await api(`/store-catalog/history?product_id=${G}`)).data;
+  assert.deepEqual(gh.map((e) => e.action), ['set', 'cleared', 'set']);
+  assert.deepEqual(gh.map((e) => e.store_id), [M.store, uptown, uptown]);
+  assert.equal(gh[2].new_available, false);
+  const audit = (await api('/audit?action=catalog.override_set')).data;
+  assert.ok(JSON.stringify(audit).includes('catalog.override_set'));
+  await withTenant(M.id, async (c) => {
+    await assert.rejects(c.query('UPDATE store_override_events SET reason = $1', ['edited']), /permission denied/);
+  });
+
+  // Off: stores sell the central catalog; reset clears what is left and keeps the history.
+  await api('/store-catalog/rules', 'PUT', { mode: 'off', max_pct: null });
+  assert.equal((await as(`/store-catalog/${uptown}/${M.product}`, 'PUT', { price_cents: 1400, reason: 'x' })).status, 403);
+  assert.equal((await as(`/store-catalog/${uptown}/reset`, 'POST', {})).data.reset, 1);
+  assert.equal((await api(`/products?store_id=${uptown}&till=1`)).data.find((p) => p.id === M.product).store_price_cents, null);
+  assert.equal((await api(`/store-catalog/history?store_id=${uptown}&product_id=${M.product}`)).data[0].action, 'reset');
+});
+
