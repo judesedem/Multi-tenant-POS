@@ -3328,3 +3328,55 @@ test('encryption: vault-mounted secrets, TLS to the database, HTTPS only, encryp
   assert.equal(sec.secrets.JWT_SECRET, 'environment');
   assert.ok(sec.warnings.some((w) => w.includes('JWT_SECRET')), 'secrets outside the vault are flagged');
 });
+
+// ---------------------------------------------------------------- US-1203 point-in-time recovery
+
+test('point-in-time recovery: WAL archived continuously, 7-day window from base backups, restore test tracked', async () => {
+  const setting = async (n) => (await adminPool.query(`SELECT current_setting($1) AS v`, [n])).rows[0].v;
+  assert.equal(await setting('archive_mode'), 'on');
+  assert.equal(await setting('wal_level'), 'replica');
+  assert.equal(await setting('archive_timeout'), '1min');
+  // A finished WAL segment reaches the archive.
+  const before = (await adminPool.query('SELECT archived_count FROM pg_stat_archiver')).rows[0].archived_count;
+  await adminPool.query('INSERT INTO restore_test_markers (token) VALUES ($1)', [`api-test-${run}`]);
+  const seg = (await adminPool.query('SELECT pg_walfile_name(pg_switch_wal()) AS f')).rows[0].f;
+  let archived = false;
+  for (let i = 0; i < 40 && !archived; i++) {
+    const a = (await adminPool.query('SELECT archived_count, last_archived_wal FROM pg_stat_archiver')).rows[0];
+    archived = a.archived_count > before && a.last_archived_wal >= seg;
+    if (!archived) await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.ok(archived, 'the segment was archived');
+  await adminPool.query('DELETE FROM restore_test_markers WHERE token = $1', [`api-test-${run}`]);
+
+  // The window runs from the oldest kept base backup to the last archived WAL.
+  const label = `test-${run}`;
+  await adminPool.query(`INSERT INTO pitr_base_backups (label, started_at, finished_at, size_bytes)
+    VALUES ($1, now() - interval '8 days 1 minute', now() - interval '8 days', 1048576)`, [label]);
+  try {
+    const admin = (await call('/auth/login', { method: 'POST', body: { email: `padmin-${run}@example.test`, password: 'admin-pass-1' } })).data.token;
+    assert.equal((await call('/platform/pitr', { token: A.token })).status, 403);
+    const p = (await call('/platform/pitr', { token: admin })).data;
+    assert.equal(p.settings.archive_mode, 'on');
+    assert.ok(p.window.days >= 7.9, JSON.stringify(p.window));
+    assert.ok(p.base_backups.some((b) => b.label === label));
+    assert.ok(!p.alerts.some((a) => a.includes('recovery window')), JSON.stringify(p.alerts));
+    assert.ok(!p.alerts.some((a) => a.includes('archiving is')), JSON.stringify(p.alerts));
+    // Only that old backup: none in the last day is flagged.
+    await adminPool.query('UPDATE pitr_base_backups SET deleted_at = now() WHERE label <> $1 AND deleted_at IS NULL RETURNING label', [label]).then(async (r) => {
+      try {
+        const q = (await call('/platform/pitr', { token: admin })).data;
+        assert.ok(q.alerts.includes('No base backup in the last 26 hours'), JSON.stringify(q.alerts));
+      } finally {
+        await adminPool.query('UPDATE pitr_base_backups SET deleted_at = NULL WHERE label = ANY ($1)', [r.rows.map((x) => x.label)]);
+      }
+    });
+    // A recorded restore test clears the overdue alert.
+    await call('/platform/compliance', { method: 'POST', token: admin, body: { kind: 'restore_test', notes: 'api test' } });
+    const after = (await call('/platform/pitr', { token: admin })).data;
+    assert.equal(after.restore_test.overdue, false);
+    assert.ok(!after.alerts.includes('The quarterly restore test is overdue'));
+  } finally {
+    await adminPool.query('DELETE FROM pitr_base_backups WHERE label = $1', [label]);
+  }
+});

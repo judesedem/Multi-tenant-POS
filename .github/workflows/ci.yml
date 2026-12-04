@@ -66,6 +66,8 @@ jobs:
         run: ./build.sh build && ./build.sh up
       - name: Test
         run: ./build.sh test
+      - name: Point-in-time restore drill (US-1203)
+        run: ./build.sh restore-test
       - name: Logs on failure
         if: failure()
         run: docker compose logs app --tail 200
