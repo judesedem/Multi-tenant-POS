@@ -1,0 +1,482 @@
+import { Router } from 'express';
+import bcrypt from 'bcryptjs';
+import crypto from 'node:crypto';
+import { adminPool, withAdmin } from '../db.js';
+import { requirePermission, revokeSessions } from '../auth.js';
+import { HttpError, audit, badRequest, conflict, notFound, str, tx, uuid, int } from '../http.js';
+import { DISCOUNT_LIMIT_PCT, PERMISSIONS, ROLES, permissionsFor } from '../permissions.js';
+
+const router = Router();
+
+async function planLimits(client) {
+  return (await client.query(
+    `SELECT p.* FROM plans p JOIN tenants t ON t.plan_code = p.code`,
+  )).rows[0];
+}
+
+// US-1101: plan limits are enforced on the server.
+async function enforceLimit(client, kind) {
+  const plan = await planLimits(client);
+  const sql = {
+    stores: 'SELECT count(*)::int AS n FROM stores WHERE active',
+    registers: 'SELECT count(*)::int AS n FROM registers WHERE active',
+    users: 'SELECT count(*)::int AS n FROM memberships WHERE active',
+  }[kind];
+  const { n } = (await client.query(sql)).rows[0];
+  const max = plan[`max_${kind}`];
+  if (n >= max) {
+    throw new HttpError(402, `Your ${plan.name} plan allows ${max} ${kind}. Upgrade your plan to add more.`);
+  }
+}
+
+// ---------------------------------------------------------------- business profile (US-104)
+
+router.put('/tenant', requirePermission('settings.manage'), async (req, res) => {
+  const b = req.body || {};
+  const fields = {
+    name: str(b.name, { field: 'Business name', required: true }),
+    address: str(b.address, { field: 'Address', max: 300 }),
+    phone: str(b.phone, { field: 'Phone', max: 40 }),
+    receipt_header: str(b.receipt_header, { field: 'Receipt header', max: 300 }),
+    receipt_footer: str(b.receipt_footer, { field: 'Receipt footer', max: 300 }),
+    timezone: str(b.timezone, { field: 'Timezone', required: true }),
+    currency: str(b.currency, { field: 'Currency', required: true }).toUpperCase(),
+    allow_negative_stock: Boolean(b.allow_negative_stock),
+  };
+  if (!/^[A-Z]{3}$/.test(fields.currency)) throw badRequest('Currency must be a 3-letter ISO code');
+  const tenant = await tx(req, async (client) => {
+    const current = (await client.query('SELECT currency FROM tenants')).rows[0];
+    if (current.currency !== fields.currency) {
+      const sold = (await client.query('SELECT 1 FROM sales LIMIT 1')).rowCount;
+      if (sold) throw conflict('Currency cannot be changed after the first sale. Contact support for help.');
+    }
+    if (!(await client.query('SELECT 1 FROM pg_timezone_names WHERE name = $1', [fields.timezone])).rowCount) {
+      throw badRequest(`Unknown timezone ${fields.timezone}`);
+    }
+    const row = (await client.query(
+      `UPDATE tenants SET name=$1, address=$2, phone=$3, receipt_header=$4, receipt_footer=$5, timezone=$6, currency=$7,
+              allow_negative_stock=$8
+       RETURNING id, name`, Object.values(fields))).rows[0];
+    await audit(client, req, 'settings.updated', 'tenant', row.id, fields);
+    return row;
+  });
+  res.json(tenant);
+});
+
+// ---------------------------------------------------------------- sign-in security (US-206, US-207)
+
+router.put('/tenant/security', requirePermission('settings.manage'), async (req, res) => {
+  const requireMfa = Boolean(req.body?.require_mfa);
+  const idle = int(req.body?.idle_lock_minutes, { field: 'Lock after', min: 1, max: 720 });
+  if (requireMfa && !req.auth.mfaEnabled) {
+    throw conflict('Turn on two-factor sign-in for your own account first (Settings → My account).');
+  }
+  const out = await tx(req, async (c) => {
+    const row = (await c.query(
+      'UPDATE tenants SET require_mfa = $1, idle_lock_minutes = $2 RETURNING require_mfa, idle_lock_minutes', [requireMfa, idle])).rows[0];
+    await audit(c, req, 'settings.security_updated', 'tenant', req.auth.tenantId, row);
+    return row;
+  });
+  res.json(out);
+});
+
+// ---------------------------------------------------------------- loyalty rules (US-703)
+
+router.put('/tenant/loyalty', requirePermission('settings.manage'), async (req, res) => {
+  const b = req.body || {};
+  const num = (v, field, min, max) => {
+    const n = Number(v);
+    if (v === '' || v == null || !Number.isFinite(n) || n < min || n > max) throw badRequest(`${field} must be between ${min} and ${max}`);
+    return Math.round(n * 100) / 100;
+  };
+  const f = {
+    loyalty_enabled: Boolean(b.loyalty_enabled),
+    loyalty_points_per_unit: num(b.loyalty_points_per_unit, 'Points per unit spent', 0, 1000),
+    loyalty_point_value_cents: num(b.loyalty_point_value_cents, 'Value of one point', 0.01, 100000),
+    loyalty_min_redeem_points: int(b.loyalty_min_redeem_points, { field: 'Minimum points to redeem', min: 1, max: 10_000_000 }),
+    loyalty_max_redeem_pct: int(b.loyalty_max_redeem_pct, { field: 'Largest share of a sale', min: 1, max: 100 }),
+  };
+  const out = await tx(req, async (c) => {
+    const row = (await c.query(
+      `UPDATE tenants SET loyalty_enabled = $1, loyalty_points_per_unit = $2, loyalty_point_value_cents = $3,
+              loyalty_min_redeem_points = $4, loyalty_max_redeem_pct = $5
+       RETURNING loyalty_enabled, loyalty_points_per_unit, loyalty_point_value_cents, loyalty_min_redeem_points, loyalty_max_redeem_pct`,
+      Object.values(f))).rows[0];
+    await audit(c, req, 'settings.loyalty_updated', 'tenant', req.auth.tenantId, f);
+    return row;
+  });
+  res.json(out);
+});
+
+// ---------------------------------------------------------------- stores & registers (US-301)
+
+router.get('/stores', async (req, res) => {
+  res.json(await tx(req, async (client) => ({
+    stores: (await client.query('SELECT * FROM stores ORDER BY created_at')).rows,
+    registers: (await client.query('SELECT * FROM registers ORDER BY created_at')).rows,
+  })));
+});
+
+router.post('/stores', requirePermission('settings.manage'), async (req, res) => {
+  const name = str(req.body?.name, { field: 'Store name', required: true });
+  const address = str(req.body?.address, { field: 'Address', max: 300 });
+  const store = await tx(req, async (client) => {
+    await enforceLimit(client, 'stores');
+    const row = (await client.query(
+      'INSERT INTO stores (tenant_id, name, address) VALUES (current_tenant_id(), $1, $2) RETURNING *', [name, address])).rows[0];
+    await audit(client, req, 'store.created', 'store', row.id, { name });
+    return row;
+  });
+  res.status(201).json(store);
+});
+
+router.post('/registers', requirePermission('settings.manage'), async (req, res) => {
+  const name = str(req.body?.name, { field: 'Register name', required: true });
+  const storeId = uuid(req.body?.store_id, 'store_id');
+  const reg = await tx(req, async (client) => {
+    await enforceLimit(client, 'registers');
+    if (!(await client.query('SELECT 1 FROM stores WHERE id = $1', [storeId])).rowCount) throw notFound('Store not found');
+    const row = (await client.query(
+      'INSERT INTO registers (tenant_id, store_id, name) VALUES (current_tenant_id(), $1, $2) RETURNING *',
+      [storeId, name])).rows[0];
+    await audit(client, req, 'register.created', 'register', row.id, { name });
+    return row;
+  });
+  res.status(201).json(reg);
+});
+
+// ---------------------------------------------------------------- taxes (US-307)
+
+router.get('/tax-rates', async (req, res) => {
+  res.json(await tx(req, async (c) => (await c.query('SELECT * FROM tax_rates ORDER BY is_default DESC, name')).rows));
+});
+
+router.post('/tax-rates', requirePermission('products.manage'), async (req, res) => {
+  const name = str(req.body?.name, { field: 'Tax name', required: true });
+  const pct = Number(req.body?.rate_pct);
+  if (!(pct >= 0 && pct < 100)) throw badRequest('Rate must be between 0 and 100 percent');
+  const row = await tx(req, async (client) => {
+    if (req.body?.is_default) await client.query('UPDATE tax_rates SET is_default = false');
+    const r = (await client.query(
+      `INSERT INTO tax_rates (tenant_id, name, rate, inclusive, is_default)
+       VALUES (current_tenant_id(), $1, $2, $3, $4) RETURNING *`,
+      [name, pct / 100, Boolean(req.body?.inclusive), Boolean(req.body?.is_default)])).rows[0];
+    await audit(client, req, 'tax_rate.created', 'tax_rate', r.id, { name, rate: pct, inclusive: r.inclusive });
+    return r;
+  });
+  res.status(201).json(row);
+});
+
+// ---------------------------------------------------------------- categories
+
+router.get('/categories', async (req, res) => {
+  res.json(await tx(req, async (c) => (await c.query('SELECT * FROM categories ORDER BY sort_order, name')).rows));
+});
+
+router.post('/categories', requirePermission('products.manage'), async (req, res) => {
+  const name = str(req.body?.name, { field: 'Category name', required: true, max: 60 });
+  const color = /^#[0-9a-f]{6}$/i.test(req.body?.color || '') ? req.body.color : '#0b6e4f';
+  const row = await tx(req, async (client) => {
+    const r = (await client.query(
+      `INSERT INTO categories (tenant_id, name, color, sort_order)
+       VALUES (current_tenant_id(), $1, $2, (SELECT coalesce(max(sort_order), 0) + 1 FROM categories))
+       ON CONFLICT (tenant_id, name) DO NOTHING RETURNING *`, [name, color])).rows[0];
+    if (!r) throw conflict('A category with that name already exists');
+    await audit(client, req, 'category.created', 'category', r.id, { name });
+    return r;
+  });
+  res.status(201).json(row);
+});
+
+// ---------------------------------------------------------------- staff (US-201, US-202, US-204)
+
+router.get('/staff', requirePermission('staff.manage'), async (req, res) => {
+  const rows = await tx(req, async (c) => (await c.query(
+    `SELECT m.id, m.role, m.role_id, coalesce(r.name, m.role) AS role_name, m.active, (m.pin_hash IS NOT NULL) AS has_pin,
+            m.created_at, u.full_name, u.email, (u.totp_enabled_at IS NOT NULL) AS mfa_enabled
+       FROM memberships m JOIN users u ON u.id = m.user_id LEFT JOIN roles r ON r.id = m.role_id
+      ORDER BY m.active DESC, u.full_name`)).rows);
+  // Sessions are kept away from the app role, so they are counted here.
+  const counts = new Map((await adminPool.query(
+    `SELECT member_id, count(*)::int AS n FROM sessions
+      WHERE tenant_id = $1 AND revoked_at IS NULL AND expires_at > now() GROUP BY member_id`,
+    [req.auth.tenantId])).rows.map((r) => [r.member_id, r.n]));
+  res.json(rows.map((r) => ({ ...r, active_sessions: counts.get(r.id) || 0 })));
+});
+
+// US-207: sign a staff member out on every device (lost phone, left the business...).
+router.post('/staff/:id/revoke-sessions', requirePermission('staff.manage'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const member = await tx(req, async (c) => {
+    const m = (await c.query('SELECT id, role, role_id FROM memberships WHERE id = $1', [id])).rows[0];
+    if (!m) throw notFound('Staff member not found');
+    if (m.role === 'owner' && req.auth.role !== 'owner') throw new HttpError(403, 'Only an owner can sign out another owner');
+    checkWithinOwnPermissions(req, await currentPermissions(c, m), 'sign out someone who has');
+    return m;
+  });
+  const r = await revokeSessions('member_id = $1 AND tenant_id = $2', [member.id, req.auth.tenantId], 'revoked by staff manager');
+  await tx(req, (c) => audit(c, req, 'staff.sessions_revoked', 'membership', id, { sessions: r.rowCount }));
+  res.json({ revoked: r.rowCount });
+});
+
+async function pinInUse(client, pin, exceptMemberId) {
+  const { rows } = await client.query('SELECT id, pin_hash FROM memberships WHERE pin_hash IS NOT NULL AND active');
+  for (const r of rows) {
+    if (r.id !== exceptMemberId && await bcrypt.compare(pin, r.pin_hash)) return true;
+  }
+  return false;
+}
+
+/**
+ * Works out the role being assigned: a built-in name in `role`, or a custom
+ * role's id in `role_id`. Nobody but an owner can hand out permissions they do
+ * not have themselves, so a manager cannot create a more powerful account.
+ */
+async function resolveRole(client, req, body, fallback = 'cashier') {
+  let target;
+  if (body?.role_id) {
+    const r = (await client.query('SELECT id, name, permissions FROM roles WHERE id = $1', [uuid(body.role_id, 'role_id')])).rows[0];
+    if (!r) throw badRequest('Unknown role');
+    target = { role: 'custom', role_id: r.id, name: r.name, permissions: r.permissions };
+  } else {
+    const role = String(body?.role || fallback);
+    if (!ROLES[role]) throw badRequest('Unknown role');
+    target = { role, role_id: null, name: role, permissions: permissionsFor(role) };
+  }
+  if (target.role === 'owner' && req.auth.role !== 'owner') throw new HttpError(403, 'Only an owner can grant the owner role');
+  checkWithinOwnPermissions(req, target.permissions, 'give someone');
+  return target;
+}
+
+function checkWithinOwnPermissions(req, permissions, verb) {
+  if (req.auth.role === 'owner') return;
+  const extra = permissions.filter((p) => !req.auth.permissions.includes(p));
+  if (extra.length) {
+    throw new HttpError(403, `You cannot ${verb} permissions you do not have yourself: ${extra.map((p) => PERMISSIONS[p] || p).join('; ')}`);
+  }
+}
+
+async function currentPermissions(client, m) {
+  if (m.role !== 'custom') return permissionsFor(m.role);
+  return (await client.query('SELECT permissions FROM roles WHERE id = $1', [m.role_id])).rows[0]?.permissions || [];
+}
+
+/**
+ * Adds a staff member. With no email service in the MVP, the response returns
+ * a one-time temporary password for the owner to hand over (stands in for the
+ * emailed invitation in US-201).
+ */
+router.post('/staff', requirePermission('staff.manage'), async (req, res) => {
+  const email = str(req.body?.email, { field: 'Email', required: true }).toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw badRequest('A valid email is required');
+  const fullName = str(req.body?.full_name, { field: 'Name', required: true });
+  const pin = req.body?.pin ? String(req.body.pin) : null;
+  if (pin && !/^\d{4,6}$/.test(pin)) throw badRequest('PIN must be 4 to 6 digits');
+
+  // Check the role before creating a login for someone.
+  await tx(req, (client) => resolveRole(client, req, req.body));
+
+  // Users are global, so the user row is written with the privileged pool; the
+  // membership is then written under the tenant's RLS context.
+  let tempPassword = null;
+  const userId = await withAdmin(async (client) => {
+    const existing = (await client.query('SELECT id FROM users WHERE email = $1', [email])).rows[0];
+    if (existing) return existing.id;
+    tempPassword = crypto.randomBytes(6).toString('base64url');
+    return (await client.query('INSERT INTO users (email, password_hash, full_name) VALUES ($1, $2, $3) RETURNING id',
+      [email, await bcrypt.hash(tempPassword, 10), fullName])).rows[0].id;
+  });
+
+  const member = await tx(req, async (client) => {
+    const target = await resolveRole(client, req, req.body);
+    await enforceLimit(client, 'users');
+    if (pin && await pinInUse(client, pin)) throw conflict('That PIN is already used by someone else');
+    const row = (await client.query(
+      `INSERT INTO memberships (tenant_id, user_id, role, role_id, pin_hash) VALUES (current_tenant_id(), $1, $2, $3, $4)
+       ON CONFLICT (tenant_id, user_id) DO NOTHING RETURNING id, role, role_id`,
+      [userId, target.role, target.role_id, pin ? await bcrypt.hash(pin, 10) : null])).rows[0];
+    if (!row) throw conflict('That person is already on your staff');
+    await audit(client, req, 'staff.added', 'membership', row.id, { email, role: target.name });
+    return row;
+  });
+  res.status(201).json({ ...member, email, temp_password: tempPassword });
+});
+
+router.put('/staff/:id', requirePermission('staff.manage'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const changes = {};
+  const out = await tx(req, async (client) => {
+    const current = (await client.query('SELECT * FROM memberships WHERE id = $1', [id])).rows[0];
+    if (!current) throw notFound('Staff member not found');
+    if (current.role === 'owner' && req.auth.role !== 'owner') throw new HttpError(403, 'Only an owner can change another owner');
+    checkWithinOwnPermissions(req, await currentPermissions(client, current), 'change someone who has');
+    let { role, role_id: roleId, active, pin_hash: pinHash } = current;
+    const wantsChange = (req.body?.role_id && req.body.role_id !== roleId)
+      || (!req.body?.role_id && req.body?.role !== undefined && req.body.role !== role);
+    if (wantsChange) {
+      const target = await resolveRole(client, req, req.body);
+      role = target.role;
+      roleId = target.role_id;
+      changes.role = target.name;
+    }
+    if (req.body?.active !== undefined) {
+      active = Boolean(req.body.active);
+      changes.active = active;
+    }
+    if (req.body?.pin) {
+      const pin = String(req.body.pin);
+      if (!/^\d{4,6}$/.test(pin)) throw badRequest('PIN must be 4 to 6 digits');
+      if (await pinInUse(client, pin, id)) throw conflict('That PIN is already used by someone else');
+      pinHash = await bcrypt.hash(pin, 10);
+      changes.pin = 'changed';
+    }
+    if (current.role === 'owner' && (role !== 'owner' || !active)) {
+      const owners = (await client.query("SELECT count(*)::int AS n FROM memberships WHERE role = 'owner' AND active")).rows[0].n;
+      if (owners <= 1) throw conflict('A business must keep at least one active owner');
+    }
+    await client.query('UPDATE memberships SET role=$1, role_id=$2, active=$3, pin_hash=$4 WHERE id=$5',
+      [role, roleId, active, pinHash, id]);
+    await audit(client, req, 'staff.updated', 'membership', id, changes);
+    return { id, role, role_id: roleId, active };
+  });
+  res.json(out);
+});
+
+// ---------------------------------------------------------------- custom roles (US-203)
+
+const ownerOnly = (req) => {
+  if (req.auth.role !== 'owner') throw new HttpError(403, 'Only an owner can create or change roles');
+};
+
+function roleFields(b) {
+  const name = str(b?.name, { field: 'Role name', required: true, max: 40 });
+  if (ROLES[name.toLowerCase()] || name.toLowerCase() === 'custom') throw badRequest(`"${name}" is a built-in role name. Choose another name.`);
+  if (!Array.isArray(b?.permissions) || !b.permissions.length) throw badRequest('Choose at least one permission');
+  const unknown = b.permissions.filter((p) => !PERMISSIONS[p]);
+  if (unknown.length) throw badRequest(`Unknown permission: ${unknown.join(', ')}`);
+  return {
+    name,
+    description: str(b.description, { field: 'Description', max: 200 }),
+    permissions: [...new Set(b.permissions)].sort(),
+    discount_limit_pct: int(b.discount_limit_pct ?? 0, { field: 'Discount limit', min: 0, max: 100 }),
+  };
+}
+
+const duplicateRole = (err) => {
+  if (err.code === '23505') throw conflict('A role with that name already exists');
+  throw err;
+};
+
+router.get('/roles', requirePermission('staff.manage'), async (req, res) => {
+  const custom = await tx(req, async (c) => (await c.query(
+    `SELECT r.*, (SELECT count(*)::int FROM memberships m WHERE m.role_id = r.id AND m.active) AS members
+       FROM roles r ORDER BY lower(r.name)`)).rows);
+  res.json({
+    permissions: PERMISSIONS,
+    builtin: Object.entries(ROLES).map(([name, permissions]) => ({ name, permissions, discount_limit_pct: DISCOUNT_LIMIT_PCT[name] ?? 0 })),
+    custom,
+  });
+});
+
+router.post('/roles', requirePermission('staff.manage'), async (req, res) => {
+  ownerOnly(req);
+  const f = roleFields(req.body);
+  const row = await tx(req, async (c) => {
+    const r = (await c.query(
+      `INSERT INTO roles (tenant_id, name, description, permissions, discount_limit_pct)
+       VALUES (current_tenant_id(), $1, $2, $3, $4) RETURNING *`, Object.values(f)).catch(duplicateRole)).rows[0];
+    await audit(c, req, 'role.created', 'role', r.id, f);
+    return r;
+  });
+  res.status(201).json(row);
+});
+
+router.put('/roles/:id', requirePermission('staff.manage'), async (req, res) => {
+  ownerOnly(req);
+  const id = uuid(req.params.id);
+  const f = roleFields(req.body);
+  const row = await tx(req, async (c) => {
+    const before = (await c.query('SELECT * FROM roles WHERE id = $1', [id])).rows[0];
+    if (!before) throw notFound('Role not found');
+    const r = (await c.query(
+      `UPDATE roles SET name = $1, description = $2, permissions = $3, discount_limit_pct = $4, updated_at = now()
+        WHERE id = $5 RETURNING *`, [...Object.values(f), id]).catch(duplicateRole)).rows[0];
+    await audit(c, req, 'role.updated', 'role', id, {
+      name: before.name !== f.name ? { from: before.name, to: f.name } : undefined,
+      added: f.permissions.filter((p) => !before.permissions.includes(p)),
+      removed: before.permissions.filter((p) => !f.permissions.includes(p)),
+      discount_limit_pct: before.discount_limit_pct !== f.discount_limit_pct
+        ? { from: before.discount_limit_pct, to: f.discount_limit_pct } : undefined,
+    });
+    return r;
+  });
+  res.json(row);
+});
+
+router.delete('/roles/:id', requirePermission('staff.manage'), async (req, res) => {
+  ownerOnly(req);
+  const id = uuid(req.params.id);
+  await tx(req, async (c) => {
+    const r = (await c.query('SELECT name FROM roles WHERE id = $1', [id])).rows[0];
+    if (!r) throw notFound('Role not found');
+    const n = (await c.query('SELECT count(*)::int AS n FROM memberships WHERE role_id = $1', [id])).rows[0].n;
+    if (n) throw conflict(`${n} staff member${n === 1 ? ' has' : 's have'} this role. Give them another role first.`);
+    await c.query('DELETE FROM roles WHERE id = $1', [id]);
+    await audit(c, req, 'role.deleted', 'role', id, { name: r.name });
+  });
+  res.status(204).end();
+});
+
+// ---------------------------------------------------------------- billing (US-1101..1104, mock gateway)
+
+router.get('/billing', requirePermission('billing.manage'), async (req, res) => {
+  res.json(await tx(req, async (client) => ({
+    tenant: (await client.query('SELECT plan_code, subscription_status, trial_ends_at FROM tenants')).rows[0],
+    plans: (await client.query('SELECT * FROM plans ORDER BY sort_order')).rows,
+    usage: (await client.query(`SELECT
+        (SELECT count(*)::int FROM stores WHERE active) AS stores,
+        (SELECT count(*)::int FROM registers WHERE active) AS registers,
+        (SELECT count(*)::int FROM memberships WHERE active) AS users`)).rows[0],
+    invoices: (await client.query('SELECT * FROM subscription_invoices ORDER BY created_at DESC LIMIT 24')).rows,
+  })));
+});
+
+// Mock checkout: a real build would redirect to the payment provider's hosted
+// page and activate the plan from its webhook.
+router.post('/billing/subscribe', requirePermission('billing.manage'), async (req, res) => {
+  const code = String(req.body?.plan_code || '');
+  const out = await tx(req, async (client) => {
+    const plan = (await client.query('SELECT * FROM plans WHERE code = $1', [code])).rows[0];
+    if (!plan) throw badRequest('Unknown plan');
+    const usage = (await client.query(`SELECT
+        (SELECT count(*)::int FROM stores WHERE active) AS stores,
+        (SELECT count(*)::int FROM registers WHERE active) AS registers,
+        (SELECT count(*)::int FROM memberships WHERE active) AS users`)).rows[0];
+    for (const k of ['stores', 'registers', 'users']) {
+      if (usage[k] > plan[`max_${k}`]) {
+        throw conflict(`You have ${usage[k]} ${k}, but ${plan.name} allows ${plan[`max_${k}`]}. Remove some first.`);
+      }
+    }
+    await client.query("UPDATE tenants SET plan_code = $1, subscription_status = 'active'", [code]);
+    const ref = `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    await client.query(
+      `INSERT INTO subscription_invoices (tenant_id, plan_code, amount_cents, period_start, period_end, reference)
+       VALUES (current_tenant_id(), $1, $2, current_date, current_date + interval '1 month', $3)`,
+      [code, plan.price_cents, ref]);
+    await audit(client, req, 'billing.subscribed', 'plan', code, { reference: ref, amount_cents: plan.price_cents });
+    return { plan_code: code, subscription_status: 'active', reference: ref };
+  });
+  res.json(out);
+});
+
+// ---------------------------------------------------------------- audit log (US-1201)
+
+router.get('/audit', requirePermission('audit.view'), async (req, res) => {
+  const limit = int(req.query.limit, { field: 'limit', min: 1, max: 500, required: false }) || 200;
+  const q = req.query.action ? String(req.query.action) : null;
+  res.json(await tx(req, async (c) => (await c.query(
+    `SELECT * FROM audit_log WHERE ($1::text IS NULL OR action LIKE $1 || '%') ORDER BY created_at DESC, id DESC LIMIT $2`,
+    [q, limit])).rows));
+});
+
+export default router;

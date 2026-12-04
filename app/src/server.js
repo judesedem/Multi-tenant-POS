@@ -1,0 +1,68 @@
+import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { config } from './config.js';
+import { adminPool } from './db.js';
+import { authenticate, requireTenant } from './auth.js';
+import { HttpError } from './http.js';
+import authRoutes from './routes/auth.js';
+import settingsRoutes from './routes/settings.js';
+import productRoutes from './routes/products.js';
+import salesRoutes from './routes/sales.js';
+import shiftRoutes from './routes/shifts.js';
+import reportRoutes from './routes/reports.js';
+import inventoryRoutes from './routes/inventory.js';
+import purchasingRoutes from './routes/purchasing.js';
+import customerRoutes from './routes/customers.js';
+import platformRoutes from './routes/platform.js';
+
+const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
+
+export function createApp() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '5mb' }));
+  app.use((req, res, next) => {
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('X-Frame-Options', 'DENY');
+    res.set('Referrer-Policy', 'same-origin');
+    res.set('Content-Security-Policy',
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'");
+    next();
+  });
+
+  app.get('/api/health', async (_req, res) => {
+    await adminPool.query('SELECT 1');
+    res.json({ status: 'ok', time: new Date().toISOString() });
+  });
+
+  app.use('/api/auth', authRoutes);
+  app.use('/api/platform', authenticate, platformRoutes);
+  app.use('/api', authenticate, requireTenant);
+  app.use('/api', settingsRoutes);
+  app.use('/api/products', productRoutes);
+  app.use('/api/sales', salesRoutes);
+  app.use('/api/shifts', shiftRoutes);
+  app.use('/api/reports', reportRoutes);
+  app.use('/api/inventory', inventoryRoutes);
+  app.use('/api/purchasing', purchasingRoutes);
+  app.use('/api/customers', customerRoutes);
+  app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
+
+  app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));
+  app.get('/{*path}', (_req, res) => res.sendFile(path.join(publicDir, 'index.html')));
+
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, req, res, _next) => {
+    if (err.type === 'entity.parse.failed') err = new HttpError(400, 'Request body is not valid JSON');
+    const status = err.status || 500;
+    if (status >= 500) console.error(`[error] ${req.method} ${req.path}`, err);
+    res.status(status).json({ error: status >= 500 ? 'Something went wrong on our side' : err.message, ...(err.details || {}) });
+  });
+  return app;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+  const app = createApp();
+  app.listen(config.port, () => console.log(`[server] TillCloud POS listening on :${config.port}`));
+}
