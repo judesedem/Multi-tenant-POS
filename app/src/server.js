@@ -35,6 +35,8 @@ import reportScheduleRoutes, { unsubscribe } from './routes/reportSchedules.js';
 import { runScheduledReports } from './scheduledReports.js';
 import campaignRoutes, { campaignUnsubscribe } from './routes/campaigns.js';
 import { deliverCampaigns } from './campaigns.js';
+import accountingRoutes from './routes/accounting.js';
+import { autoPost } from './accounting.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
 import { tx } from './http.js';
@@ -99,6 +101,7 @@ export function createApp() {
   app.use('/api/stock-counts', stockCountRoutes);
   app.use('/api/stock-transfers', stockTransferRoutes);
   app.use('/api/campaigns', campaignRoutes);
+  app.use('/api/accounting', accountingRoutes);
   app.use('/api/purchasing', purchasingRoutes);
   app.use('/api/customers', customerRoutes);
   app.use('/api/price-lists', priceListRoutes);
@@ -136,6 +139,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   // US-903: capture offline card payments once the gateway can be reached.
   setInterval(() => capturePending().catch((err) => console.error('[cards] capture failed', err)), 30_000).unref();
   // US-805: scheduled report emails.
+  setInterval(() => autoPost().catch((err) => console.error('[accounting] auto-post failed', err)), 3_600_000).unref();
   setInterval(() => deliverCampaigns().catch((err) => console.error('[campaigns] delivery failed', err)), 15_000).unref();
   setInterval(() => runScheduledReports().catch((err) => console.error('[reports] schedule run failed', err)), 300_000).unref();
   // US-1002: send queued webhook events.

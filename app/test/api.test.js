@@ -13,6 +13,7 @@ import { deliverDue, checkUrl } from '../src/webhooks.js';
 import { deliverCampaigns } from '../src/campaigns.js';
 import { smsOutbox } from '../src/sms.js';
 import { forecastDays, backtest, trendFactor, staffingGuide, stockCover } from '../src/forecast.js';
+import { ledger, difference, autoPost } from '../src/accounting.js';
 import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gateway } from '../src/billing.js';
 import bcrypt from 'bcryptjs';
 import { computeMetrics, reconciliation } from '../src/metrics.js';
@@ -84,8 +85,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -2187,4 +2188,100 @@ test('store comparison and forecast: same metrics per store against the previous
   const cashier = await api('/staff', 'POST', { email: `cashier-h-${run}@example.test`, full_name: 'Hal Cashier', role: 'cashier', pin: '8888' });
   assert.equal(cashier.status, 201);
   assert.equal((await call('/reports/stores', { token: (await pinSwitch(H, '8888')).data.token })).status, 403);
+});
+
+// ---------------------------------------------------------------- US-1003 accounting export
+
+test('accounting: balanced daily journal mapped to the chart of accounts, idempotent posting, corrections', async () => {
+  const I = { slug: `test-i-${run}`, email: `owner-i-${run}@example.test` };
+  await signup(I);
+  const api = (path, method = 'GET', body, token = I.token) => call(path, { token, method, body });
+  assert.equal((await api('/shifts/open', 'POST', { register_id: I.register, opening_float_cents: 0 })).status, 201);
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  const sell = async (qty, method) => {
+    const r = await api('/sales', 'POST', { register_id: I.register, idempotency_key: crypto.randomUUID(),
+      lines: [{ product_id: I.product, qty }], payments: [{ method, amount_cents: qty * 1100 }] });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    return r.data;
+  };
+  const toYesterday = () => adminPool.query("UPDATE sales SET sold_at = sold_at - interval '1 day' WHERE tenant_id = $1 AND sold_at > now() - interval '1 hour'", [I.id]);
+  const cashSale = await sell(2, 'cash');
+  await sell(1, 'card');
+  const refund = await api(`/sales/${cashSale.id}/refund`, 'POST', { register_id: I.register, method: 'cash', reason: 'Changed mind', restock: true,
+    lines: [{ line_id: cashSale.lines[0].id, qty: 1 }] });
+  assert.equal(refund.status, 201, JSON.stringify(refund.data));
+  await toYesterday();
+
+  // Revenue for one category goes to its own account.
+  const cat = (await api('/categories', 'POST', { name: 'Gadgets' })).data;
+  const j = (await api(`/accounting/journal?store_id=${I.store}&date=${yesterday}`)).data;
+  const by = Object.fromEntries(j.lines.map((l) => [l.account_code, l.debit_cents - l.credit_cents]));
+  assert.deepEqual(by, { 1000: 1100, 1010: 1100, 4000: -2000, 2200: -200, 5000: 800, 1400: -800 }, JSON.stringify(j.lines));
+  assert.equal(j.debit_cents, j.credit_cents);
+  assert.deepEqual([j.sales, j.refunds], [2, 1]);
+
+  // Mapping: rename the sales account. Posting needs a connection.
+  const save = await api('/accounting', 'PUT', { accounts: { revenue: { code: '200', name: 'Sales - shop' }, tax: { code: '820', name: 'VAT' } },
+    category_accounts: { [cat.id]: { code: '210', name: 'Gadget sales' } } });
+  assert.equal(save.status, 200, JSON.stringify(save.data));
+  assert.equal((await api('/accounting', 'PUT', { accounts: { revenue: { code: 'bad code!', name: 'x' } } })).status, 400);
+  assert.equal((await api('/accounting/post', 'POST', { from: yesterday, to: yesterday })).status, 400, 'connect first');
+  const conn = await api('/accounting/connect', 'POST', { provider: 'xero' });
+  assert.equal(conn.status, 200);
+  const org = conn.data.external_org;
+
+  let days = (await api(`/accounting/days?from=${yesterday}&to=${yesterday}`)).data;
+  assert.deepEqual(days.map((d) => d.status), ['unposted']);
+
+  // A provider outage: the posting fails, and is retried later under the same reference.
+  ledger.failNext = 1;
+  let r = (await api('/accounting/post', 'POST', { from: yesterday, to: yesterday })).data.results;
+  assert.equal(r[0].status, 'failed');
+  assert.match(r[0].error, /unavailable/);
+  assert.equal(ledger.count('xero', org), 0);
+  r = (await api('/accounting/post', 'POST', { from: yesterday, to: yesterday })).data.results;
+  assert.equal(r[0].status, 'posted', JSON.stringify(r));
+  const ref = r[0].reference;
+  assert.match(ref, new RegExp(`^TC-${yesterday.replace(/-/g, '')}-[0-9a-f]{6}$`));
+  const booked = ledger.books.get(`xero:${org}:${ref}`);
+  assert.deepEqual(booked.lines.find((l) => l.account_code === '200'), { account_code: '200', account_name: 'Sales - shop',
+    description: `Sales, ${'Main store'}`, debit_cents: 0, credit_cents: 2000 }, JSON.stringify(booked.lines));
+
+  // Posting again does nothing; a lost acknowledgement is retried and the ledger refuses the duplicate.
+  assert.equal((await api('/accounting/post', 'POST', { from: yesterday, to: yesterday })).data.results.length, 0);
+  await withTenant(I.id, (c) => c.query("UPDATE journal_postings SET status = 'failed', error = 'Timed out' WHERE reference = $1", [ref]));
+  r = (await api('/accounting/post', 'POST', { from: yesterday, to: yesterday })).data.results;
+  assert.deepEqual([r[0].status, r[0].duplicate, ledger.count('xero', org)], ['posted', true, 1]);
+
+  // An offline sale for yesterday syncs late: the day shows as changed, and only the difference is posted.
+  const late = await sell(1, 'cash');
+  await toYesterday();
+  days = (await api(`/accounting/days?from=${yesterday}&to=${yesterday}`)).data;
+  assert.equal(days[0].status, 'changed');
+  r = (await api('/accounting/post', 'POST', { from: yesterday, to: yesterday })).data.results;
+  assert.equal(r[0].reference, `${ref}-C1`);
+  assert.equal(r[0].total_cents, 1100 + 400);
+  const corr = ledger.books.get(`xero:${org}:${ref}-C1`).lines;
+  assert.deepEqual(Object.fromEntries(corr.map((l) => [l.account_code, l.debit_cents - l.credit_cents])),
+    { 1000: 1100, 200: -1000, 820: -100, 5000: 400, 1400: -400 });
+  assert.ok(late.id);
+  assert.equal((await api(`/accounting/days?from=${yesterday}&to=${yesterday}`)).data[0].status, 'posted');
+  assert.equal(ledger.count('xero', org), 2);
+
+  // The automatic job posts nothing more, because nothing changed.
+  await api('/accounting', 'PUT', { auto_post: true, posting_hour: 0 });
+  await autoPost();
+  assert.equal(ledger.count('xero', org), 2);
+
+  // CSV export balances, and only managers of settings can use any of this.
+  const csv = await (await fetch(`${base}/api/accounting/export?from=${yesterday}&to=${yesterday}`, { headers: { Authorization: `Bearer ${I.token}` } })).text();
+  const rows = csv.trim().split('\n').slice(1).map((l) => l.split(','));
+  // Debit and credit are the last two columns (descriptions may contain quoted commas).
+  const sum = (i) => rows.reduce((t, x) => t + Number(x.at(i) || 0), 0);
+  assert.equal(sum(-2).toFixed(2), sum(-1).toFixed(2));
+  assert.equal(sum(-2).toFixed(2), '45.00');
+  assert.equal(difference(booked.lines, booked.lines).length, 0);
+  assert.equal((await api('/staff', 'POST', { email: `cashier-i-${run}@example.test`, full_name: 'Ivy Cashier', role: 'cashier', pin: '9191' })).status, 201);
+  assert.equal((await call('/accounting', { token: (await pinSwitch(I, '9191')).data.token })).status, 403);
+  assert.equal((await call(`/accounting/journal?store_id=${I.store}&date=${yesterday}`, { token: A.token })).status, 404);
 });

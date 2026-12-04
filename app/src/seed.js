@@ -11,6 +11,7 @@ import { migrate } from './migrate.js';
 import { provisionTenant } from './provision.js';
 import { encryptSecret } from './mfa.js';
 import { computeMetrics } from './metrics.js';
+import { postDay } from './accounting.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned } from '../public/shared/calc.js';
 
 export const DEMO_PASSWORD = 'password123';
@@ -178,7 +179,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE campaign_messages, campaigns, stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE journal_postings, accounting_settings, campaign_messages, campaigns, stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -976,6 +977,24 @@ export async function seed({ resetFirst = false } = {}) {
                'Hi {{first_name}},\n\nThank you for shopping with us so often. Your next coffee is on us: just show this email.\n\nSee you soon!',
                '{"min_visits": 3, "visited_within_days": 30}', $2)`, [t.id, t.member_id]);
   });
+
+  // US-1003: HealthPlus books its sales in Xero: a week of journals is posted
+  // (simulated), and the last two days are waiting to be posted.
+  {
+    const hp = (await adminPool.query(
+      `SELECT t.id, (now() AT TIME ZONE t.timezone)::date::text AS today FROM tenants t WHERE t.slug = 'healthplus'`)).rows[0];
+    if (hp) {
+      await adminPool.query(
+        `INSERT INTO accounting_settings (tenant_id, provider, external_org, connected_at, accounts)
+         VALUES ($1, 'xero', 'HealthPlus Pharmacy Ltd (Xero demo)', now() - interval '10 days',
+                 '{"revenue": {"code": "200", "name": "Sales"}, "tax": {"code": "820", "name": "VAT payable"}}')`, [hp.id]);
+      const stores = (await adminPool.query('SELECT id FROM stores WHERE tenant_id = $1', [hp.id])).rows;
+      for (let d = 9; d >= 3; d--) {
+        const date = new Date(Date.parse(`${hp.today}T00:00:00Z`) - d * 86_400_000).toISOString().slice(0, 10);
+        for (const st of stores) await postDay(hp.id, { storeId: st.id, date });
+      }
+    }
+  }
 
   // US-805: the café owner gets a weekly sales-by-day PDF on Monday mornings.
   await adminPool.query(`INSERT INTO report_schedules (tenant_id, member_id, report, frequency, weekday, hour, format, unsubscribe_token,
