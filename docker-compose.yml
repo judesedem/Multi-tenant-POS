@@ -39,6 +39,8 @@ services:
       APP_URL: ${APP_URL:-http://localhost:${APP_PORT:-8080}}
     ports:
       - "${APP_PORT:-8080}:8080"
+    # US-905: time to finish in-flight requests after SIGTERM.
+    stop_grace_period: 30s
 
 volumes:
   db-data:

@@ -31,6 +31,7 @@ import jwt from 'jsonwebtoken';
 import { roleFor } from '../src/sso.js';
 import { backupStore, backupTenant, runBackups } from '../src/regions.js';
 import { luhn, findPans, maskPans } from '../src/pci.js';
+import { lifecycle, readiness, drain } from '../src/lifecycle.js';
 import { record as recordMetric, flushMetrics, captureError, fingerprint, percentile } from '../src/observability.js';
 import { gateway as cardGateway, signWebhook as signCardWebhook, verifyWebhook as verifyCardWebhook, refundOrphans } from '../src/cardGateway.js';
 
@@ -3184,3 +3185,50 @@ test('per-tenant health: requests and errors tagged with the business, latency, 
   await adminPool.query('UPDATE registers SET queued_sales = 0 WHERE id = $1', [B.register]);
 });
 
+// ---------------------------------------------------------------- US-905 zero-downtime deployments
+
+test('zero downtime: readiness gates traffic; a stopping instance finishes in-flight requests first', async () => {
+  const ready = await fetch(`${base}/api/ready`);
+  assert.equal(ready.status, 200);
+  const body = await ready.json();
+  assert.equal(body.checks.migrations, true);
+  assert.equal(body.checks.database, true);
+  // A migration this build expects but the database lacks: not ready.
+  await adminPool.query("DELETE FROM schema_migrations WHERE name = '039_observability.sql'");
+  try {
+    const r = await readiness();
+    assert.equal(r.ready, false);
+    assert.deepEqual(r.checks.missing_migrations, ['039_observability.sql']);
+  } finally {
+    await adminPool.query("INSERT INTO schema_migrations (name) VALUES ('039_observability.sql') ON CONFLICT DO NOTHING");
+  }
+
+  // A second instance, as during a release: a request is in flight when SIGTERM arrives.
+  const other = createApp().listen(0);
+  await new Promise((r) => other.once('listening', r));
+  const port = other.address().port;
+  const payload = JSON.stringify({ email: 'nobody@example.test', password: 'x' });
+  let status = null;
+  const req = http.request({ port, method: 'POST', path: '/api/auth/login', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } },
+    (res) => { status = res.statusCode; res.resume(); });
+  req.write(payload.slice(0, 10)); // the body is still arriving
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(lifecycle.inFlight >= 1);
+  try {
+    let drained = false;
+    const stopping = drain(other, { graceMs: 5000 }).then(() => { drained = true; });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(lifecycle.draining, true);
+    assert.equal((await readiness()).ready, false, 'the load balancer stops sending traffic');
+    assert.equal((await fetch(`${base}/api/ready`)).status, 503);
+    assert.equal(drained, false, 'waits for the request in flight');
+    req.end(payload.slice(10));
+    await stopping;
+    assert.equal(drained, true);
+    assert.equal(status, 401, 'the in-flight request was answered, not dropped');
+    await assert.rejects(fetch(`http://127.0.0.1:${port}/api/health`), 'no new connections after shutdown');
+  } finally {
+    lifecycle.draining = false;
+  }
+  assert.equal((await fetch(`${base}/api/ready`)).status, 200);
+});

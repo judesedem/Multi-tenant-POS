@@ -2,7 +2,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
-import { adminPool } from './db.js';
+import { adminPool, closePools } from './db.js';
 import { authenticate, authenticateBackground, requireTenant } from './auth.js';
 import { HttpError } from './http.js';
 import authRoutes from './routes/auth.js';
@@ -45,6 +45,7 @@ import helpRoutes from './routes/help.js';
 import headOfficeRoutes from './routes/headOffice.js';
 import storeCatalogRoutes from './routes/storeCatalog.js';
 import { listRegions, defaultRegion, runBackups } from './regions.js';
+import { lifecycle, readiness, trackInFlight, drain } from './lifecycle.js';
 import { requestMetrics, captureError, flushMetrics, pruneObservability } from './observability.js';
 import { installLogRedaction, refuseCardNumbers } from './pci.js';
 import cardPaymentRoutes, { cardWebhook } from './routes/cardPayments.js';
@@ -61,6 +62,9 @@ export function createApp() {
   const app = express();
   // US-1303: request ids, and timing and counting per business.
   app.use(requestMetrics);
+  // US-905: in-flight requests are counted so a shutdown can wait for them.
+  app.use(trackInFlight);
+  app.use((req, res, next) => { if (lifecycle.draining) res.set('Connection', 'close'); next(); });
   app.disable('x-powered-by');
   // rawBody lets webhooks check the sender's signature over the exact bytes sent.
   app.use(express.json({ limit: '5mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
@@ -75,9 +79,15 @@ export function createApp() {
     next();
   });
 
+  // US-905: liveness (the process and database answer) and readiness (this
+  // instance should get traffic: migrations applied, not shutting down).
   app.get('/api/health', async (_req, res) => {
     await adminPool.query('SELECT 1');
-    res.json({ status: 'ok', time: new Date().toISOString() });
+    res.json({ status: 'ok', time: new Date().toISOString(), version: lifecycle.version, draining: lifecycle.draining });
+  });
+  app.get('/api/ready', async (_req, res) => {
+    const r = await readiness();
+    res.status(r.ready ? 200 : 503).json(r);
   });
 
   app.post('/api/webhooks/momo', momoWebhook);
@@ -170,7 +180,15 @@ export function createApp() {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const app = createApp();
-  app.listen(config.port, () => console.log(`[server] TillCloud POS listening on :${config.port}`));
+  const server = app.listen(config.port, () => console.log(`[server] TillCloud POS ${lifecycle.version} listening on :${config.port}`));
+  // US-905: a release stops this instance with SIGTERM: finish what is in flight, then exit.
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.once(signal, () => {
+      console.log(`[server] ${signal}: shutting down gracefully`);
+      drain(server, { beforeExit: async () => { await flushMetrics().catch(() => {}); await closePools().catch(() => {}); } })
+        .then(() => process.exit(0), (err) => { console.error('[server] shutdown failed', err); process.exit(1); });
+    });
+  }
   // US-503: catch lost mobile money webhooks and expire unanswered requests.
   setInterval(() => reconcilePending().catch((err) => console.error('[momo] reconciliation failed', err)), 30_000).unref();
   // US-502: the simulated card gateway sends its webhooks here; abandoned card charges are refunded.

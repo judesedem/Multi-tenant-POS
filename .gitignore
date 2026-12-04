@@ -1,2 +1,7 @@
 .env
 node_modules/
+deploy/.tags
+deploy/.tags.tmp
+deploy/.verify.log
+deploy/nginx/active.conf.tmp
+deploy/nginx/active.conf
