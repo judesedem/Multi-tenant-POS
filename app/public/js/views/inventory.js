@@ -3,7 +3,7 @@ import { api } from '../api.js';
 import { state, currentRegister } from '../state.js';
 import { esc, money, modal, toast, errorToast, formValues, fmtDateTime } from '../ui.js';
 
-const REASON_LABELS = { opening: 'Opening stock', sale: 'Sale', refund: 'Refund', transfer_out: 'Transfer out', transfer_in: 'Transfer in' };
+const REASON_LABELS = { opening: 'Opening stock', sale: 'Sale', refund: 'Refund', transfer_out: 'Transfer out', transfer_in: 'Transfer in', online_order: 'Online order' };
 
 export async function render(root, [filter] = []) {
   const stores = state.me.stores;

@@ -179,7 +179,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE journal_postings, accounting_settings, campaign_messages, campaigns, stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE ecommerce_sync_log, ecommerce_orders, ecommerce_links, ecommerce_connections, journal_postings, accounting_settings, campaign_messages, campaigns, stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -995,6 +995,25 @@ export async function seed({ resetFirst = false } = {}) {
       }
     }
   }
+
+  // US-1004: Kofi's Corner sells online from its shop's stock. The simulated
+  // shop lives in the server's memory, so the first sync after start-up lists
+  // the products; one earlier online order is on record.
+  await withAdmin(async (c) => {
+    const k = (await c.query(
+      `SELECT t.id, s.id AS store_id FROM tenants t JOIN stores s ON s.tenant_id = t.id WHERE t.slug = 'kofis-corner' ORDER BY s.created_at LIMIT 1`)).rows[0];
+    if (!k) return;
+    await c.query(`INSERT INTO ecommerce_connections (tenant_id, platform, shop_domain, store_id, webhook_secret, connected_at)
+                   VALUES ($1, 'shopify', 'kofis-corner.myshopify.com', $2, $3, now() - interval '3 days')`,
+      [k.id, k.store_id, crypto.randomBytes(24).toString('base64url')]);
+    const p = (await c.query(`SELECT name, sku, price_cents FROM products WHERE tenant_id = $1 AND track_stock AND active ORDER BY name LIMIT 1`, [k.id])).rows[0];
+    if (p) {
+      await c.query(`INSERT INTO ecommerce_orders (tenant_id, external_order_id, order_number, total_cents, lines, received_at)
+                     VALUES ($1, 'gid://shopify/Order/1001', '#1001', $2, $3, now() - interval '2 days')`,
+        [k.id, p.price_cents * 2, JSON.stringify([{ sku: p.sku, title: p.name, quantity: 2, price_cents: p.price_cents }])]);
+      await c.query(`INSERT INTO ecommerce_sync_log (tenant_id, kind, message, created_at) VALUES ($1, 'order', 'Online order #1001: 1 line taken off stock', now() - interval '2 days')`, [k.id]);
+    }
+  });
 
   // US-805: the café owner gets a weekly sales-by-day PDF on Monday mornings.
   await adminPool.query(`INSERT INTO report_schedules (tenant_id, member_id, report, frequency, weekday, hour, format, unsubscribe_token,
