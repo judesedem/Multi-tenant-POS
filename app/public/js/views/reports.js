@@ -26,7 +26,8 @@ export async function render(root) {
         <button class="btn" type="button" data-csv style="align-self:flex-end">Download CSV</button>
       </form>
       <div data-report style="margin-top:1rem"></div>
-    </div>`;
+    </div>
+    <div class="card" style="margin-top:1rem" data-momo-card></div>`;
   const $ = (s) => root.querySelector(s);
   const storeId = () => $('[data-store]')?.value || '';
 
@@ -117,6 +118,48 @@ export async function render(root) {
   $('[data-store]')?.addEventListener('change', () => { dash().catch(errorToast); report().catch(errorToast); });
   await dash();
   await report();
+  await momoReconciliation($('[data-momo-card]'));
+}
+
+// US-503: every mobile money request and what became of it.
+const OUTCOME = { matched: ['Matched to sale', 'ok'], paid_no_sale: ['Paid, no sale', 'danger'], pending: ['Waiting', 'warn'],
+  failed: ['Declined', ''], expired: ['Expired', ''] };
+async function momoReconciliation(el) {
+  const draw = async (from, to) => {
+    const d = await api(`/momo/reconciliation?from=${from}&to=${to}`);
+    const t = d.totals;
+    el.querySelector('[data-momo-body]').innerHTML = `
+      <div class="kpis">
+        <div class="kpi"><div class="label">Confirmed and matched</div><div class="value">${money(t.matched_cents)}</div><div class="delta">${t.matched} payments</div></div>
+        <div class="kpi"><div class="label">Paid but no sale</div><div class="value ${t.paid_no_sale ? 'text-danger' : ''}">${money(t.paid_no_sale_cents)}</div>
+          <div class="delta">${t.paid_no_sale ? 'Customer was charged: complete the sale or refund them' : 'None'}</div></div>
+        <div class="kpi"><div class="label">Typed-in references</div><div class="value">${money(t.manual_cents)}</div><div class="delta">${t.manual} payments to check against the statement</div></div>
+        <div class="kpi"><div class="label">Declined / expired / waiting</div><div class="value">${t.failed} / ${t.expired} / ${t.pending}</div></div>
+      </div>
+      ${d.requests.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>When</th><th>Reference</th><th>Network</th><th>Phone</th><th class="num">Amount</th><th>Status</th><th>Receipt</th><th>Cashier</th></tr></thead>
+        <tbody>${d.requests.map((r) => `<tr><td class="nowrap">${esc(new Date(r.created_at).toLocaleString())}</td>
+          <td><code>${esc(r.provider_ref)}</code></td><td>${esc(r.network)}</td><td>${esc(r.phone)}</td>
+          <td class="num">${money(r.amount_cents)}</td>
+          <td><span class="badge ${OUTCOME[r.outcome][1]}">${OUTCOME[r.outcome][0]}</span>${r.failure_reason ? `<div class="muted small">${esc(r.failure_reason)}</div>` : ''}</td>
+          <td>${esc(r.receipt_no || '')}</td><td>${esc(r.cashier_name || '')}</td></tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty">No mobile money requests in this period.</div>'}`;
+  };
+  el.innerHTML = `<div class="row between"><h2>Mobile money reconciliation</h2>
+      <form class="row" data-mf>
+        <label class="field"><span>From</span><input type="date" name="from" value="${localToday(-6)}"></label>
+        <label class="field"><span>To</span><input type="date" name="to" value="${localToday()}"></label>
+        <button class="btn" style="align-self:flex-end">Show</button>
+        <button class="btn" type="button" data-check style="align-self:flex-end" title="Ask the provider about payments still waiting">Check with provider</button>
+      </form></div>
+    <div data-momo-body style="margin-top:1rem"></div>`;
+  const f = el.querySelector('[data-mf]');
+  const run = () => draw(f.from.value, f.to.value).catch(errorToast);
+  f.addEventListener('submit', (e) => { e.preventDefault(); run(); });
+  el.querySelector('[data-check]').addEventListener('click', async () => {
+    try { await api('/momo/reconcile', { method: 'POST' }); run(); } catch (err) { errorToast(err); }
+  });
+  await draw(f.from.value, f.to.value);
 }
 
 /** Single-series bar chart with a hover tooltip; bars rounded only at the data end. */

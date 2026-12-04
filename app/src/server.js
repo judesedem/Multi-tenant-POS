@@ -17,6 +17,8 @@ import customerRoutes from './routes/customers.js';
 import priceListRoutes from './routes/priceLists.js';
 import modifierRoutes from './routes/modifiers.js';
 import tableRoutes from './routes/tables.js';
+import momoRoutes, { momoWebhook } from './routes/momo.js';
+import { reconcilePending } from './momo.js';
 import platformRoutes from './routes/platform.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -24,7 +26,8 @@ const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 
 export function createApp() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '5mb' }));
+  // rawBody lets webhooks check the sender's signature over the exact bytes sent.
+  app.use(express.json({ limit: '5mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
   app.use((req, res, next) => {
     res.set('X-Content-Type-Options', 'nosniff');
     res.set('X-Frame-Options', 'DENY');
@@ -39,6 +42,7 @@ export function createApp() {
     res.json({ status: 'ok', time: new Date().toISOString() });
   });
 
+  app.post('/api/webhooks/momo', momoWebhook);
   app.use('/api/auth', authRoutes);
   app.use('/api/platform', authenticate, platformRoutes);
   app.use('/api', authenticate, requireTenant);
@@ -53,6 +57,7 @@ export function createApp() {
   app.use('/api/price-lists', priceListRoutes);
   app.use('/api/modifiers', modifierRoutes);
   app.use('/api/tables', tableRoutes);
+  app.use('/api/momo', momoRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
   app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));
@@ -71,4 +76,6 @@ export function createApp() {
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const app = createApp();
   app.listen(config.port, () => console.log(`[server] TillCloud POS listening on :${config.port}`));
+  // US-503: catch lost mobile money webhooks and expire unanswered requests.
+  setInterval(() => reconcilePending().catch((err) => console.error('[momo] reconciliation failed', err)), 30_000).unref();
 }

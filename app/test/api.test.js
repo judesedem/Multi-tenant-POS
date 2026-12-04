@@ -850,3 +850,65 @@ test('tables: open orders, courses fired as kitchen tickets, voids, moving, payi
   assert.equal(await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM table_orders')).rows[0].n), 0);
   for (const t of [t1, t2]) assert.equal((await api(`/tables/${t.id}`, 'DELETE')).status, 204);
 });
+
+// ---------------------------------------------------------------- US-503 mobile money
+
+test('mobile money: request, signed webhook confirms, one sale per payment, reconciliation', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  const ask = (phone, amount_cents = 1100) => api('/momo/requests', 'POST', { register_id: A.register, amount_cents, phone, network: 'MTN' }, cashier);
+  const waitFor = async (id) => {
+    for (let i = 0; i < 40; i++) {
+      const r = (await api(`/momo/requests/${id}`, 'GET', undefined, cashier)).data;
+      if (r.status !== 'pending') return r;
+      await new Promise((ok) => setTimeout(ok, 250));
+    }
+    return null;
+  };
+  const sell = (payment) => api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: A.product, qty: 1 }], payments: [payment] }, cashier);
+
+  assert.equal((await ask('024')).status, 400);
+  const req1 = await ask('024 412 3456');
+  assert.equal(req1.status, 201, JSON.stringify(req1.data));
+  assert.equal(req1.data.status, 'pending');
+  const pay = { method: 'mobile_money', amount_cents: 1100, momo_request_id: req1.data.id };
+  assert.equal((await sell(pay)).status, 402, 'not confirmed yet');
+
+  const done = await waitFor(req1.data.id);
+  assert.equal(done?.status, 'successful', 'the provider confirmed by webhook');
+  assert.equal((await sell({ ...pay, amount_cents: 1000 })).status, 400, 'amount must match');
+  const sale = await sell(pay);
+  assert.equal(sale.status, 201, JSON.stringify(sale.data));
+  assert.equal(sale.data.payments[0].reference, req1.data.provider_ref);
+  assert.equal((await sell(pay)).status, 409, 'a payment pays for one sale only');
+
+  const declined = await waitFor((await ask('024 412 0000')).data.id);
+  assert.equal(declined.status, 'failed');
+  assert.match(declined.failure_reason, /declined/);
+
+  // A forged webhook is refused and changes nothing; it is still logged.
+  const silent = (await ask('024 412 9999')).data;
+  const forged = await fetch(`${base}/api/webhooks/momo`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Momo-Signature': 'f'.repeat(64) },
+    body: JSON.stringify({ provider_ref: silent.provider_ref, status: 'successful' }) });
+  assert.equal(forged.status, 401);
+  assert.equal((await api(`/momo/requests/${silent.id}`)).data.status, 'pending');
+  const logged = await withTenant(A.id, async (c) => (await c.query(
+    'SELECT signature_ok FROM momo_webhook_events WHERE provider_ref = $1', [silent.provider_ref])).rows);
+  assert.deepEqual(logged.map((e) => e.signature_ok), [false]);
+  await assert.rejects(withTenant(A.id, (c) => c.query('DELETE FROM momo_webhook_events')), /permission denied/);
+
+  // Nobody answers: reconciliation expires it.
+  await adminPool.query("UPDATE momo_requests SET created_at = now() - interval '10 minutes' WHERE id = $1", [silent.id]);
+  assert.equal((await api('/momo/reconcile', 'POST', undefined, cashier)).status, 403);
+  assert.ok((await api('/momo/reconcile', 'POST')).data.changed >= 1);
+  assert.equal((await api(`/momo/requests/${silent.id}`)).data.status, 'expired');
+
+  const rec = (await api('/momo/reconciliation')).data;
+  assert.equal(rec.totals.matched, 1);
+  assert.equal(rec.totals.matched_cents, 1100);
+  assert.equal(rec.totals.failed, 1);
+  assert.equal(rec.totals.expired, 1);
+  assert.equal(rec.requests.find((r) => r.id === req1.data.id).receipt_no, sale.data.receipt_no);
+  assert.equal(await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM momo_requests')).rows[0].n), 0);
+});

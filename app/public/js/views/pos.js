@@ -608,6 +608,17 @@ export async function render(root) {
         </div>
         <label class="field"><span data-amount-label>Cash received</span><input type="text" inputmode="decimal" data-amount></label>
         <div class="quick-cash" data-quick style="margin-top:.5rem"></div>
+        <div class="stack hidden" data-momo style="margin-top:.5rem">
+          <div class="form-grid">
+            <label class="field"><span>Customer's mobile money number</span>
+              <input type="tel" data-momo-phone value="${esc(basket.customer?.phone || '')}" autocomplete="off"></label>
+            <label class="field"><span>Network</span><select data-momo-net>
+              ${['MTN', 'Telecel', 'AirtelTigo', 'M-Pesa', 'Airtel', 'Other'].map((n) => `<option>${n}</option>`).join('')}</select></label>
+          </div>
+          <button class="btn primary" data-momo-send>Send payment request to phone</button>
+          <p class="small" data-momo-status></p>
+          <label class="checkbox small"><input type="checkbox" data-momo-manual> Already paid another way (e.g. to the shop's number): type the reference instead</label>
+        </div>
         <label class="field hidden" data-ref-wrap style="margin-top:.5rem"><span>Reference (optional; type DECLINE to simulate a decline)</span>
           <input type="text" data-ref></label>
         <p class="muted small" data-change></p>
@@ -626,7 +637,9 @@ export async function render(root) {
             <span>${money(t.amount_cents)} <button class="btn sm ghost" data-rm="${i}">✕</button></span></div>`).join('');
           el.querySelectorAll('.pay-methods .btn').forEach((x) => x.classList.toggle('active', x.dataset.m === method));
           el.querySelector('[data-amount-label]').textContent = method === 'cash' ? 'Cash received' : 'Amount';
-          el.querySelector('[data-ref-wrap]').classList.toggle('hidden', method === 'cash');
+          const manualMomo = el.querySelector('[data-momo-manual]').checked;
+          el.querySelector('[data-momo]').classList.toggle('hidden', method !== 'mobile_money');
+          el.querySelector('[data-ref-wrap]').classList.toggle('hidden', method === 'cash' || (method === 'mobile_money' && !manualMomo));
           el.querySelector('[data-quick]').innerHTML = method === 'cash'
             ? [rem, ...quick.filter((q) => q > rem)].slice(0, 5).map((c) => `<button class="btn sm" data-qc="${c}">${money(c)}</button>`).join('') : '';
           amount.value = fromCents(rem);
@@ -656,7 +669,40 @@ export async function render(root) {
           toast(`${x.dataset.even} people: ${money(share)} each. Add each person's payment with "Split: add tender".`);
         }));
         el.querySelector('[data-by-item]')?.addEventListener('click', () => { close(); splitByItem(); });
+        // US-503: ask the customer's phone for the money and wait for the provider to confirm.
+        const momoWaiting = () => method === 'mobile_money' && !el.querySelector('[data-momo-manual]').checked;
+        el.querySelector('[data-momo-manual]').addEventListener('change', draw);
+        el.querySelector('[data-momo-send]').addEventListener('click', async (e) => {
+          const status = el.querySelector('[data-momo-status]');
+          const amt = Math.min(toCents(amount.value), remaining());
+          if (!(amt > 0)) return toast('Enter the amount to request', 'error');
+          e.target.disabled = true;
+          try {
+            let r = await api('/momo/requests', { method: 'POST', body: { register_id: register.id, amount_cents: amt,
+              phone: el.querySelector('[data-momo-phone]').value, network: el.querySelector('[data-momo-net]').value } });
+            status.textContent = `Waiting for the customer to approve ${money(amt)} on their phone…`;
+            const started = Date.now();
+            while (r.status === 'pending' && el.isConnected && Date.now() - started < 6 * 60_000) {
+              await new Promise((ok) => setTimeout(ok, 1500));
+              r = await api(`/momo/requests/${r.id}`);
+            }
+            if (!el.isConnected) return;
+            if (r.status === 'successful') {
+              tenders.push({ method: 'mobile_money', amount_cents: r.amount_cents, reference: r.provider_ref, momo_request_id: r.id });
+              status.textContent = '';
+              toast(`Mobile money received: ${money(r.amount_cents)}`, 'ok');
+              draw();
+              if (remaining() <= 0) el.querySelector('[data-complete]').click();
+            } else {
+              status.innerHTML = `<span class="error-text">${esc(r.status === 'pending' ? 'No answer from the customer yet. Try again, or take another payment method.'
+                : r.failure_reason || 'The payment did not go through')}</span>`;
+            }
+          } catch (err) {
+            status.innerHTML = `<span class="error-text">${esc(err.network ? 'Mobile money needs a connection. If the customer has paid, tick the box below and type the reference.' : err.message)}</span>`;
+          } finally { e.target.disabled = false; }
+        });
         el.querySelector('[data-add]').addEventListener('click', () => {
+          if (momoWaiting()) return toast('Send the payment request to the customer\'s phone', 'error');
           const t = current();
           if (!(t.amount_cents > 0)) return toast('Enter an amount', 'error');
           if (t.amount_cents >= remaining()) return toast('That covers the full amount: use Complete sale', '');
@@ -666,6 +712,7 @@ export async function render(root) {
         });
         el.querySelector('[data-complete]').addEventListener('click', async (e) => {
           const t = current();
+          if (momoWaiting() && t.amount_cents > 0) return toast('Send the payment request to the customer\'s phone', 'error');
           const all = t.amount_cents > 0 ? [...tenders, t] : [...tenders];
           const settled = settlePayments(b.total_cents, all);
           if (settled.balance_cents > 0) return toast(`Still due: ${money(settled.balance_cents)}`, 'error');
