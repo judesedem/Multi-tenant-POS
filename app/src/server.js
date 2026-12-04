@@ -12,6 +12,7 @@ import salesRoutes from './routes/sales.js';
 import shiftRoutes from './routes/shifts.js';
 import reportRoutes from './routes/reports.js';
 import inventoryRoutes from './routes/inventory.js';
+import stockCountRoutes from './routes/stockCounts.js';
 import purchasingRoutes from './routes/purchasing.js';
 import customerRoutes from './routes/customers.js';
 import priceListRoutes from './routes/priceLists.js';
@@ -89,6 +90,7 @@ export function createApp() {
   app.use('/api/shifts', shiftRoutes);
   app.use('/api/reports', reportRoutes);
   app.use('/api/inventory', inventoryRoutes);
+  app.use('/api/stock-counts', stockCountRoutes);
   app.use('/api/purchasing', purchasingRoutes);
   app.use('/api/customers', customerRoutes);
   app.use('/api/price-lists', priceListRoutes);

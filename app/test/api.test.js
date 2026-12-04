@@ -81,8 +81,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -1831,4 +1831,92 @@ test('scheduled report emails: local-time schedules, PDF or CSV attached, unsubs
     await adminPool.query('DELETE FROM report_schedules WHERE tenant_id = $1', [A.id]);
     invalidateFlags();
   }
+});
+
+// ---------------------------------------------------------------- US-605 stock counts
+
+test('stock counts: blind full and cycle counts, scan entry, variance report with value, completion corrects stock', async () => {
+  const E = { slug: `test-e-${run}`, email: `owner-e-${run}@example.test` };
+  await signup(E);
+  const api = (path, method = 'GET', body, token = E.token) => call(path, { token, method, body });
+  const drinks = (await api('/categories', 'POST', { name: 'Cold drinks' })).data;
+  const mk = async (name, sku, barcode, stock, extra = {}) => (await api('/products', 'POST', {
+    name, sku, barcode, price: '5', cost: '2', opening_stock: stock, category_id: drinks.id, ...extra })).data.id;
+  const cola = await mk('Cola', 'C-1', '5000001', 20);
+  const water = await mk('Water', 'WA-1', '5000002', 10);
+  const juice = await mk('Juice', 'J-1', '5000003', 4);
+  await mk('Old soda', 'OS-1', '5000004', 3, { active: false });
+  const stockOf = async (id) => (await api(`/inventory?store_id=${E.store}`)).data.rows.find((r) => r.id === id)?.qty;
+
+  // Cycle count of one category; the widget is not in it, the inactive product neither.
+  const cycle = await api('/stock-counts', 'POST', { store_id: E.store, kind: 'cycle', category_id: drinks.id, name: 'Drinks check' });
+  assert.equal(cycle.status, 201, JSON.stringify(cycle.data));
+  assert.equal(cycle.data.lines, 3);
+  assert.equal((await api('/stock-counts', 'POST', { store_id: E.store, kind: 'full' })).status, 409, 'one count at a time per store');
+
+  // Blind: counters do not see expected quantities.
+  const blind = await api(`/stock-counts/${cycle.data.id}`);
+  assert.ok(blind.data.items.every((i) => !('expected_qty' in i)));
+
+  // Scanning adds one each time; typing sets the number.
+  for (let i = 0; i < 3; i++) assert.equal((await api(`/stock-counts/${cycle.data.id}/lines`, 'PUT', { lines: [{ barcode: '5000002', qty: 1, mode: 'add' }] })).status, 200);
+  assert.equal((await api(`/stock-counts/${cycle.data.id}/lines`, 'PUT', { lines: [{ product_id: cola, qty: 18 }, { barcode: 'J-1', qty: 6 }] })).status, 200);
+  assert.equal((await api(`/stock-counts/${cycle.data.id}/lines`, 'PUT', { lines: [{ product_id: E.product, qty: 1 }] })).status, 400, 'not in this count');
+  assert.equal((await api(`/stock-counts/${cycle.data.id}/lines`, 'PUT', { lines: [{ barcode: 'nope', qty: 1 }] })).status, 404);
+
+  // A sale after counting does not become a variance.
+  assert.equal((await api('/shifts/open', 'POST', { register_id: E.register, opening_float_cents: 0 })).status, 201);
+  const sale = await api('/sales', 'POST', { register_id: E.register, idempotency_key: crypto.randomUUID(),
+    lines: [{ product_id: cola, qty: 1 }], payments: [{ method: 'cash', amount_cents: 1000 }] });
+  assert.equal(sale.status, 201, JSON.stringify(sale.data));
+
+  // Printable sheet.
+  const sheet = await fetch(`${base}/api/stock-counts/${cycle.data.id}/sheet`, { headers: { Authorization: `Bearer ${E.token}` } });
+  assert.equal(sheet.headers.get('content-type'), 'application/pdf');
+  const pdf = Buffer.from(await sheet.arrayBuffer()).toString('latin1');
+  assert.match(pdf, /^%PDF-1\.4/);
+  assert.match(pdf, /Water/);
+  assert.ok(!/Expected/.test(pdf), 'a blind sheet hides expected quantities');
+
+  const rep = (await api(`/stock-counts/${cycle.data.id}/report`)).data;
+  const byName = Object.fromEntries(rep.rows.map((r) => [r.label, r]));
+  assert.deepEqual([byName.Cola.variance, byName.Water.variance, byName.Juice.variance], [-2, -7, 2]);
+  assert.equal(rep.totals.shrinkage_cents, 1800);
+  assert.equal(rep.totals.overage_cents, 400);
+  assert.equal(rep.totals.net_value_cents, -1400);
+  assert.equal(rep.totals.accuracy_pct, 0);
+
+  const csv = await fetch(`${base}/api/stock-counts/${cycle.data.id}/report?format=csv`, { headers: { Authorization: `Bearer ${E.token}` } });
+  assert.match(await csv.text(), /Water,WA-1,Cold drinks,10,3,-7,2\.00,-14\.00/);
+
+  assert.equal((await api(`/stock-counts/${cycle.data.id}/complete`, 'POST', { uncounted: 'zero' })).status, 400, 'only full counts zero');
+  const done = await api(`/stock-counts/${cycle.data.id}/complete`, 'POST', {});
+  assert.equal(done.status, 200, JSON.stringify(done.data));
+  assert.deepEqual([await stockOf(cola), await stockOf(water), await stockOf(juice)], [17, 3, 6], 'sale during the count kept');
+  const moves = (await api(`/inventory/movements?product_id=${water}`)).data;
+  assert.equal(moves[0].reason, 'count');
+  assert.equal(moves[0].note, 'Drinks check');
+  assert.equal((await api(`/stock-counts/${cycle.data.id}/lines`, 'PUT', { lines: [{ product_id: cola, qty: 1 }] })).status, 409, 'closed');
+
+  // Full, non-blind count; uncounted products set to zero.
+  const full = await api('/stock-counts', 'POST', { store_id: E.store, kind: 'full', blind: false });
+  assert.equal(full.data.lines, 4);
+  const open = await api(`/stock-counts/${full.data.id}`);
+  assert.equal(open.data.items.find((i) => i.product_id === cola).expected_qty, 17, 'visible when not blind');
+  await api(`/stock-counts/${full.data.id}/lines`, 'PUT', { lines: [{ product_id: cola, qty: 17 }, { product_id: water, qty: 3 }] });
+  const fin = (await api(`/stock-counts/${full.data.id}/complete`, 'POST', { uncounted: 'zero' })).data;
+  assert.equal(fin.count.uncounted, 'zero');
+  assert.deepEqual([await stockOf(juice), await stockOf(E.product)], [0, 0]);
+  assert.equal(fin.totals.shrinkage_cents, 6 * 200 + 100 * 400);
+
+  // Cancel leaves stock alone; access is limited.
+  const third = await api('/stock-counts', 'POST', { store_id: E.store, kind: 'cycle', product_ids: [cola] });
+  await api(`/stock-counts/${third.data.id}/lines`, 'PUT', { lines: [{ product_id: cola, qty: 99 }] });
+  assert.equal((await api(`/stock-counts/${third.data.id}/cancel`, 'POST')).status, 204);
+  assert.equal(await stockOf(cola), 17);
+  assert.equal((await api('/stock-counts')).data.length, 3);
+  assert.equal((await call(`/stock-counts/${cycle.data.id}`, { token: A.token })).status, 404, 'other businesses cannot see it');
+  assert.equal((await api('/staff', 'POST', { email: `cashier-e-${run}@example.test`, full_name: 'Eve Cashier', role: 'cashier', pin: '6666' })).status, 201);
+  const cashier = (await pinSwitch(E, '6666')).data.token;
+  assert.equal((await call('/stock-counts', { token: cashier })).status, 403);
 });
