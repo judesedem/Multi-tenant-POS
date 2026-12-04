@@ -142,6 +142,10 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       };
     });
 
+    // US-502: a register with a card terminal takes cards only through payments
+    // the gateway approved. A declined or unfinished card payment never makes a sale.
+    const terminal = (await client.query('SELECT id FROM card_terminals WHERE register_id = $1 AND active', [registerId])).rows[0];
+
     const tenant = (await client.query(
       `SELECT allow_negative_stock, loyalty_enabled, loyalty_points_per_unit, loyalty_point_value_cents,
               loyalty_min_redeem_points, loyalty_max_redeem_pct, offline_card_limit_cents FROM tenants`)).rows[0];
@@ -239,10 +243,24 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
         pendingCapture = pendingCapture || !over;
         continue;
       }
+      let intent = null;
+      if (p.method === 'card' && (terminal || p.intent_id)) {
+        if (!p.intent_id) throw new HttpError(402, 'Take card payments on the card terminal');
+        intent = (await client.query('SELECT * FROM card_payment_intents WHERE id = $1 FOR UPDATE', [uuid(p.intent_id, 'intent_id')])).rows[0];
+        if (!intent) throw badRequest('That card payment was not found');
+        if (intent.status !== 'succeeded') {
+          throw new HttpError(402, intent.status === 'processing' ? 'The card payment has not been approved yet' : `The card payment was not approved${intent.failure_reason ? `: ${intent.failure_reason}` : ''}`);
+        }
+        if (intent.sale_id) throw conflict('That card payment has already been used for another sale');
+        if (intent.register_id !== registerId) throw badRequest('That card payment was taken on another register');
+        if (Number(intent.amount_cents) !== p.amount_cents) throw badRequest('The card amount does not match the payment');
+        await client.query('UPDATE card_payment_intents SET sale_id = $2, updated_at = now() WHERE id = $1', [intent.id, sale.id]);
+      }
       await client.query(
-        `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, change_cents, reference, momo_request_id)
-         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6)`,
-        [sale.id, p.method, p.amount_cents, p.change_cents, momo ? momo.provider_ref : authorizeExternalPayment(p), momo?.id || null]);
+        `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, change_cents, reference, momo_request_id, intent_id, card_brand, card_last4)
+         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [sale.id, p.method, p.amount_cents, p.change_cents, momo ? momo.provider_ref : intent ? intent.gateway_ref : authorizeExternalPayment(p),
+          momo?.id || null, intent?.id || null, intent?.card_brand || '', intent?.card_last4 || '']);
     }
     // US-601: take sold items out of this store's stock. A sale made while the
     // till was offline has already happened, so it may take stock below zero.

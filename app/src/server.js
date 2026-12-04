@@ -45,6 +45,8 @@ import helpRoutes from './routes/help.js';
 import headOfficeRoutes from './routes/headOffice.js';
 import storeCatalogRoutes from './routes/storeCatalog.js';
 import { listRegions, defaultRegion, runBackups } from './regions.js';
+import cardPaymentRoutes, { cardWebhook } from './routes/cardPayments.js';
+import { gateway as cardGateway, refundOrphans } from './cardGateway.js';
 import ssoRoutes, { publicRouter as ssoPublicRoutes } from './routes/sso.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
@@ -80,6 +82,7 @@ export function createApp() {
   app.post('/api/campaign-unsubscribe/:token', campaignUnsubscribe);
   // US-1004: online store order webhook (verified by signature).
   app.post('/api/ecommerce-webhooks/:domain/orders', orderWebhook);
+  app.post('/api/card-webhooks/stripe', cardWebhook);
   // US-107: branding for the sign-in page on a custom domain.
   app.get('/api/public/branding', branding);
   // US-1404: the data regions a new business can choose from.
@@ -123,6 +126,7 @@ export function createApp() {
   app.use('/api/ecommerce', ecommerceRoutes);
   app.use('/api/head-office', headOfficeRoutes);
   app.use('/api/store-catalog', storeCatalogRoutes);
+  app.use('/api/card-payments', cardPaymentRoutes);
   app.use('/api/domains', requireFeature('custom_domains'), domainRoutes);
   app.use('/api/purchasing', purchasingRoutes);
   app.use('/api/customers', customerRoutes);
@@ -158,6 +162,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   app.listen(config.port, () => console.log(`[server] TillCloud POS listening on :${config.port}`));
   // US-503: catch lost mobile money webhooks and expire unanswered requests.
   setInterval(() => reconcilePending().catch((err) => console.error('[momo] reconciliation failed', err)), 30_000).unref();
+  // US-502: the simulated card gateway sends its webhooks here; abandoned card charges are refunded.
+  cardGateway.webhookUrl ||= `http://127.0.0.1:${config.port}/api/card-webhooks/stripe`;
+  setInterval(() => refundOrphans().catch((err) => console.error('[cards] refunds failed', err)), 300_000).unref();
   // US-1404: daily backups of each business, to storage in its own region.
   setInterval(() => runBackups().catch((err) => console.error('[backups] failed', err)), 3_600_000).unref();
   // US-904: alert managers about registers in use that stopped reporting in.

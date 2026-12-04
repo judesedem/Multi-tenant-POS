@@ -7,6 +7,7 @@ import { ecommerceTab } from './ecommerce.js';
 import { domainsTab } from './domains.js';
 import { ssoTab } from './ssoSettings.js';
 import { dataRegionTab } from './dataRegion.js';
+import { cardTerminalsTab } from './cardTerminals.js';
 import { esc, money, fmtDate, fmtDateTime, modal, toast, errorToast, formValues, statusBadge, confirmDialog } from '../ui.js';
 
 export async function render(root) {
@@ -17,7 +18,7 @@ export async function render(root) {
     // US-1304: flagged features only show when the business has them.
     if (state.me.features?.public_api !== false) sections.push(['apikeys', 'API keys']);
     if (state.me.features?.webhooks !== false) sections.push(['webhooks', 'Webhooks']);
-    sections.push(['accounting', 'Accounting'], ['ecommerce', 'Online store']);
+    sections.push(['cards', 'Card terminals'], ['accounting', 'Accounting'], ['ecommerce', 'Online store']);
     if (state.me.features?.custom_domains) sections.push(['domains', 'Custom domain']);
     if (state.me.features?.sso && !state.me.user.store_ids) sections.push(['sso', 'Single sign-on']);
     if (!state.me.user.store_ids) sections.push(['region', 'Data region']);
@@ -33,7 +34,7 @@ export async function render(root) {
     <div class="chips" style="margin-bottom:1rem">${sections.map(([k, l], i) => `<button class="chip ${i ? '' : 'active'}" data-tab="${k}">${l}</button>`).join('')}</div>
     <div data-body></div>`;
   const body = root.querySelector('[data-body]');
-  const tabs = { profile, stores, loyalty, apikeys, webhooks, accounting: accountingTab, ecommerce: ecommerceTab, domains: domainsTab, sso: ssoTab, region: dataRegionTab, billing, audit, device, data };
+  const tabs = { profile, stores, loyalty, apikeys, webhooks, accounting: accountingTab, ecommerce: ecommerceTab, domains: domainsTab, sso: ssoTab, region: dataRegionTab, cards: cardTerminalsTab, billing, audit, device, data };
 
   async function show(name) {
     root.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
