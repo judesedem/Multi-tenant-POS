@@ -1,0 +1,64 @@
+# US-905: production-style blue-green deployment. nginx sends traffic to one
+# colour (deploy/nginx/active.conf); a release starts the other colour with the
+# new image, waits until it is ready, switches nginx (graceful reload: no
+# connection is dropped), then stops the old colour, which finishes its
+# in-flight requests before exiting. Run with deploy/deploy.sh.
+name: tillcloud-prod
+
+x-app: &app
+  restart: unless-stopped
+  depends_on:
+    db:
+      condition: service_healthy
+  environment:
+    PORT: 8080
+    DB_HOST: db
+    DB_PORT: 5432
+    DB_NAME: ${DB_NAME:-pos}
+    DB_OWNER_USER: ${DB_OWNER_USER:-pos_owner}
+    DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD:?Run ./build.sh to create .env}
+    DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Run ./build.sh to create .env}
+    JWT_SECRET: ${JWT_SECRET:?Run ./build.sh to create .env}
+    APP_URL: ${APP_URL:-http://localhost:${PROXY_PORT:-8090}}
+  stop_grace_period: 30s
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-pos}
+      POSTGRES_USER: ${DB_OWNER_USER:-pos_owner}
+      POSTGRES_PASSWORD: ${DB_OWNER_PASSWORD:?Run ./build.sh to create .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app_blue:
+    <<: *app
+    image: tillcloud-pos:${BLUE_TAG:-latest}
+
+  app_green:
+    <<: *app
+    image: tillcloud-pos:${GREEN_TAG:-latest}
+
+  proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${PROXY_PORT:-8090}:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx:/etc/nginx/tillcloud:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  db-data:
