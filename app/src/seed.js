@@ -161,7 +161,7 @@ const TENANTS = [
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -472,7 +472,53 @@ async function seedTenant(def, index) {
       }
     }
 
-    return { slug: def.slug, ...stats, products: sellable.length, registers: registers.length, staff: members.length, stocked };
+    // Purchasing (US-604): two suppliers and a few orders at the first store,
+    // one already received, one sent and due tomorrow, one still a draft.
+    let orders = 0;
+    if (tracksStock) {
+      const SUPPLIERS = {
+        retail: [['Accra Wholesale Ltd', 'Kwesi Boateng', 'orders@accra-wholesale.test', '+233 30 555 0101'],
+          ['Golden Drinks Distributors', 'Efe Asante', 'sales@golden-drinks.test', '+233 30 555 0144']],
+        pharmacy: [['MedSupply Nigeria', 'Bola Adeyemi', 'orders@medsupply.test', '+234 1 555 0199'],
+          ['VitaHealth Distributors', 'Ifeoma Obi', 'trade@vitahealth.test', '+234 1 555 0123']],
+      }[def.business_type];
+      const supplierIds = [];
+      for (const [name, contact, email, phone] of SUPPLIERS) {
+        supplierIds.push((await q(
+          `INSERT INTO suppliers (tenant_id, name, contact_name, email, phone, created_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+          [tid, name, contact, email, phone, createdAt])).rows[0].id);
+      }
+      const day = (n) => new Date(now.getTime() + n * 86_400_000);
+      const low = (await q(
+        `SELECT p.* FROM products p JOIN stock_levels sl ON sl.product_id = p.id AND sl.store_id = $2
+          WHERE p.tenant_id = $1 AND sl.qty <= p.reorder_point ORDER BY p.name`, [tid, registers[0].storeId])).rows;
+      const plans = [
+        { status: 'received', supplier: 0, created: day(-12), sent: day(-12), received: day(-10), items: sellable.slice(0, 4) },
+        { status: 'sent', supplier: 1, created: day(-2), sent: day(-2), expected: day(1), items: low.slice(0, 3) },
+        { status: 'draft', supplier: 0, created: day(0), items: sellable.slice(8, 10) },
+      ];
+      for (const plan of plans) {
+        if (!plan.items.length) continue;
+        orders++;
+        const po = (await q(
+          `INSERT INTO purchase_orders (tenant_id, po_number, supplier_id, store_id, status, expected_on, created_by,
+                                        sent_at, received_at, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10) RETURNING id`,
+          [tid, `PO-${String(orders).padStart(4, '0')}`, supplierIds[plan.supplier], registers[0].storeId, plan.status,
+            plan.expected ? plan.expected.toISOString().slice(0, 10) : null, manager.id, plan.sent || null,
+            plan.received || null, plan.created])).rows[0];
+        for (const p of plan.items) {
+          const qty = p.reorder_qty || 24;
+          await q(
+            `INSERT INTO purchase_order_lines (tenant_id, purchase_order_id, product_id, qty_ordered, qty_received, unit_cost_cents)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [tid, po.id, p.id, qty, plan.status === 'received' ? qty : 0, p.cost_cents]);
+        }
+      }
+      await q('UPDATE tenants SET po_seq = $2 WHERE id = $1', [tid, orders]);
+    }
+
+    return { slug: def.slug, ...stats, products: sellable.length, registers: registers.length, staff: members.length, stocked, orders };
   });
 }
 
@@ -497,7 +543,7 @@ export async function seed({ resetFirst = false } = {}) {
     const started = Date.now();
     const r = await seedTenant(def, i);
     console.log(`[seed] ${r.slug}: ${r.sales} sales, ${r.refunds} refunds, ${r.products} products, ` +
-      `${r.registers} registers, ${r.staff} staff, ${r.stocked} stock levels (${((Date.now() - started) / 1000).toFixed(1)}s)`);
+      `${r.registers} registers, ${r.staff} staff, ${r.stocked} stock levels, ${r.orders} purchase orders (${((Date.now() - started) / 1000).toFixed(1)}s)`);
   }
 
   console.log(`
