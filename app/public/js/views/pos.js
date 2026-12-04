@@ -69,8 +69,8 @@ export async function render(root) {
   function saveBasket() {
     localStorage.setItem(basketKey, JSON.stringify(basket));
   }
-  function pricedLines() {
-    return basket.lines.map((l) => {
+  function pricedLines(lines = basket.lines) {
+    return lines.map((l) => {
       const p = byId.get(l.product_id);
       const mods = applyModifiers(p, l.modifier_ids || []);
       return {
@@ -557,17 +557,69 @@ export async function render(root) {
   $('[data-change-reg]').addEventListener('click', () => chooseRegister(root, true));
   $('[data-pay]').addEventListener('click', () => pay());
 
+  // ---------------------------------------------------------------- split by item (US-408)
+  // Each person pays for their own items and gets their own receipt; what is
+  // left stays in the basket for the next person.
+  function splitByItem() {
+    if (!basket.lines.length) return;
+    const all = priced();
+    const take = basket.lines.map(() => 0);
+    modal({
+      title: 'Split the bill by item',
+      body: `<p class="muted small">Choose what this person is paying for.</p>
+        <div class="stack" data-split></div>
+        <div class="row between" style="margin-top:.75rem"><b>This person pays</b><b data-split-total></b></div>`,
+      foot: '<button class="btn" data-close>Cancel</button><button class="btn" data-all-half>Half of each</button><button class="btn primary lg" data-go>Take payment</button>',
+      onOpen: (el, close) => {
+        const subset = () => basket.lines.map((l, i) => ({ ...l, qty: take[i] })).filter((l) => l.qty > 0);
+        const draw = () => {
+          el.querySelector('[data-split]').innerHTML = all.lines.map((l, i) => `<div class="row between">
+            <span>${esc(l.name)}${l.modifiers.length ? ` <span class="muted small">${l.modifiers.map((m) => esc(m.name)).join(', ')}</span>` : ''}
+              <span class="muted small">· ${money(l.unit_price_cents)} each</span></span>
+            <span class="qty"><button class="qty-btn" data-sdec="${i}" aria-label="Less">−</button>
+              <b>${take[i]} / ${l.qty}</b><button class="qty-btn" data-sinc="${i}" aria-label="More">+</button></span></div>`).join('');
+          const part = subset();
+          el.querySelector('[data-split-total]').textContent = money(part.length
+            ? computeBasket(pricedLines(part), { basket_discount_pct: basket.basket_discount_pct }).total_cents : 0);
+          el.querySelector('[data-go]').disabled = !part.length;
+        };
+        el.querySelector('[data-split]').addEventListener('click', (e) => {
+          const inc = e.target.closest('[data-sinc]');
+          const dec = e.target.closest('[data-sdec]');
+          if (inc) take[inc.dataset.sinc] = Math.min(basket.lines[inc.dataset.sinc].qty, take[inc.dataset.sinc] + 1);
+          if (dec) take[dec.dataset.sdec] = Math.max(0, take[dec.dataset.sdec] - 1);
+          draw();
+        });
+        el.querySelector('[data-all-half]').addEventListener('click', () => {
+          basket.lines.forEach((l, i) => { take[i] = Math.floor(l.qty / 2); });
+          draw();
+        });
+        el.querySelector('[data-go]').addEventListener('click', () => {
+          const part = [...take];
+          close();
+          pay(part);
+        });
+        draw();
+      },
+    });
+  }
+
   // ---------------------------------------------------------------- payment (US-501, US-408)
-  function pay() {
-    const b = priced();
+  // `part` (split by item) is how many of each basket line this payment covers.
+  function pay(part = null) {
+    const partLines = part ? basket.lines.map((l, i) => ({ ...l, qty: part[i] })).filter((l) => l.qty > 0) : null;
+    if (part && partLines.length && partLines.length === basket.lines.length
+      && partLines.every((l, i) => l.qty === basket.lines[i].qty)) return pay(); // the whole basket after all
+    const b = partLines ? computeBasket(pricedLines(partLines), { basket_discount_pct: basket.basket_discount_pct }) : priced();
     if (!b.lines.length) return;
     const tenders = [];
     let method = 'cash';
     const quick = cashSuggestions(b.total_cents);
 
     modal({
-      title: 'Take payment',
+      title: partLines ? 'Take payment: split bill' : 'Take payment',
       body: `
+        ${partLines ? `<p class="muted small">This payment covers ${partLines.reduce((s, l) => s + l.qty, 0)} item(s); the rest stays in the basket.</p>` : ''}
         <div class="row between"><span class="muted">Amount due</span><span class="due" data-due></span></div>
         <div data-tenders class="stack small" style="margin:.5rem 0"></div>
         <div class="pay-methods" style="margin:.75rem 0">
@@ -577,7 +629,10 @@ export async function render(root) {
         <div class="quick-cash" data-quick style="margin-top:.5rem"></div>
         <label class="field hidden" data-ref-wrap style="margin-top:.5rem"><span>Reference (optional; type DECLINE to simulate a decline)</span>
           <input type="text" data-ref></label>
-        <p class="muted small" data-change></p>`,
+        <p class="muted small" data-change></p>
+        <div class="row small" style="margin-top:.5rem"><span class="muted">Split evenly:</span>
+          ${[2, 3, 4, 5].map((n) => `<button class="btn sm" data-even="${n}">÷${n}</button>`).join('')}
+          ${partLines || basket.lines.length < 2 && !(basket.lines[0]?.qty > 1) ? '' : '<button class="btn sm" data-by-item>By item…</button>'}</div>`,
       foot: '<button class="btn" data-close>Cancel</button><button class="btn" data-add>Split: add tender</button><button class="btn primary lg" data-complete>Complete sale</button>',
       onOpen: (el, close) => {
         const amount = el.querySelector('[data-amount]');
@@ -612,6 +667,14 @@ export async function render(root) {
           const rm = e.target.closest('[data-rm]');
           if (rm) { tenders.splice(Number(rm.dataset.rm), 1); draw(); }
         });
+        // Even split: each person's share; the last one pays whatever is left.
+        el.querySelectorAll('[data-even]').forEach((x) => x.addEventListener('click', () => {
+          const share = Math.ceil(b.total_cents / Number(x.dataset.even));
+          amount.value = fromCents(Math.min(share, Math.max(0, remaining())));
+          showChange();
+          toast(`${x.dataset.even} people: ${money(share)} each. Add each person's payment with "Split: add tender".`);
+        }));
+        el.querySelector('[data-by-item]')?.addEventListener('click', () => { close(); splitByItem(); });
         el.querySelector('[data-add]').addEventListener('click', () => {
           const t = current();
           if (!(t.amount_cents > 0)) return toast('Enter an amount', 'error');
@@ -628,7 +691,7 @@ export async function render(root) {
           if (settled.overpaid_non_cash) return toast('Card and mobile money cannot be more than the amount due', 'error');
           e.target.disabled = true;
           try {
-            const sale = await submitSale(b, all);
+            const sale = await submitSale(b, all, partLines);
             close();
             showReceipt(sale);
           } catch (err) {
@@ -642,17 +705,18 @@ export async function render(root) {
     });
   }
 
-  async function submitSale(b, payments) {
+  async function submitSale(b, payments, partLines = null) {
     const payload = {
       idempotency_key: crypto.randomUUID(),
       register_id: register.id,
-      lines: basket.lines.map((l) => ({ product_id: l.product_id, qty: l.qty, discount_pct: l.discount_pct || 0,
+      lines: (partLines || basket.lines).map((l) => ({ product_id: l.product_id, qty: l.qty, discount_pct: l.discount_pct || 0,
         modifier_ids: l.modifier_ids || [] })),
       basket_discount_pct: basket.basket_discount_pct || 0,
       payments,
       customer_email: basket.customer_email || undefined,
       customer_id: basket.customer?.id,
-      redeem_points: basket.redeem_points || 0,
+      // Points are used on the whole basket, not on one person's share.
+      redeem_points: partLines ? 0 : basket.redeem_points || 0,
       sold_at: new Date().toISOString(),
     };
     let sale;
@@ -679,7 +743,19 @@ export async function render(root) {
       if (p && p.stock_qty != null) p.stock_qty -= l.qty;
     }
     localStorage.setItem(catalogKey, JSON.stringify(products));
-    basket = emptyBasket();
+    if (partLines) {
+      // Take what was paid for out of the basket; the rest waits for the next person.
+      for (const paid of partLines) {
+        const l = basket.lines.find((x) => x.product_id === paid.product_id && x.discount_pct === paid.discount_pct
+          && (x.modifier_ids || []).join() === (paid.modifier_ids || []).join() && x.qty >= paid.qty);
+        if (l) l.qty -= paid.qty;
+      }
+      basket.lines = basket.lines.filter((l) => l.qty > 0);
+      if (basket.lines.length) {
+        sale.split_remaining = true;
+        basket.redeem_points = 0;
+      } else basket = emptyBasket();
+    } else basket = emptyBasket();
     drawBasket();
     drawTiles();
     return sale;
@@ -690,9 +766,13 @@ export async function render(root) {
     modal({
       title: change ? `Change due: ${money(change)}` : 'Sale complete',
       body: receiptHtml(sale),
-      foot: '<button class="btn" data-print>Print receipt</button><button class="btn primary lg" data-close>New sale</button>',
+      foot: `<button class="btn" data-print>Print receipt</button><button class="btn primary lg" data-close>${sale.split_remaining ? 'Next person' : 'New sale'}</button>`,
       onOpen: (el) => el.querySelector('[data-print]').addEventListener('click', () => printReceipt(sale)),
-    }).done.then(() => qInput.focus());
+    }).done.then(() => {
+      // Split by item: go straight on to the next person's items.
+      if (sale.split_remaining && basket.lines.length) splitByItem();
+      else qInput.focus();
+    });
   }
 
   // Keep the search box focused for barcode scanners.

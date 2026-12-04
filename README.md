@@ -60,6 +60,7 @@ Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yes
 | Customers: find or add a customer at the till by name, phone or email, with a duplicate warning; profile with visits, spend, average basket, favourite products and purchase history | US-701, 702 |
 | Loyalty points: each business sets points earned per unit spent, point value, minimum to redeem and the largest share of a sale points can pay; points are taken off before tax and never count towards a cashier's discount limit; refunds reverse points in proportion; append-only points ledger with owner corrections. On at Kofi's (1 point per cedi) and Ama's (2 points per cedi) | US-703 |
 | Marketing consent recorded at the till or in the back office, with a full history of who recorded each change and how; the marketing export only includes customers who currently agree | US-704 |
+| Split bills: by amount (any mix of tenders, with ÷2 to ÷5 even-split helpers) or by item, where each person pays for their own items, gets their own receipt, and the rest stays in the basket for the next person | US-408 |
 | Cash, card and mobile money tenders, split payments, shifts, paid-outs and cash drops, drawer reconciliation | US-501, 504, 505, 506, 408 |
 | Offline selling: catalog cached on the device, sales queued and synced with idempotency keys | US-901, 902 |
 | Dashboard, sales by product, category, cashier, store, day or payment method, profit, tax report, CSV export | US-801, 802, 803, 804 |
