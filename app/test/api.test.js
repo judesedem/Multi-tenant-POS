@@ -697,3 +697,50 @@ test('price lists: customer list beats store list beats normal price; missing it
   assert.equal((await api(`/price-lists/${trade.data.id}`, 'DELETE')).status, 204);
   assert.equal((await api(`/customers/${buyer.id}`)).data.price_list_id, null);
 });
+
+// ---------------------------------------------------------------- US-305 modifiers
+
+test('modifiers: required and single-choice rules are enforced by the server, prices add up', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const size = await api('/modifiers', 'POST', { name: 'Size', required: true, multiple: false,
+    options: [{ name: 'Regular', price: '' }, { name: 'Large', price: '2.50' }], product_ids: [A.product] });
+  assert.equal(size.status, 201, JSON.stringify(size.data));
+  const extras = (await api('/modifiers', 'POST', { name: 'Extras', multiple: true,
+    options: [{ name: 'Gift wrap', price: '1.00' }, { name: 'Card', price: '0.50' }], product_ids: [A.product] })).data;
+  assert.equal((await api('/modifiers', 'POST', { name: 'size', options: [{ name: 'x' }] })).status, 409);
+  assert.equal((await api('/modifiers', 'POST', { name: 'Empty', options: [] })).status, 400);
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await api('/modifiers', 'POST', { name: 'Mine', options: [{ name: 'x' }] }, cashier)).status, 403);
+
+  const widget = (await api('/products')).data.find((p) => p.id === A.product);
+  assert.deepEqual(widget.modifier_groups.map((g) => g.name), ['Size', 'Extras']);
+  const [regular, large] = size.data.options.map((o) => o.id);
+  const [wrap, card] = extras.options.map((o) => o.id);
+
+  const sell = (modifier_ids) => api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: A.product, qty: 2, modifier_ids }], payments: [{ method: 'cash', amount_cents: 5000 }] }, cashier);
+  const missing = await sell([]);
+  assert.equal(missing.status, 400);
+  assert.match(missing.data.error, /Choose size/);
+  assert.equal((await sell([regular, large])).status, 400, 'only one size');
+  assert.equal((await sell([regular, crypto.randomUUID()])).status, 400, 'unknown options are refused');
+
+  const ok = await sell([large, wrap, card]);
+  assert.equal(ok.status, 201, JSON.stringify(ok.data));
+  assert.equal(ok.data.lines[0].unit_price_cents, 1400);
+  assert.equal(ok.data.total_cents, 3080); // 2 x 14.00 + 10%
+  assert.deepEqual(ok.data.lines[0].modifiers.map((m) => m.name), ['Large', 'Gift wrap', 'Card']);
+
+  // Editing a group keeps option ids, so held baskets still work; refunds keep the options.
+  const edited = await api(`/modifiers/${size.data.id}`, 'PUT', { name: 'Size', required: true,
+    options: [{ id: regular, name: 'Regular' }, { id: large, name: 'Big', price: '3.00' }], product_ids: [A.product] });
+  assert.equal(edited.status, 200, JSON.stringify(edited.data));
+  assert.equal((await sell([large])).data.lines[0].unit_price_cents, 1300);
+  const refund = await api(`/sales/${ok.data.id}/refund`, 'POST', { register_id: A.register, method: 'cash', reason: 'Wrong size',
+    lines: [{ line_id: ok.data.lines[0].id, qty: 1 }] });
+  assert.equal(refund.status, 201, JSON.stringify(refund.data));
+  assert.equal(refund.data.lines[0].modifiers.length, 3);
+
+  for (const g of [size.data, extras]) assert.equal((await api(`/modifiers/${g.id}`, 'DELETE')).status, 204);
+  assert.equal((await api('/products')).data.find((p) => p.id === A.product).modifier_groups.length, 0);
+});

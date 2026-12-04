@@ -176,7 +176,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -520,6 +520,25 @@ async function seedTenant(def, index) {
     if (def.business_type === 'retail') {
       const trade = await priceList('Trade', 'Shops and kiosks buying to resell', 0.9);
       await q('UPDATE customers SET price_list_id = $1 WHERE id = ANY($2::uuid[])', [trade, customers.slice(-2).map((c) => c.id)]);
+    }
+    // Modifiers (US-305) on the café menu.
+    if (def.business_type === 'cafe') {
+      const milky = sellable.filter((p) => ['Latte', 'Cappuccino', 'Mocha', 'Iced Latte', 'Chai Latte'].includes(p.name));
+      const coffee = sellable.filter((p) => p.category_name === 'Coffee' || p.name === 'Iced Latte');
+      const hot = sellable.filter((p) => ['Coffee', 'Tea'].includes(p.category_name));
+      const group = async (name, required, multiple, options, attach, order) => {
+        const g = (await q(`INSERT INTO modifier_groups (tenant_id, name, required, multiple, sort_order) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+          [tid, name, required, multiple, order])).rows[0];
+        for (const [i, [oName, cents]] of options.entries()) {
+          await q('INSERT INTO modifiers (tenant_id, group_id, name, price_cents, sort_order) VALUES ($1, $2, $3, $4, $5)', [tid, g.id, oName, cents, i]);
+        }
+        for (const p of attach) {
+          await q('INSERT INTO product_modifier_groups (tenant_id, product_id, group_id) VALUES ($1, $2, $3)', [tid, p.id, g.id]);
+        }
+      };
+      await group('Milk', true, false, [['Whole milk', 0], ['Skimmed', 0], ['Oat', 500], ['Almond', 500]], milky, 1);
+      await group('Sugar', false, false, [['No sugar', 0], ['1 sugar', 0], ['2 sugars', 0], ['Honey', 300]], hot, 2);
+      await group('Extras', false, true, [['Extra shot', 600], ['Vanilla syrup', 400], ['Caramel syrup', 400], ['Whipped cream', 300]], coffee, 3);
     }
     if (def.business_type === 'cafe') {
       const airport = await priceList('Airport', 'Airport City store prices', 1.1);

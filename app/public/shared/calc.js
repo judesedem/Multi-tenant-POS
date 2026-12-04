@@ -133,3 +133,23 @@ export function resolvePrice(product, { customerListId = null, storeListId = nul
   }
   return { cents: product.price_cents, listId: null };
 }
+
+/**
+ * US-305: check the options chosen for a product against its modifier groups
+ * (product.modifier_groups: [{ id, name, required, multiple, options: [{ id, name, price_cents }] }]).
+ * Returns { error } or { chosen: [{ id, group, name, price_cents }], extra_cents }.
+ */
+export function applyModifiers(product, modifierIds = []) {
+  const groups = product.modifier_groups || [];
+  const wanted = new Set(modifierIds);
+  const chosen = [];
+  for (const g of groups) {
+    const picked = g.options.filter((o) => wanted.has(o.id));
+    picked.forEach((o) => wanted.delete(o.id));
+    if (g.required && !picked.length) return { error: `Choose ${g.name.toLowerCase()} for ${product.name}` };
+    if (!g.multiple && picked.length > 1) return { error: `Choose only one ${g.name.toLowerCase()} for ${product.name}` };
+    for (const o of picked) chosen.push({ id: o.id, group: g.name, name: o.name, price_cents: o.price_cents });
+  }
+  if (wanted.size) return { error: `An option chosen for ${product.name} is no longer available` };
+  return { chosen, extra_cents: chosen.reduce((s, o) => s + o.price_cents, 0) };
+}

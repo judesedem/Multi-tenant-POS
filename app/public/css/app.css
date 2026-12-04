@@ -253,3 +253,12 @@ body.locked .shell { filter: blur(10px); pointer-events: none; user-select: none
 /* Customer on the basket (US-701, US-703) */
 .cust-line { align-items: center; gap: .5rem; flex-wrap: wrap; }
 .linkish { background: none; border: 0; padding: 0; color: var(--brand, #0b6e4f); font: inherit; font-weight: 600; cursor: pointer; text-decoration: underline; }
+
+/* Modifier picker (US-305) */
+.mod-group { border: 1px solid var(--line); border-radius: var(--radius); padding: .5rem .75rem .75rem; margin: 0; }
+.mod-group legend { padding: 0 .25rem; }
+.mod-options { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .5rem; }
+.mod-option { display: flex; align-items: center; gap: .5rem; border: 1px solid var(--line); border-radius: var(--radius); padding: .6rem .7rem; cursor: pointer; min-height: 44px; }
+.mod-option:has(input:checked) { border-color: var(--brand); background: var(--brand-soft); }
+.mod-option .muted { margin-left: auto; }
+.mod-products { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: .75rem; max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); padding: .75rem; }
