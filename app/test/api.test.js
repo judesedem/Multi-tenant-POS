@@ -13,6 +13,7 @@ import { deliverDue, checkUrl } from '../src/webhooks.js';
 import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gateway } from '../src/billing.js';
 import bcrypt from 'bcryptjs';
 import { computeMetrics, reconciliation } from '../src/metrics.js';
+import { dataRequestHousekeeping } from '../src/routes/dataRequests.js';
 import http from 'node:http';
 
 const run = crypto.randomBytes(3).toString('hex');
@@ -1465,5 +1466,83 @@ test('SaaS metrics: MRR, new, churn and trial conversion from invoices; reconcil
     await adminPool.query('DELETE FROM subscription_invoices WHERE tenant_id = $1', [A.id]);
     await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id = $1', [A.id]);
     await computeMetrics(today, today);
+  }
+});
+
+test('privacy requests: copy of data, erasure everywhere, deadlines', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  process.env.WEBHOOK_ALLOW_PRIVATE = '1';
+  const email = `subject-${run}@example.test`;
+  const phone = `+233 20 ${run.slice(0, 3)} 7788`.replace(/[a-f]/g, '5');
+  const cust = await api('/customers', 'POST', { name: 'Ama Subject', phone, email, notes: 'Likes green tea', force: true });
+  assert.equal(cust.status, 201, JSON.stringify(cust.data));
+  const hook = await api('/webhook-endpoints', 'POST', { url: 'http://127.0.0.1:9/hook', events: ['sale.created'] });
+  const sale = await api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register, customer_id: cust.data.id,
+    customer_email: email, lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'card', amount_cents: 1100 }] });
+  assert.equal(sale.status, 201, JSON.stringify(sale.data));
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  try {
+    assert.equal((await api('/data-requests', 'GET', null, cashier)).status, 403);
+
+    // Access: identity first, then a complete copy.
+    const access = await api('/data-requests', 'POST', { kind: 'access', customer_id: cust.data.id, channel: 'email' });
+    assert.equal(access.status, 201, JSON.stringify(access.data));
+    assert.equal(access.data.subject_name, 'Ama Subject');
+    assert.ok(new Date(access.data.due_at) - new Date(access.data.received_at) >= 29.9 * 86_400_000, '30 days to answer');
+    assert.equal((await api(`/data-requests/${access.data.id}/complete`, 'POST')).status, 400, 'identity not checked yet');
+    await api(`/data-requests/${access.data.id}`, 'PUT', { identity_verified: true });
+    const done = await api(`/data-requests/${access.data.id}/complete`, 'POST');
+    assert.equal(done.status, 200, JSON.stringify(done.data));
+    assert.equal(done.data.outcome.purchases, 1);
+    const res = await fetch(`${base}/api/data-requests/${access.data.id}/export`, { headers: { Authorization: `Bearer ${A.token}` } });
+    assert.match(res.headers.get('content-disposition'), /attachment/);
+    const copy = await res.json();
+    assert.equal(copy.customer.email, email);
+    assert.equal(copy.customer.notes, 'Likes green tea');
+    assert.equal(copy.purchases[0].receipt_no, sale.data.receipt_no);
+    assert.equal(copy.purchases[0].customer_email, email);
+
+    // Deletion: the customer is anonymised everywhere their details were.
+    const del = (await api('/data-requests', 'POST', { kind: 'deletion', customer_id: cust.data.id, identity_verified: true })).data;
+    const erased = await api(`/data-requests/${del.id}/complete`, 'POST');
+    assert.equal(erased.status, 200, JSON.stringify(erased.data));
+    const o = erased.data.outcome;
+    assert.equal(erased.data.status, 'completed');
+    assert.ok(o.customer_anonymised);
+    assert.equal(o.receipt_emails_removed, 1);
+    assert.ok(o.audit_entries_redacted >= 2, 'customer.created and receipt.emailed');
+    assert.ok(o.webhook_payloads_redacted >= 1);
+    assert.equal(o.earlier_exports_deleted, 1);
+    const c = (await api(`/customers/${cust.data.id}`)).data;
+    assert.deepEqual([c.name, c.phone, c.email, c.notes, c.marketing_consent], ['Erased customer', '', '', '', false]);
+    assert.ok(c.anonymised_at);
+    assert.equal((await api(`/customers?q=${encodeURIComponent('Ama Subject')}`)).data.length, 0);
+    assert.equal((await api(`/sales/${sale.data.id}`)).data.customer_email, null);
+    assert.equal((await api(`/sales/${sale.data.id}`)).data.total_cents, sale.data.total_cents, 'the sale itself is kept');
+    const leftovers = await withTenant(A.id, async (cl) => (await cl.query(
+      `SELECT (SELECT count(*) FROM audit_log WHERE details::text LIKE '%' || $1 || '%' OR details::text LIKE '%Ama Subject%')::int AS audit,
+              (SELECT count(*) FROM webhook_deliveries WHERE payload::text LIKE '%' || $1 || '%' OR payload::text LIKE '%Ama Subject%')::int AS hooks,
+              (SELECT count(*) FROM data_requests WHERE subject_name = 'Ama Subject' OR export IS NOT NULL AND customer_id = $2)::int AS requests`,
+      [email, cust.data.id])).rows[0]);
+    assert.deepEqual(leftovers, { audit: 0, hooks: 0, requests: 0 });
+    assert.equal((await api(`/customers/${cust.data.id}`, 'PUT', { name: 'Back again', phone })).status, 409);
+    assert.equal((await api('/data-requests', 'POST', { kind: 'deletion', customer_id: cust.data.id })).status, 409);
+    assert.ok((await api('/audit?action=data_request.')).data.some((r) => r.action === 'data_request.customer_erased'));
+
+    // Nothing held: rejected with a reason. Deadlines: one reminder.
+    const unknown = (await api('/data-requests', 'POST', { kind: 'access', subject_name: 'Someone Else', subject_contact: 'x@example.test' })).data;
+    assert.equal((await api(`/data-requests/${unknown.id}/complete`, 'POST')).status, 400);
+    const late = (await api('/data-requests', 'POST', { kind: 'deletion', subject_name: 'Late Person' })).data;
+    await adminPool.query("UPDATE data_requests SET due_at = now() + interval '3 days' WHERE id = $1", [late.id]);
+    const before = outbox.length;
+    await dataRequestHousekeeping();
+    assert.ok(outbox.slice(before).some((m) => m.to === A.email && /due/.test(m.subject)));
+    const after = outbox.length;
+    await dataRequestHousekeeping();
+    assert.equal(outbox.slice(after).filter((m) => m.to === A.email).length, 0, 'reminded once');
+    assert.equal((await api(`/data-requests/${unknown.id}/reject`, 'POST', { reason: 'We hold no data about this person' })).data.status, 'rejected');
+    await api(`/data-requests/${late.id}/reject`, 'POST', { reason: 'Test tidy-up' });
+  } finally {
+    if (hook.data?.id) await api(`/webhook-endpoints/${hook.data.id}`, 'DELETE');
   }
 });

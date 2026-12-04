@@ -27,6 +27,7 @@ import webhookRoutes from './routes/webhooks.js';
 import { deliverDue } from './webhooks.js';
 import { renewSubscriptions, runDunning } from './billing.js';
 import { recordMetrics } from './metrics.js';
+import dataRequestRoutes, { dataRequestHousekeeping } from './routes/dataRequests.js';
 import { openapi } from './openapi.js';
 import { tx } from './http.js';
 
@@ -90,6 +91,7 @@ export function createApp() {
   app.use('/api/registers', registerRoutes);
   app.use('/api/api-keys', apiKeyRoutes);
   app.use('/api/webhook-endpoints', webhookRoutes);
+  app.use('/api/data-requests', dataRequestRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
   app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));
@@ -120,6 +122,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   // charges, then bring the daily SaaS metrics up to date.
   const renew = () => renewSubscriptions().then(() => runDunning()).then(() => recordMetrics())
     .catch((err) => console.error('[billing] hourly job failed', err));
+  // US-1205: remind admins of personal data requests nearing their deadline.
+  const privacy = () => dataRequestHousekeeping().catch((err) => console.error('[privacy] housekeeping failed', err));
+  privacy();
+  setInterval(privacy, 3_600_000).unref();
   renew();
   setInterval(renew, 3_600_000).unref();
 }

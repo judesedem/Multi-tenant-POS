@@ -15,7 +15,7 @@ export async function render(root, [id] = []) {
   let q = '';
   root.innerHTML = `
     <div class="row between"><h1>Customers</h1>
-      <div class="row"><button class="btn" data-export>Export marketing list</button>
+      <div class="row">${can('settings.manage') ? '<a class="btn" href="#/privacy">Privacy requests</a>' : ''}<button class="btn" data-export>Export marketing list</button>
         <button class="btn primary" data-new>New customer</button></div></div>
     <div class="row" style="margin-bottom:1rem">
       <input type="search" placeholder="Search name, phone or email" data-q class="grow" aria-label="Search customers"></div>
@@ -107,7 +107,9 @@ async function profile(root, id) {
     <p><a href="#/customers">← Customers</a></p>
     <div class="row between"><div><h1>${esc(c.name)}</h1><div class="muted">${contact(c)}
       ${c.price_list_name ? ` · <span class="badge">${esc(c.price_list_name)} prices</span>` : ''}</div></div>
-      <button class="btn" data-edit>Edit</button></div>
+      ${c.anonymised_at ? statusBadge(`Personal data erased ${fmtDate(c.anonymised_at)}`, '')
+        : `<div class="row">${can('settings.manage') ? `<a class="btn" href="#/privacy/new/${c.id}">Privacy request</a>` : ''}
+          <button class="btn" data-edit>Edit</button></div>`}</div>
     ${c.notes ? `<p class="card small">${esc(c.notes)}</p>` : ''}
     <div class="kpis">
       <div class="kpi"><div class="label">Visits</div><div class="value">${s.visits}</div></div>
@@ -156,7 +158,7 @@ async function profile(root, id) {
   const $ = (sel) => root.querySelector(sel);
   const reload = () => profile(root, id).catch(errorToast);
 
-  $('[data-edit]').addEventListener('click', () => editCustomer(c, reload));
+  $('[data-edit]')?.addEventListener('click', () => editCustomer(c, reload));
   $('[data-consent]').addEventListener('click', (e) => {
     const consented = e.target.dataset.consent === '1';
     modal({

@@ -584,6 +584,24 @@ async function seedTenant(def, index) {
       }
     }
 
+    // Privacy requests (US-1205): at the corner shop, a regular asked for a
+    // copy of their data (identity checked, due in 3 weeks), and a request
+    // from someone the shop holds nothing about was rejected.
+    if (def.business_type === 'retail') {
+      const regular = (await q('SELECT id, name, email, phone FROM customers WHERE tenant_id = $1 ORDER BY created_at LIMIT 1', [tid])).rows[0];
+      if (regular) {
+        await q(`INSERT INTO data_requests (tenant_id, kind, customer_id, subject_name, subject_contact, channel, identity_verified, note,
+                                            received_at, due_at)
+                 VALUES ($1, 'access', $2, $3, $4, 'email', true, 'Asked by email; confirmed with a code sent to the phone on file',
+                         now() - interval '9 days', now() + interval '21 days')`,
+        [tid, regular.id, regular.name, regular.email || regular.phone]);
+      }
+      await q(`INSERT INTO data_requests (tenant_id, kind, subject_name, subject_contact, channel, status, outcome, received_at, due_at, completed_at)
+               VALUES ($1, 'deletion', 'Kwesi Mensah', '+233 24 555 0199', 'phone', 'rejected',
+                       '{"reason": "No customer record with this name or phone number"}', now() - interval '40 days', now() - interval '10 days',
+                       now() - interval '38 days')`, [tid]);
+    }
+
     // Price lists (US-306), set up after the trading history above: trade
     // prices at the corner shop for two regulars, and dearer airport prices
     // at the café's Airport City store.

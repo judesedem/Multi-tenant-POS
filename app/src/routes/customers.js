@@ -41,7 +41,7 @@ async function priceListField(client, b) {
 async function findDuplicates(client, f, exceptId = null) {
   return (await client.query(
     `SELECT id, name, phone, email FROM customers
-      WHERE ($3::uuid IS NULL OR id <> $3)
+      WHERE ($3::uuid IS NULL OR id <> $3) AND anonymised_at IS NULL
         AND (($1 <> '' AND right(phone_digits, 9) = right($1, 9)) OR ($2 <> '' AND email = $2))
       LIMIT 5`, [f.phone_digits, f.email, exceptId])).rows;
 }
@@ -67,10 +67,10 @@ router.get('/', requireTillOrManager, async (req, res) => {
   const qDigits = digits(q);
   const rows = await tx(req, async (c) => (await c.query(
     `${LIST}
-      WHERE $1 = ''
+      WHERE c.anonymised_at IS NULL AND ($1 = ''
          OR lower(c.name) LIKE '%' || lower($1) || '%'
          OR c.email LIKE '%' || lower($1) || '%'
-         OR (length($2) >= 3 AND c.phone_digits LIKE '%' || $2 || '%')
+         OR (length($2) >= 3 AND c.phone_digits LIKE '%' || $2 || '%'))
       ORDER BY ${q ? 'lower(c.name)' : 'c.created_at DESC'} LIMIT ${has(req, 'customers.manage') && !q ? 200 : 20}`,
     [q, qDigits])).rows);
   res.json(rows);
@@ -141,6 +141,7 @@ router.put('/:id', requirePermission('customers.manage'), async (req, res) => {
     f.price_list_id = await priceListField(client, req.body);
     const before = (await client.query('SELECT * FROM customers WHERE id = $1', [id])).rows[0];
     if (!before) throw notFound('Customer not found');
+    if (before.anonymised_at) throw conflict('This customer\'s details were erased at their request');
     if (!req.body?.force) {
       const dupes = await findDuplicates(client, f, id);
       if (dupes.length) throw new HttpError(409, 'Another customer has that phone or email', { duplicates: dupes });
@@ -165,8 +166,9 @@ router.post('/:id/consent', requireTillOrManager, async (req, res) => {
   const consented = Boolean(req.body?.consented);
   const source = ['till', 'back_office', 'customer_request'].includes(req.body?.source) ? req.body.source : 'back_office';
   const out = await tx(req, async (client) => {
-    const c = (await client.query('SELECT marketing_consent FROM customers WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    const c = (await client.query('SELECT marketing_consent, anonymised_at FROM customers WHERE id = $1 FOR UPDATE', [id])).rows[0];
     if (!c) throw notFound('Customer not found');
+    if (c.anonymised_at) throw conflict('This customer\'s details were erased at their request');
     if (c.marketing_consent === consented) return { marketing_consent: consented, changed: false };
     await recordConsent(client, req, id, consented, source);
     await audit(client, req, consented ? 'customer.consent_given' : 'customer.consent_withdrawn', 'customer', id, { source });
@@ -183,8 +185,9 @@ router.post('/:id/points', requirePermission('settings.manage'), async (req, res
   if (!change) throw badRequest('Enter a number of points to add or remove');
   const note = str(req.body?.note, { field: 'Reason', required: true, max: 200 });
   const out = await tx(req, async (client) => {
-    const c = (await client.query('SELECT points_balance FROM customers WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    const c = (await client.query('SELECT points_balance, anonymised_at FROM customers WHERE id = $1 FOR UPDATE', [id])).rows[0];
     if (!c) throw notFound('Customer not found');
+    if (c.anonymised_at) throw conflict('This customer\'s details were erased at their request');
     if (c.points_balance + change < 0) throw conflict(`The customer only has ${c.points_balance} points`);
     const balance = await movePoints(client, { customerId: id, change, reason: 'adjust', note, memberId: req.auth.memberId });
     await audit(client, req, 'customer.points_adjusted', 'customer', id, { change, note, balance });

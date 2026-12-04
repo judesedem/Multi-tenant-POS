@@ -82,6 +82,8 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     if (b.customer_id) {
       customer = (await client.query('SELECT * FROM customers WHERE id = $1 FOR UPDATE', [uuid(b.customer_id, 'customer_id')])).rows[0];
       if (!customer) throw badRequest('That customer no longer exists');
+      // US-1205: erased since the basket was started (e.g. a queued offline sale): sell without them.
+      if (customer.anonymised_at) customer = null;
     }
     // US-409: a table's bill. Paying it (or the last part of a split bill) closes the order.
     let tableOrder = null;
