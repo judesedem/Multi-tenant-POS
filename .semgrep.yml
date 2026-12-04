@@ -1,0 +1,29 @@
+# US-1206: project rules on top of the public Semgrep packs. ERROR fails the build.
+rules:
+  - id: tillcloud-sql-string-concatenation
+    languages: [javascript]
+    severity: ERROR
+    message: >-
+      SQL built by concatenating request data. Pass values as query parameters ($1, $2…) instead.
+    patterns:
+      - pattern-either:
+          - pattern: $C.query(`...${$REQ.body.$X}...`, ...)
+          - pattern: $C.query(`...${$REQ.query.$X}...`, ...)
+          - pattern: $C.query(`...${$REQ.params.$X}...`, ...)
+          - pattern: $C.query("..." + $REQ.body.$X + "...", ...)
+          - pattern: $C.query("..." + $REQ.query.$X + "...", ...)
+  - id: tillcloud-no-admin-pool-in-routes
+    languages: [javascript]
+    severity: WARNING
+    message: >-
+      adminPool bypasses row-level security. In request handlers use tx(req, …) unless the query is deliberately cross-tenant.
+    paths:
+      include: [app/src/routes/]
+    pattern: adminPool.query(...)
+  - id: tillcloud-no-eval
+    languages: [javascript]
+    severity: ERROR
+    message: eval / new Function run arbitrary code.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
