@@ -120,3 +120,36 @@ export function formatMoney(cents, currency = 'USD', locale = undefined) {
     return `${currency} ${((cents || 0) / 100).toFixed(2)}`;
   }
 }
+
+/**
+ * US-306: the price a product sells at. `list_prices` maps price list id to
+ * price; the customer's list wins over the store's, and a product missing
+ * from both sells at its normal price. Returns { cents, listId }.
+ */
+export function resolvePrice(product, { customerListId = null, storeListId = null } = {}) {
+  const lp = product.list_prices || {};
+  for (const id of [customerListId, storeListId]) {
+    if (id && lp[id] != null) return { cents: lp[id], listId: id };
+  }
+  return { cents: product.price_cents, listId: null };
+}
+
+/**
+ * US-305: check the options chosen for a product against its modifier groups
+ * (product.modifier_groups: [{ id, name, required, multiple, options: [{ id, name, price_cents }] }]).
+ * Returns { error } or { chosen: [{ id, group, name, price_cents }], extra_cents }.
+ */
+export function applyModifiers(product, modifierIds = []) {
+  const groups = product.modifier_groups || [];
+  const wanted = new Set(modifierIds);
+  const chosen = [];
+  for (const g of groups) {
+    const picked = g.options.filter((o) => wanted.has(o.id));
+    picked.forEach((o) => wanted.delete(o.id));
+    if (g.required && !picked.length) return { error: `Choose ${g.name.toLowerCase()} for ${product.name}` };
+    if (!g.multiple && picked.length > 1) return { error: `Choose only one ${g.name.toLowerCase()} for ${product.name}` };
+    for (const o of picked) chosen.push({ id: o.id, group: g.name, name: o.name, price_cents: o.price_cents });
+  }
+  if (wanted.size) return { error: `An option chosen for ${product.name} is no longer available` };
+  return { chosen, extra_cents: chosen.reduce((s, o) => s + o.price_cents, 0) };
+}

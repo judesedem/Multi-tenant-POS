@@ -130,6 +130,22 @@ router.post('/stores', requirePermission('settings.manage'), async (req, res) =>
   res.status(201).json(store);
 });
 
+// US-306: the price list a store sells from (null for normal prices).
+router.put('/stores/:id/price-list', requirePermission('settings.manage'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const listId = req.body?.price_list_id ? uuid(req.body.price_list_id, 'price_list_id') : null;
+  const row = await tx(req, async (client) => {
+    if (listId && !(await client.query('SELECT 1 FROM price_lists WHERE id = $1', [listId])).rowCount) {
+      throw badRequest('That price list does not exist');
+    }
+    const r = (await client.query('UPDATE stores SET price_list_id = $1 WHERE id = $2 RETURNING *', [listId, id])).rows[0];
+    if (!r) throw notFound('Store not found');
+    await audit(client, req, 'store.price_list_changed', 'store', id, { price_list_id: listId });
+    return r;
+  });
+  res.json(row);
+});
+
 router.post('/registers', requirePermission('settings.manage'), async (req, res) => {
   const name = str(req.body?.name, { field: 'Register name', required: true });
   const storeId = uuid(req.body?.store_id, 'store_id');

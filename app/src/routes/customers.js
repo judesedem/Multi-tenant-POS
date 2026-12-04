@@ -29,6 +29,14 @@ function fields(b) {
   return { ...f, phone_digits: digits(f.phone) };
 }
 
+// US-306: putting a customer on a price list (their customer group).
+async function priceListField(client, b) {
+  if (!b?.price_list_id) return null;
+  const id = uuid(b.price_list_id, 'price_list_id');
+  if (!(await client.query('SELECT 1 FROM price_lists WHERE id = $1', [id])).rowCount) throw badRequest('That price list does not exist');
+  return id;
+}
+
 /** Customers who share the phone (last 9 digits, so country codes match) or email. */
 async function findDuplicates(client, f, exceptId = null) {
   return (await client.query(
@@ -49,7 +57,8 @@ async function recordConsent(client, req, customerId, consented, source) {
 
 // ---------------------------------------------------------------- search & create (US-701)
 
-const LIST = `SELECT c.id, c.name, c.phone, c.email, c.points_balance, c.marketing_consent, c.created_at,
+const LIST = `SELECT c.id, c.name, c.phone, c.email, c.points_balance, c.marketing_consent, c.created_at, c.price_list_id,
+                     (SELECT name FROM price_lists pl WHERE pl.id = c.price_list_id) AS price_list_name,
                      (SELECT max(s.sold_at) FROM sales s WHERE s.customer_id = c.id) AS last_visit
                 FROM customers c`;
 
@@ -95,7 +104,9 @@ router.post('/', requireTillOrManager, async (req, res) => {
 router.get('/:id', requirePermission('customers.manage'), async (req, res) => {
   const id = uuid(req.params.id);
   res.json(await tx(req, async (c) => {
-    const customer = (await c.query('SELECT * FROM customers WHERE id = $1', [id])).rows[0];
+    const customer = (await c.query(
+      'SELECT cu.*, pl.name AS price_list_name FROM customers cu LEFT JOIN price_lists pl ON pl.id = cu.price_list_id WHERE cu.id = $1',
+      [id])).rows[0];
     if (!customer) throw notFound('Customer not found');
     const stats = (await c.query(
       `SELECT count(*) FILTER (WHERE kind = 'sale')::int AS visits,
@@ -127,6 +138,7 @@ router.put('/:id', requirePermission('customers.manage'), async (req, res) => {
   const id = uuid(req.params.id);
   const f = fields(req.body);
   const out = await tx(req, async (client) => {
+    f.price_list_id = await priceListField(client, req.body);
     const before = (await client.query('SELECT * FROM customers WHERE id = $1', [id])).rows[0];
     if (!before) throw notFound('Customer not found');
     if (!req.body?.force) {
@@ -134,9 +146,9 @@ router.put('/:id', requirePermission('customers.manage'), async (req, res) => {
       if (dupes.length) throw new HttpError(409, 'Another customer has that phone or email', { duplicates: dupes });
     }
     const row = (await client.query(
-      `UPDATE customers SET name = $1, phone = $2, phone_digits = $3, email = $4, notes = $5, updated_at = now()
-        WHERE id = $6 RETURNING *`, [f.name, f.phone, f.phone_digits, f.email, f.notes, id])).rows[0];
-    const changed = Object.fromEntries(['name', 'phone', 'email', 'notes']
+      `UPDATE customers SET name = $1, phone = $2, phone_digits = $3, email = $4, notes = $5, price_list_id = $7, updated_at = now()
+        WHERE id = $6 RETURNING *`, [f.name, f.phone, f.phone_digits, f.email, f.notes, id, f.price_list_id])).rows[0];
+    const changed = Object.fromEntries(['name', 'phone', 'email', 'notes', 'price_list_id']
       .filter((k) => before[k] !== f[k]).map((k) => [k, { from: before[k], to: f[k] }]));
     await audit(client, req, 'customer.updated', 'customer', id, changed);
     return row;

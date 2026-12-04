@@ -153,6 +153,7 @@ export function receiptHtml(sale) {
   const isRefund = sale.kind === 'refund';
   const lines = sale.lines.map((l) => `
     <div>${esc(l.name)}</div>
+    ${(l.modifiers || []).map((m) => `<div>&nbsp;&nbsp;+ ${esc(m.name)}${m.price_cents ? ` (${money(m.price_cents, cur)})` : ''}</div>`).join('')}
     <div class="r"><span>&nbsp;&nbsp;${l.qty} x ${money(l.unit_price_cents, cur)}</span><span>${money(l.qty * l.unit_price_cents, cur)}</span></div>
     ${l.discount_cents ? `<div class="r"><span>&nbsp;&nbsp;Discount</span><span>-${money(Math.abs(l.discount_cents), cur)}</span></div>` : ''}`).join('');
   const taxes = {};

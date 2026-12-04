@@ -101,12 +101,23 @@ export async function render(root) {
 
   // ---------------------------------------------------------------- stores & registers (US-301)
   async function stores(el) {
-    const data = await api('/stores');
+    const [data, lists] = await Promise.all([api('/stores'), api('/price-lists')]);
     el.innerHTML = `<div class="row end" style="margin-bottom:1rem">
         <button class="btn" data-add-store>Add store</button><button class="btn primary" data-add-reg>Add register</button></div>
       <div class="grid-2">${data.stores.map((s) => `<div class="card"><h2>${esc(s.name)}</h2><p class="muted small">${esc(s.address)}</p>
+        <label class="field" style="margin-bottom:.75rem"><span>Prices</span><select data-store-list="${s.id}">
+          <option value="">Normal prices</option>${lists.map((l) => `<option value="${l.id}" ${l.id === s.price_list_id ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}
+        </select></label>
         <table><tbody>${data.registers.filter((r) => r.store_id === s.id).map((r) => `<tr><td>${esc(r.name)}</td>
           <td class="muted small">${r.id === currentRegister()?.id ? 'this device' : ''}</td></tr>`).join('') || '<tr><td class="muted">No registers</td></tr>'}</tbody></table></div>`).join('')}</div>`;
+    // US-306: which price list each store sells from.
+    el.querySelectorAll('[data-store-list]').forEach((sel) => sel.addEventListener('change', async () => {
+      try {
+        await api(`/stores/${sel.dataset.storeList}/price-list`, { method: 'PUT', body: { price_list_id: sel.value || null } });
+        await loadMe();
+        toast('Store prices updated', 'ok');
+      } catch (err) { errorToast(err); }
+    }));
     el.querySelector('[data-add-store]').addEventListener('click', () => simpleForm('Add store',
       `<label class="field"><span>Name</span><input type="text" name="name" required></label>
        <label class="field"><span>Address</span><input type="text" name="address"></label>`, '/stores', () => stores(el)));

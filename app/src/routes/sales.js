@@ -2,8 +2,9 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { requirePermission, resolveApproval } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, int, notFound, str, tx, uuid, date } from '../http.js';
-import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned } from '../../public/shared/calc.js';
+import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '../../public/shared/calc.js';
 import { movePoints } from './customers.js';
+import { modifierGroupsSql } from './modifiers.js';
 import { moveStock, sendLowStockAlert, alertRecipients } from '../inventory.js';
 
 const router = Router();
@@ -66,21 +67,57 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
     const ids = b.lines.map((l) => uuid(l.product_id, 'product_id'));
     const products = new Map((await client.query(
-      `SELECT p.*, c.name AS category_name, t.name AS tax_name, t.rate AS tax_rate, t.inclusive AS tax_inclusive
+      `SELECT p.*, c.name AS category_name, t.name AS tax_name, t.rate AS tax_rate, t.inclusive AS tax_inclusive,
+              ${modifierGroupsSql('p')} AS modifier_groups
          FROM products p LEFT JOIN categories c ON c.id = p.category_id LEFT JOIN tax_rates t ON t.id = p.tax_rate_id
         WHERE p.id = ANY($1::uuid[])`, [ids])).rows.map((p) => [p.id, p]));
+
+    // US-701: the customer, locked so points cannot be spent twice at once.
+    let customer = null;
+    if (b.customer_id) {
+      customer = (await client.query('SELECT * FROM customers WHERE id = $1 FOR UPDATE', [uuid(b.customer_id, 'customer_id')])).rows[0];
+      if (!customer) throw badRequest('That customer no longer exists');
+    }
+    // US-409: a table's bill. Paying it (or the last part of a split bill) closes the order.
+    let tableOrder = null;
+    if (b.table_order_id) {
+      tableOrder = (await client.query('SELECT * FROM table_orders WHERE id = $1 FOR UPDATE', [uuid(b.table_order_id, 'table_order_id')])).rows[0];
+      if (!tableOrder) throw badRequest('That table order no longer exists');
+      // An offline bill that syncs after someone else closed the table still records the sale.
+      if (tableOrder.status !== 'open' && !b.offline) throw conflict('This table has already been paid or cancelled');
+      if (tableOrder.status !== 'open') tableOrder = { ...tableOrder, id: tableOrder.id, alreadyClosed: true };
+      if (tableOrder.store_id !== register.store_id) throw badRequest('That table is in another store');
+    }
+    // US-306: the customer's price list, then the store's, then the product price.
+    const store = (await client.query('SELECT price_list_id FROM stores WHERE id = $1', [register.store_id])).rows[0];
+    const listIds = [customer?.price_list_id, store?.price_list_id].filter(Boolean);
+    const lists = new Map((await client.query('SELECT id, name FROM price_lists WHERE id = ANY($1::uuid[])', [listIds])).rows
+      .map((l) => [l.id, l.name]));
+    for (const row of (await client.query(
+      'SELECT price_list_id, product_id, price_cents FROM price_list_items WHERE price_list_id = ANY($1::uuid[]) AND product_id = ANY($2::uuid[])',
+      [listIds, ids])).rows) {
+      const p = products.get(row.product_id);
+      p.list_prices = { ...(p.list_prices || {}), [row.price_list_id]: row.price_cents };
+    }
+    const pricing = { customerListId: customer?.price_list_id, storeListId: store?.price_list_id };
 
     const lines = b.lines.map((l) => {
       const p = products.get(l.product_id);
       if (!p) throw badRequest('A product in the basket no longer exists');
       const qty = int(l.qty, { field: 'Quantity', min: 1, max: 100000 });
+      const price = resolvePrice(p, pricing);
+      // US-305: options chosen (oat milk, extra shot…), checked against the product's rules.
+      const mods = applyModifiers(p, Array.isArray(l.modifier_ids) ? l.modifier_ids.map(String) : []);
+      if (mods.error) throw badRequest(mods.error);
       return {
         product_id: p.id,
         name: p.variant_name ? `${p.name} (${p.variant_name})` : p.name,
         sku: p.sku,
         category_name: p.category_name || '',
         qty,
-        unit_price_cents: p.price_cents,
+        unit_price_cents: Math.max(0, price.cents + mods.extra_cents),
+        modifiers: mods.chosen.map(({ group, name, price_cents }) => ({ group, name, price_cents })),
+        price_list_name: price.listId ? lists.get(price.listId) || '' : '',
         unit_cost_cents: p.cost_cents,
         discount_pct: Number(l.discount_pct) || 0,
         tax_name: p.tax_name || '',
@@ -93,12 +130,7 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       `SELECT allow_negative_stock, loyalty_enabled, loyalty_points_per_unit, loyalty_point_value_cents,
               loyalty_min_redeem_points, loyalty_max_redeem_pct FROM tenants`)).rows[0];
 
-    // US-701 / US-703: the customer, and any points they are using.
-    let customer = null;
-    if (b.customer_id) {
-      customer = (await client.query('SELECT * FROM customers WHERE id = $1 FOR UPDATE', [uuid(b.customer_id, 'customer_id')])).rows[0];
-      if (!customer) throw badRequest('That customer no longer exists');
-    }
+    // US-703: any points the customer is using.
     const basketPct = Number(b.basket_discount_pct) || 0;
     const redeem = int(b.redeem_points || 0, { field: 'Points', min: 0, max: 100_000_000 });
     let rewardCents = 0;
@@ -132,13 +164,20 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     const sale = (await client.query(
       `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, kind, receipt_no,
                           idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, customer_email,
-                          note, offline, sold_at, customer_id, points_earned, points_redeemed, loyalty_discount_cents)
-       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'sale', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                          note, offline, sold_at, customer_id, points_earned, points_redeemed, loyalty_discount_cents,
+                          table_order_id)
+       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'sale', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
        RETURNING id`,
       [register.store_id, registerId, shift.id, req.auth.memberId, approvedBy, receiptNo, key, basket.subtotal_cents,
         basket.discount_cents, basket.tax_cents, basket.total_cents, str(b.customer_email, { field: 'Email', max: 200 }) || null,
-        str(b.note, { field: 'Note', max: 300 }), Boolean(b.offline), soldAt, customer?.id || null, earned, redeem, basket.reward_cents],
+        str(b.note, { field: 'Note', max: 300 }), Boolean(b.offline), soldAt, customer?.id || null, earned, redeem, basket.reward_cents,
+        tableOrder?.id || null],
     )).rows[0];
+    // US-409: the last payment for a table closes its order and frees the table.
+    if (tableOrder && !tableOrder.alreadyClosed && b.close_table_order !== false) {
+      await client.query(`UPDATE table_orders SET status = 'paid', closed_at = now(), sale_id = $2 WHERE id = $1`, [tableOrder.id, sale.id]);
+      await client.query("UPDATE kitchen_tickets SET status = 'done', done_at = now() WHERE order_id = $1 AND status = 'new'", [tableOrder.id]);
+    }
     if (redeem) {
       await movePoints(client, { customerId: customer.id, change: -redeem, reason: 'redeem', saleId: sale.id,
         note: receiptNo, memberId: req.auth.memberId });
@@ -151,10 +190,12 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     for (const l of basket.lines) {
       await client.query(
         `INSERT INTO sale_lines (tenant_id, sale_id, product_id, name, sku, category_name, qty, unit_price_cents,
-                                 unit_cost_cents, discount_cents, tax_name, tax_rate, tax_inclusive, tax_cents, total_cents)
-         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+                                 unit_cost_cents, discount_cents, tax_name, tax_rate, tax_inclusive, tax_cents, total_cents,
+                                 price_list_name, modifiers)
+         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
         [sale.id, l.product_id, l.name, l.sku, l.category_name, l.qty, l.unit_price_cents, l.unit_cost_cents,
-          l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents]);
+          l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents, l.price_list_name,
+          JSON.stringify(l.modifiers)]);
     }
     for (const p of settled.payments) {
       await client.query(
@@ -334,10 +375,11 @@ router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
       await client.query(
         `INSERT INTO sale_lines (tenant_id, sale_id, product_id, original_line_id, name, sku, category_name, qty,
                                  unit_price_cents, unit_cost_cents, discount_cents, tax_name, tax_rate, tax_inclusive,
-                                 tax_cents, total_cents)
-         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+                                 tax_cents, total_cents, price_list_name, modifiers)
+         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
         [refund.id, l.product_id, l.original_line_id, l.name, l.sku, l.category_name, l.qty, l.unit_price_cents,
-          l.unit_cost_cents, l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents]);
+          l.unit_cost_cents, l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents,
+          l.price_list_name || '', JSON.stringify(l.modifiers || [])]);
     }
     await client.query(
       `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, reference)

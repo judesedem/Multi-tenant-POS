@@ -51,7 +51,9 @@ export async function render(root, [id] = []) {
 }
 
 /** Create or edit; warns about a likely duplicate and lets the user go ahead anyway. */
-function editCustomer(c, done) {
+async function editCustomer(c, done) {
+  // US-306: a customer can be put on a price list (e.g. trade customers).
+  const lists = c ? await api('/price-lists').catch(() => []) : [];
   modal({
     title: c ? 'Edit customer' : 'New customer',
     body: `<form class="stack" data-f>
@@ -61,6 +63,9 @@ function editCustomer(c, done) {
         <label class="field"><span>Email</span><input name="email" type="email" maxlength="200" value="${esc(c?.email || '')}"></label>
       </div>
       <label class="field"><span>Notes</span><textarea name="notes" maxlength="500" rows="2">${esc(c?.notes || '')}</textarea></label>
+      ${c && lists.length ? `<label class="field"><span>Prices</span><select name="price_list_id">
+        <option value="">Normal prices</option>${lists.map((l) => `<option value="${l.id}" ${l.id === c.price_list_id ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}
+        </select></label>` : ''}
       ${c ? '' : `<label class="checkbox"><input type="checkbox" name="marketing_consent"> The customer agrees to receive offers and news</label>`}
       <div data-dupes></div><p class="error-text" data-err></p></form>`,
     foot: `<button class="btn" data-close>Cancel</button><button class="btn primary" data-save>${c ? 'Save' : 'Add customer'}</button>`,
@@ -100,7 +105,8 @@ async function profile(root, id) {
   const s = c.stats;
   root.innerHTML = `
     <p><a href="#/customers">← Customers</a></p>
-    <div class="row between"><div><h1>${esc(c.name)}</h1><div class="muted">${contact(c)}</div></div>
+    <div class="row between"><div><h1>${esc(c.name)}</h1><div class="muted">${contact(c)}
+      ${c.price_list_name ? ` · <span class="badge">${esc(c.price_list_name)} prices</span>` : ''}</div></div>
       <button class="btn" data-edit>Edit</button></div>
     ${c.notes ? `<p class="card small">${esc(c.notes)}</p>` : ''}
     <div class="kpis">

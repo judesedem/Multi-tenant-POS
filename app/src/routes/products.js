@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { requirePermission } from '../auth.js';
 import { audit, badRequest, conflict, int, notFound, str, tx, uuid } from '../http.js';
 import { moveStock } from '../inventory.js';
+import { modifierGroupsSql } from './modifiers.js';
 
 const router = Router();
 
@@ -14,12 +15,16 @@ const SELECT = `
 
 // Catalog for the till and the back office. The till caches this for offline use.
 // With ?store_id the rows carry stock_qty, the quantity on hand in that store.
+// list_prices (US-306) maps each price list that includes the product to its price there.
 router.get('/', async (req, res) => {
   const includeInactive = req.query.all === '1';
   const q = req.query.q ? `%${String(req.query.q).toLowerCase()}%` : null;
   const storeId = req.query.store_id ? uuid(req.query.store_id, 'store_id') : null;
   const rows = await tx(req, async (c) => (await c.query(
-    `SELECT x.*, CASE WHEN x.track_stock THEN coalesce(sl.qty, 0) END AS stock_qty
+    `SELECT x.*, CASE WHEN x.track_stock THEN coalesce(sl.qty, 0) END AS stock_qty,
+            (SELECT coalesce(jsonb_object_agg(i.price_list_id, i.price_cents), '{}')
+               FROM price_list_items i WHERE i.product_id = x.id) AS list_prices,
+            ${modifierGroupsSql('x')} AS modifier_groups
        FROM (${SELECT}
      WHERE ($1 OR p.active)
        AND ($2::text IS NULL OR lower(p.name) LIKE $2 OR lower(p.sku) LIKE $2 OR p.barcode LIKE $2)) x

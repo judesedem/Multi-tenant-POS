@@ -654,3 +654,199 @@ test('customers: duplicates are flagged, history and points follow sales and ref
   await assert.rejects(withTenant(A.id, (c) => c.query('UPDATE loyalty_ledger SET change = 1')), /permission denied/);
   await assert.rejects(withTenant(A.id, (c) => c.query('DELETE FROM customer_consent_events')), /permission denied/);
 });
+
+// ---------------------------------------------------------------- US-306 price lists
+
+test('price lists: customer list beats store list beats normal price; missing items fall back', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const trade = await api('/price-lists', 'POST', { name: 'Wholesale', description: 'Trade buyers' });
+  assert.equal(trade.status, 201, JSON.stringify(trade.data));
+  assert.equal((await api('/price-lists', 'POST', { name: 'wholesale' })).status, 409);
+  const storeList = (await api('/price-lists', 'POST', { name: 'High street' })).data;
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await api('/price-lists', 'POST', { name: 'Mine' }, cashier)).status, 403);
+
+  assert.deepEqual((await api(`/price-lists/${trade.data.id}/items`, 'PUT', { items: [{ product_id: A.product, price: '8.00' }] })).data, { set: 1, removed: 0 });
+  await api(`/price-lists/${storeList.id}/items`, 'PUT', { items: [{ product_id: A.product, price: '9.50' }] });
+  const widget = (await api('/products')).data.find((p) => p.id === A.product);
+  assert.equal(widget.list_prices[trade.data.id], 800);
+  assert.equal(widget.price_cents, 1000);
+  const items = (await api(`/price-lists/${trade.data.id}/items`)).data.items;
+  assert.equal(items.find((i) => i.product_id === A.product).list_price_cents, 800);
+
+  const buyer = (await api('/customers', 'POST', { name: 'Trade Co', phone: '0555 000 111' })).data;
+  assert.equal((await api(`/customers/${buyer.id}`, 'PUT', { name: 'Trade Co', phone: '0555 000 111', price_list_id: trade.data.id })).status, 200);
+  const sell = (extra = {}) => api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'cash', amount_cents: 2000 }], ...extra }, cashier);
+  const price = (r) => { assert.equal(r.status, 201, JSON.stringify(r.data)); return [r.data.lines[0].unit_price_cents, r.data.lines[0].price_list_name]; };
+
+  assert.deepEqual(price(await sell()), [1000, '']);
+  assert.deepEqual(price(await sell({ customer_id: buyer.id })), [800, 'Wholesale']);
+  assert.equal((await api(`/stores/${A.store}/price-list`, 'PUT', { price_list_id: storeList.id }, cashier)).status, 403);
+  assert.equal((await api(`/stores/${A.store}/price-list`, 'PUT', { price_list_id: storeList.id })).status, 200);
+  assert.deepEqual(price(await sell()), [950, 'High street']);
+  assert.deepEqual(price(await sell({ customer_id: buyer.id })), [800, 'Wholesale'], "the customer's list wins");
+  // Off the customer's list: the store's price applies.
+  assert.deepEqual((await api(`/price-lists/${trade.data.id}/items`, 'PUT', { items: [{ product_id: A.product, price: '' }] })).data, { set: 0, removed: 1 });
+  assert.deepEqual(price(await sell({ customer_id: buyer.id })), [950, 'High street']);
+
+  // Other businesses cannot see the lists; deleting one puts its users back on normal prices.
+  assert.equal(await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM price_lists')).rows[0].n), 0);
+  assert.equal((await api(`/price-lists/${storeList.id}`, 'DELETE')).status, 204);
+  assert.deepEqual(price(await sell()), [1000, '']);
+  assert.equal((await api(`/price-lists/${trade.data.id}`, 'DELETE')).status, 204);
+  assert.equal((await api(`/customers/${buyer.id}`)).data.price_list_id, null);
+});
+
+// ---------------------------------------------------------------- US-305 modifiers
+
+test('modifiers: required and single-choice rules are enforced by the server, prices add up', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const size = await api('/modifiers', 'POST', { name: 'Size', required: true, multiple: false,
+    options: [{ name: 'Regular', price: '' }, { name: 'Large', price: '2.50' }], product_ids: [A.product] });
+  assert.equal(size.status, 201, JSON.stringify(size.data));
+  const extras = (await api('/modifiers', 'POST', { name: 'Extras', multiple: true,
+    options: [{ name: 'Gift wrap', price: '1.00' }, { name: 'Card', price: '0.50' }], product_ids: [A.product] })).data;
+  assert.equal((await api('/modifiers', 'POST', { name: 'size', options: [{ name: 'x' }] })).status, 409);
+  assert.equal((await api('/modifiers', 'POST', { name: 'Empty', options: [] })).status, 400);
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await api('/modifiers', 'POST', { name: 'Mine', options: [{ name: 'x' }] }, cashier)).status, 403);
+
+  const widget = (await api('/products')).data.find((p) => p.id === A.product);
+  assert.deepEqual(widget.modifier_groups.map((g) => g.name), ['Size', 'Extras']);
+  const [regular, large] = size.data.options.map((o) => o.id);
+  const [wrap, card] = extras.options.map((o) => o.id);
+
+  const sell = (modifier_ids) => api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: A.product, qty: 2, modifier_ids }], payments: [{ method: 'cash', amount_cents: 5000 }] }, cashier);
+  const missing = await sell([]);
+  assert.equal(missing.status, 400);
+  assert.match(missing.data.error, /Choose size/);
+  assert.equal((await sell([regular, large])).status, 400, 'only one size');
+  assert.equal((await sell([regular, crypto.randomUUID()])).status, 400, 'unknown options are refused');
+
+  const ok = await sell([large, wrap, card]);
+  assert.equal(ok.status, 201, JSON.stringify(ok.data));
+  assert.equal(ok.data.lines[0].unit_price_cents, 1400);
+  assert.equal(ok.data.total_cents, 3080); // 2 x 14.00 + 10%
+  assert.deepEqual(ok.data.lines[0].modifiers.map((m) => m.name), ['Large', 'Gift wrap', 'Card']);
+
+  // Editing a group keeps option ids, so held baskets still work; refunds keep the options.
+  const edited = await api(`/modifiers/${size.data.id}`, 'PUT', { name: 'Size', required: true,
+    options: [{ id: regular, name: 'Regular' }, { id: large, name: 'Big', price: '3.00' }], product_ids: [A.product] });
+  assert.equal(edited.status, 200, JSON.stringify(edited.data));
+  assert.equal((await sell([large])).data.lines[0].unit_price_cents, 1300);
+  const refund = await api(`/sales/${ok.data.id}/refund`, 'POST', { register_id: A.register, method: 'cash', reason: 'Wrong size',
+    lines: [{ line_id: ok.data.lines[0].id, qty: 1 }] });
+  assert.equal(refund.status, 201, JSON.stringify(refund.data));
+  assert.equal(refund.data.lines[0].modifiers.length, 3);
+
+  for (const g of [size.data, extras]) assert.equal((await api(`/modifiers/${g.id}`, 'DELETE')).status, 204);
+  assert.equal((await api('/products')).data.find((p) => p.id === A.product).modifier_groups.length, 0);
+});
+
+// ---------------------------------------------------------------- US-408 split bills
+
+test('split bills: tenders must add up exactly, each split-by-item sale stands on its own', async () => {
+  const sell = (lines, payments) => call('/sales', { token: A.token, method: 'POST', body: {
+    idempotency_key: crypto.randomUUID(), register_id: A.register, lines, payments } });
+  // 3 widgets = 33.00, paid by three people three ways.
+  const three = await sell([{ product_id: A.product, qty: 3 }],
+    [{ method: 'cash', amount_cents: 1100 }, { method: 'card', amount_cents: 1100 }, { method: 'mobile_money', amount_cents: 1100 }]);
+  assert.equal(three.status, 201, JSON.stringify(three.data));
+  assert.equal(three.data.payments.length, 3);
+  assert.equal((await sell([{ product_id: A.product, qty: 3 }],
+    [{ method: 'cash', amount_cents: 1100 }, { method: 'card', amount_cents: 1100 }])).status, 400, 'short by one share');
+  assert.equal((await sell([{ product_id: A.product, qty: 3 }],
+    [{ method: 'card', amount_cents: 1100 }, { method: 'card', amount_cents: 2300 }])).status, 400, 'cards cannot overpay');
+  // Cash on top of a card gives change from the cash.
+  const mixed = await sell([{ product_id: A.product, qty: 3 }], [{ method: 'cash', amount_cents: 1100 }, { method: 'card', amount_cents: 2300 }]);
+  assert.equal(mixed.status, 201);
+  assert.equal(mixed.data.payments.find((x) => x.method === 'cash').change_cents, 100);
+  // By item: two receipts whose totals add up to the whole bill.
+  const a = await sell([{ product_id: A.product, qty: 1 }], [{ method: 'card', amount_cents: 1100 }]);
+  const b = await sell([{ product_id: A.product, qty: 2 }], [{ method: 'cash', amount_cents: 2500 }]);
+  assert.equal(a.data.total_cents + b.data.total_cents, three.data.total_cents);
+  assert.notEqual(a.data.receipt_no, b.data.receipt_no);
+  assert.equal(b.data.payments[0].change_cents, 300);
+});
+
+// ---------------------------------------------------------------- US-409 table service
+
+test('tables: open orders, courses fired as kitchen tickets, voids, moving, paying closes the table', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  const as = (token) => (path, method = 'GET', body) => api(path, method, body, token);
+  const waiter = as(cashier);
+
+  assert.equal((await waiter('/tables', 'POST', { store_id: A.store, name: 'T1' })).status, 403, 'only managers set up tables');
+  const t1 = (await api('/tables', 'POST', { store_id: A.store, name: 'T1', area: 'Inside', seats: 2 })).data;
+  const t2 = (await api('/tables', 'POST', { store_id: A.store, name: 'T2', area: 'Patio' })).data;
+  assert.equal((await api('/tables', 'POST', { store_id: A.store, name: 't1' })).status, 409);
+  assert.equal((await api('/auth/me')).data.stores.find((s) => s.id === A.store).has_tables, true);
+
+  const order = await waiter(`/tables/${t1.id}/open`, 'POST', { guests: 3 });
+  assert.equal(order.status, 201, JSON.stringify(order.data));
+  assert.equal((await waiter(`/tables/${t1.id}/open`, 'POST', {})).status, 409, 'one open order per table');
+  const o = order.data.id;
+  let r = await waiter(`/tables/orders/${o}/items`, 'POST', { items: [
+    { product_id: A.product, qty: 2, course: 1 }, { product_id: A.product, qty: 1, course: 2, note: 'well done' }] });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.deepEqual(r.data.items.map((i) => [i.course, i.status]), [[1, 'held'], [2, 'held']]);
+  assert.equal(r.data.estimate_cents, 3000);
+
+  // Course firing: mains (course 2) can be sent on their own, then the rest.
+  r = await waiter(`/tables/orders/${o}/fire`, 'POST', { course: 2 });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(r.data.tickets.map((t) => t.course), [2]);
+  assert.equal((await waiter(`/tables/orders/${o}/fire`, 'POST', { course: 2 })).status, 409);
+  r = await waiter(`/tables/orders/${o}/fire`, 'POST', {});
+  assert.deepEqual(r.data.tickets.map((t) => t.course), [1]);
+  let kitchen = (await waiter(`/tables/kitchen?store_id=${A.store}`)).data.filter((t) => t.order_id === o);
+  assert.equal(kitchen.filter((t) => t.status === 'new').length, 2);
+  assert.equal(kitchen.find((t) => t.course === 2).items[0].note, 'well done');
+
+  // Sent items cannot be edited, only voided with a reason.
+  const main = r.data.items.find((i) => i.course === 2);
+  assert.equal((await waiter(`/tables/orders/${o}/items/${main.id}`, 'PUT', { qty: 5 })).status, 409);
+  assert.equal((await waiter(`/tables/orders/${o}/items/${main.id}`, 'PUT', { remove: true })).status, 400);
+  r = await waiter(`/tables/orders/${o}/items/${main.id}`, 'PUT', { remove: true, reason: 'Sent back' });
+  assert.equal(r.data.items.find((i) => i.id === main.id).status, 'void');
+  assert.equal(r.data.estimate_cents, 2000);
+
+  // The kitchen bumps a ticket; its items are ready. Recall undoes it.
+  const starter = kitchen.find((t) => t.course === 1);
+  assert.equal((await waiter(`/tables/kitchen/${starter.id}/done`, 'POST')).status, 204);
+  assert.equal((await waiter(`/tables/orders/${o}`)).data.items.find((i) => i.course === 1).status, 'ready');
+  assert.equal((await waiter(`/tables/kitchen/${starter.id}/recall`, 'POST')).status, 204);
+  assert.equal((await waiter(`/tables/kitchen/${starter.id}/done`, 'POST')).status, 204);
+  assert.equal((await waiter(`/tables/kitchen/${starter.id}/done`, 'POST')).status, 409);
+
+  // Move the party, then pay in two parts; the last part frees the table.
+  assert.equal((await waiter(`/tables/orders/${o}/move`, 'POST', { table_id: t2.id })).data.table_name, 'T2');
+  assert.equal((await api('/tables', 'DELETE', undefined)).status, 404);
+  assert.equal((await api(`/tables/${t2.id}`, 'DELETE')).status, 409, 'cannot remove a table with an open order');
+  const pay = (qty, close) => waiter('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: A.product, qty }], payments: [{ method: 'cash', amount_cents: 5000 }], table_order_id: o, close_table_order: close });
+  const first = await pay(1, false);
+  assert.equal(first.status, 201, JSON.stringify(first.data));
+  assert.equal(first.data.table_order_id, o);
+  assert.equal((await waiter(`/tables/orders/${o}`)).data.status, 'open');
+  assert.equal((await pay(1, true)).status, 201);
+  assert.equal((await waiter(`/tables/orders/${o}`)).data.status, 'paid');
+  assert.equal((await pay(1, true)).status, 409, 'a paid table cannot be billed again');
+  const floor = (await waiter(`/tables?store_id=${A.store}`)).data;
+  assert.ok(floor.every((t) => !t.order_id), 'both tables are free');
+  kitchen = (await waiter(`/tables/kitchen?store_id=${A.store}`)).data;
+  assert.ok(!kitchen.some((t) => t.order_id === o && t.status === 'new'));
+
+  // Cancelling after food went out needs a reason.
+  const o2 = (await waiter(`/tables/${t1.id}/open`, 'POST', {})).data.id;
+  await waiter(`/tables/orders/${o2}/items`, 'POST', { items: [{ product_id: A.product }] });
+  await waiter(`/tables/orders/${o2}/fire`, 'POST', {});
+  assert.equal((await waiter(`/tables/orders/${o2}/cancel`, 'POST', {})).status, 400);
+  assert.equal((await waiter(`/tables/orders/${o2}/cancel`, 'POST', { reason: 'Walked out' })).status, 204);
+
+  assert.equal(await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM table_orders')).rows[0].n), 0);
+  for (const t of [t1, t2]) assert.equal((await api(`/tables/${t.id}`, 'DELETE')).status, 204);
+});
