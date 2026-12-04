@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { requirePermission } from '../auth.js';
 import { badRequest, date, tx, uuid } from '../http.js';
+import { settlementReport } from '../settlements.js';
 
 const router = Router();
 router.use(requirePermission('reports.view'));
@@ -164,5 +165,12 @@ function send(req, res, rows, name) {
   res.set('Content-Disposition', `attachment; filename="${name}.csv"`);
   res.send(body);
 }
+
+// US-507: daily settlement per gateway, compared with what the tills recorded.
+router.get('/settlements', async (req, res) => {
+  const { from, to } = filters(req);
+  const rows = await tx(req, (c) => settlementReport(c, from, to));
+  send(req, res, rows, `settlements-${from}-to-${to}`);
+});
 
 export default router;
