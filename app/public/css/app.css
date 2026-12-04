@@ -262,3 +262,27 @@ body.locked .shell { filter: blur(10px); pointer-events: none; user-select: none
 .mod-option:has(input:checked) { border-color: var(--brand); background: var(--brand-soft); }
 .mod-option .muted { margin-left: auto; }
 .mod-products { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: .75rem; max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); padding: .75rem; }
+
+/* Table service and kitchen display (US-409) */
+.table-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: .75rem; }
+.table-tile { display: flex; flex-direction: column; align-items: flex-start; gap: .25rem; min-height: 96px; padding: .75rem;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); cursor: pointer; text-align: left; font: inherit; color: inherit; }
+.table-tile b { font-size: 1.1rem; }
+.table-tile.busy { border-color: var(--brand); background: var(--brand-soft); }
+.table-tile.ready { box-shadow: 0 0 0 2px var(--ok); }
+.order-layout { display: grid; grid-template-columns: 1fr minmax(300px, 380px); gap: 1rem; align-items: start; margin-top: 1rem; }
+@media (max-width: 900px) { .order-layout { grid-template-columns: 1fr; } }
+.order-ticket { position: sticky; top: 1rem; }
+.course { border-bottom: 1px dashed var(--line); padding-bottom: .5rem; margin-bottom: .5rem; }
+.order-item { display: flex; justify-content: space-between; align-items: flex-start; gap: .5rem; width: 100%; padding: .45rem .25rem;
+  background: none; border: 0; border-radius: 6px; text-align: left; font: inherit; color: inherit; cursor: pointer; }
+.order-item:hover { background: var(--bg); }
+.order-item.void b { text-decoration: line-through; color: var(--muted); }
+.kds { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 1rem; align-items: start; }
+.kds-ticket { background: var(--surface); border: 2px solid var(--line); border-radius: var(--radius); padding: .75rem; display: flex; flex-direction: column; gap: .5rem; }
+.kds-ticket.new { border-color: var(--brand); }
+.kds-ticket.late { border-color: var(--danger); background: var(--danger-soft); }
+.kds-ticket.done { opacity: .7; }
+.kds-no { font-size: 1.4rem; }
+.kds-items { margin: 0; padding-left: 1rem; display: flex; flex-direction: column; gap: .35rem; }
+.kds-items li.void { text-decoration: line-through; color: var(--muted); }

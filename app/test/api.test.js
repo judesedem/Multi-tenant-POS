@@ -770,3 +770,145 @@ test('split bills: tenders must add up exactly, each split-by-item sale stands o
   assert.notEqual(a.data.receipt_no, b.data.receipt_no);
   assert.equal(b.data.payments[0].change_cents, 300);
 });
+
+// ---------------------------------------------------------------- US-409 table service
+
+test('tables: open orders, courses fired as kitchen tickets, voids, moving, paying closes the table', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  const as = (token) => (path, method = 'GET', body) => api(path, method, body, token);
+  const waiter = as(cashier);
+
+  assert.equal((await waiter('/tables', 'POST', { store_id: A.store, name: 'T1' })).status, 403, 'only managers set up tables');
+  const t1 = (await api('/tables', 'POST', { store_id: A.store, name: 'T1', area: 'Inside', seats: 2 })).data;
+  const t2 = (await api('/tables', 'POST', { store_id: A.store, name: 'T2', area: 'Patio' })).data;
+  assert.equal((await api('/tables', 'POST', { store_id: A.store, name: 't1' })).status, 409);
+  assert.equal((await api('/auth/me')).data.stores.find((s) => s.id === A.store).has_tables, true);
+
+  const order = await waiter(`/tables/${t1.id}/open`, 'POST', { guests: 3 });
+  assert.equal(order.status, 201, JSON.stringify(order.data));
+  assert.equal((await waiter(`/tables/${t1.id}/open`, 'POST', {})).status, 409, 'one open order per table');
+  const o = order.data.id;
+  let r = await waiter(`/tables/orders/${o}/items`, 'POST', { items: [
+    { product_id: A.product, qty: 2, course: 1 }, { product_id: A.product, qty: 1, course: 2, note: 'well done' }] });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.deepEqual(r.data.items.map((i) => [i.course, i.status]), [[1, 'held'], [2, 'held']]);
+  assert.equal(r.data.estimate_cents, 3000);
+
+  // Course firing: mains (course 2) can be sent on their own, then the rest.
+  r = await waiter(`/tables/orders/${o}/fire`, 'POST', { course: 2 });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(r.data.tickets.map((t) => t.course), [2]);
+  assert.equal((await waiter(`/tables/orders/${o}/fire`, 'POST', { course: 2 })).status, 409);
+  r = await waiter(`/tables/orders/${o}/fire`, 'POST', {});
+  assert.deepEqual(r.data.tickets.map((t) => t.course), [1]);
+  let kitchen = (await waiter(`/tables/kitchen?store_id=${A.store}`)).data.filter((t) => t.order_id === o);
+  assert.equal(kitchen.filter((t) => t.status === 'new').length, 2);
+  assert.equal(kitchen.find((t) => t.course === 2).items[0].note, 'well done');
+
+  // Sent items cannot be edited, only voided with a reason.
+  const main = r.data.items.find((i) => i.course === 2);
+  assert.equal((await waiter(`/tables/orders/${o}/items/${main.id}`, 'PUT', { qty: 5 })).status, 409);
+  assert.equal((await waiter(`/tables/orders/${o}/items/${main.id}`, 'PUT', { remove: true })).status, 400);
+  r = await waiter(`/tables/orders/${o}/items/${main.id}`, 'PUT', { remove: true, reason: 'Sent back' });
+  assert.equal(r.data.items.find((i) => i.id === main.id).status, 'void');
+  assert.equal(r.data.estimate_cents, 2000);
+
+  // The kitchen bumps a ticket; its items are ready. Recall undoes it.
+  const starter = kitchen.find((t) => t.course === 1);
+  assert.equal((await waiter(`/tables/kitchen/${starter.id}/done`, 'POST')).status, 204);
+  assert.equal((await waiter(`/tables/orders/${o}`)).data.items.find((i) => i.course === 1).status, 'ready');
+  assert.equal((await waiter(`/tables/kitchen/${starter.id}/recall`, 'POST')).status, 204);
+  assert.equal((await waiter(`/tables/kitchen/${starter.id}/done`, 'POST')).status, 204);
+  assert.equal((await waiter(`/tables/kitchen/${starter.id}/done`, 'POST')).status, 409);
+
+  // Move the party, then pay in two parts; the last part frees the table.
+  assert.equal((await waiter(`/tables/orders/${o}/move`, 'POST', { table_id: t2.id })).data.table_name, 'T2');
+  assert.equal((await api('/tables', 'DELETE', undefined)).status, 404);
+  assert.equal((await api(`/tables/${t2.id}`, 'DELETE')).status, 409, 'cannot remove a table with an open order');
+  const pay = (qty, close) => waiter('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: A.product, qty }], payments: [{ method: 'cash', amount_cents: 5000 }], table_order_id: o, close_table_order: close });
+  const first = await pay(1, false);
+  assert.equal(first.status, 201, JSON.stringify(first.data));
+  assert.equal(first.data.table_order_id, o);
+  assert.equal((await waiter(`/tables/orders/${o}`)).data.status, 'open');
+  assert.equal((await pay(1, true)).status, 201);
+  assert.equal((await waiter(`/tables/orders/${o}`)).data.status, 'paid');
+  assert.equal((await pay(1, true)).status, 409, 'a paid table cannot be billed again');
+  const floor = (await waiter(`/tables?store_id=${A.store}`)).data;
+  assert.ok(floor.every((t) => !t.order_id), 'both tables are free');
+  kitchen = (await waiter(`/tables/kitchen?store_id=${A.store}`)).data;
+  assert.ok(!kitchen.some((t) => t.order_id === o && t.status === 'new'));
+
+  // Cancelling after food went out needs a reason.
+  const o2 = (await waiter(`/tables/${t1.id}/open`, 'POST', {})).data.id;
+  await waiter(`/tables/orders/${o2}/items`, 'POST', { items: [{ product_id: A.product }] });
+  await waiter(`/tables/orders/${o2}/fire`, 'POST', {});
+  assert.equal((await waiter(`/tables/orders/${o2}/cancel`, 'POST', {})).status, 400);
+  assert.equal((await waiter(`/tables/orders/${o2}/cancel`, 'POST', { reason: 'Walked out' })).status, 204);
+
+  assert.equal(await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM table_orders')).rows[0].n), 0);
+  for (const t of [t1, t2]) assert.equal((await api(`/tables/${t.id}`, 'DELETE')).status, 204);
+});
+
+// ---------------------------------------------------------------- US-503 mobile money
+
+test('mobile money: request, signed webhook confirms, one sale per payment, reconciliation', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  const ask = (phone, amount_cents = 1100) => api('/momo/requests', 'POST', { register_id: A.register, amount_cents, phone, network: 'MTN' }, cashier);
+  const waitFor = async (id) => {
+    for (let i = 0; i < 40; i++) {
+      const r = (await api(`/momo/requests/${id}`, 'GET', undefined, cashier)).data;
+      if (r.status !== 'pending') return r;
+      await new Promise((ok) => setTimeout(ok, 250));
+    }
+    return null;
+  };
+  const sell = (payment) => api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: A.product, qty: 1 }], payments: [payment] }, cashier);
+
+  assert.equal((await ask('024')).status, 400);
+  const req1 = await ask('024 412 3456');
+  assert.equal(req1.status, 201, JSON.stringify(req1.data));
+  assert.equal(req1.data.status, 'pending');
+  const pay = { method: 'mobile_money', amount_cents: 1100, momo_request_id: req1.data.id };
+  assert.equal((await sell(pay)).status, 402, 'not confirmed yet');
+
+  const done = await waitFor(req1.data.id);
+  assert.equal(done?.status, 'successful', 'the provider confirmed by webhook');
+  assert.equal((await sell({ ...pay, amount_cents: 1000 })).status, 400, 'amount must match');
+  const sale = await sell(pay);
+  assert.equal(sale.status, 201, JSON.stringify(sale.data));
+  assert.equal(sale.data.payments[0].reference, req1.data.provider_ref);
+  assert.equal((await sell(pay)).status, 409, 'a payment pays for one sale only');
+
+  const declined = await waitFor((await ask('024 412 0000')).data.id);
+  assert.equal(declined.status, 'failed');
+  assert.match(declined.failure_reason, /declined/);
+
+  // A forged webhook is refused and changes nothing; it is still logged.
+  const silent = (await ask('024 412 9999')).data;
+  const forged = await fetch(`${base}/api/webhooks/momo`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Momo-Signature': 'f'.repeat(64) },
+    body: JSON.stringify({ provider_ref: silent.provider_ref, status: 'successful' }) });
+  assert.equal(forged.status, 401);
+  assert.equal((await api(`/momo/requests/${silent.id}`)).data.status, 'pending');
+  const logged = await withTenant(A.id, async (c) => (await c.query(
+    'SELECT signature_ok FROM momo_webhook_events WHERE provider_ref = $1', [silent.provider_ref])).rows);
+  assert.deepEqual(logged.map((e) => e.signature_ok), [false]);
+  await assert.rejects(withTenant(A.id, (c) => c.query('DELETE FROM momo_webhook_events')), /permission denied/);
+
+  // Nobody answers: reconciliation expires it.
+  await adminPool.query("UPDATE momo_requests SET created_at = now() - interval '10 minutes' WHERE id = $1", [silent.id]);
+  assert.equal((await api('/momo/reconcile', 'POST', undefined, cashier)).status, 403);
+  assert.ok((await api('/momo/reconcile', 'POST')).data.changed >= 1);
+  assert.equal((await api(`/momo/requests/${silent.id}`)).data.status, 'expired');
+
+  const rec = (await api('/momo/reconciliation')).data;
+  assert.equal(rec.totals.matched, 1);
+  assert.equal(rec.totals.matched_cents, 1100);
+  assert.equal(rec.totals.failed, 1);
+  assert.equal(rec.totals.expired, 1);
+  assert.equal(rec.requests.find((r) => r.id === req1.data.id).receipt_no, sale.data.receipt_no);
+  assert.equal(await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM momo_requests')).rows[0].n), 0);
+});

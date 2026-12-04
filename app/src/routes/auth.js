@@ -398,7 +398,11 @@ router.get('/me', async (req, res) => {
               t.loyalty_point_value_cents, t.loyalty_min_redeem_points, t.loyalty_max_redeem_pct, t.status, t.plan_code, t.subscription_status, t.trial_ends_at, p.name AS plan_name
          FROM tenants t JOIN plans p ON p.code = t.plan_code`,
     )).rows[0];
-    const stores = (await client.query('SELECT id, name, address, price_list_id FROM stores WHERE active ORDER BY created_at')).rows;
+    // has_tables (US-409): the store uses table service, so the till shows Tables and Kitchen.
+    const stores = (await client.query(
+      `SELECT s.id, s.name, s.address, s.price_list_id,
+              EXISTS (SELECT 1 FROM dining_tables d WHERE d.store_id = s.id AND d.active) AS has_tables
+         FROM stores s WHERE s.active ORDER BY s.created_at`)).rows;
     const registers = (await client.query(
       'SELECT id, store_id, name FROM registers WHERE active ORDER BY created_at',
     )).rows;

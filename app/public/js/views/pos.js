@@ -2,6 +2,7 @@
 // hold & recall, void, split tenders, receipts, and offline selling.
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '/shared/calc.js';
 import { api, enqueueSale } from '../api.js';
+import { pickModifiers } from '../modifierPicker.js';
 import { state, can, currentRegister, setRegister, tenantKey, storeName } from '../state.js';
 import {
   esc, money, toCents, fromCents, modal, toast, errorToast, withApproval, receiptHtml, printReceipt,
@@ -60,7 +61,7 @@ export async function render(root) {
   let query = '';
 
   function emptyBasket() {
-    return { lines: [], basket_discount_pct: 0, customer_email: '', customer: null, redeem_points: 0 };
+    return { lines: [], basket_discount_pct: 0, customer_email: '', customer: null, redeem_points: 0, table: null };
   }
   // US-306: the store's price list, and the customer's if they have one.
   const storeListId = state.me.stores.find((st) => st.id === register.store_id)?.price_list_id || null;
@@ -106,7 +107,8 @@ export async function render(root) {
       </section>
       <aside class="basket">
         <div class="basket-head">
-          <div><b>${esc(register.name)}</b> <span class="muted small">${esc(storeName(register.store_id))}</span></div>
+          <div><b>${esc(register.name)}</b> <span class="muted small">${esc(storeName(register.store_id))}</span>
+            <span data-table-tag></span></div>
           <div class="row">
             <button class="btn sm ghost" data-change-reg title="Use this device as another register">Change</button>
           </div>
@@ -189,6 +191,15 @@ export async function render(root) {
     $('[data-totals]').querySelector('[data-points]')?.addEventListener('click', togglePoints);
     $('[data-totals]').querySelector('[data-cust-open]')?.addEventListener('click', openCustomer);
     $('[data-customer]').textContent = basket.customer ? 'Change customer' : 'Customer';
+    // US-409: a table's bill brought over from Tables.
+    $('[data-table-tag]').innerHTML = basket.table ? `<span class="badge brand">Bill: ${esc(basket.table.name)}</span>
+      <button class="btn sm ghost" data-table-back title="Back to the table without paying">Back to table</button>` : '';
+    $('[data-table-back]')?.addEventListener('click', () => {
+      const t = basket.table;
+      basket = emptyBasket();
+      saveBasket();
+      location.hash = `#/tables/${t.order_id}`;
+    });
     $('[data-pay]').textContent = b.lines.length ? `Pay ${money(b.total_cents)}` : 'Pay';
     $('[data-pay]').disabled = !b.lines.length || (shiftKnown && !shift);
     saveBasket();
@@ -376,37 +387,7 @@ export async function render(root) {
   }
 
   function chooseModifiers(p, preset, done) {
-    const selected = new Set(preset);
-    modal({
-      title: p.variant_name ? `${p.name} (${p.variant_name})` : p.name,
-      body: `<div class="stack" data-mods>${p.modifier_groups.map((g) => `
-        <fieldset class="mod-group"><legend><b>${esc(g.name)}</b>
-          <span class="muted small">${g.required ? 'required' : 'optional'}${g.multiple ? ', choose any' : ', choose one'}</span></legend>
-          <div class="mod-options">${g.options.map((o) => `<label class="mod-option">
-            <input type="${g.multiple ? 'checkbox' : 'radio'}" name="g-${g.id}" value="${o.id}" ${selected.has(o.id) ? 'checked' : ''}>
-            <span>${esc(o.name)}</span>${o.price_cents ? `<span class="muted small">${o.price_cents > 0 ? '+' : ''}${money(o.price_cents)}</span>` : ''}
-          </label>`).join('')}
-          ${!g.required && !g.multiple ? `<label class="mod-option"><input type="radio" name="g-${g.id}" value="" ${g.options.some((o) => selected.has(o.id)) ? '' : 'checked'}><span class="muted">None</span></label>` : ''}
-          </div></fieldset>`).join('')}
-        <p class="error-text" data-err></p></div>`,
-      foot: `<button class="btn" data-close>Cancel</button><button class="btn primary lg" data-ok>${preset.length ? 'Update' : 'Add'} · <span data-price></span></button>`,
-      onOpen: (el, close) => {
-        const ids = () => [...el.querySelectorAll('[data-mods] input:checked')].map((i) => i.value).filter(Boolean);
-        const showPrice = () => {
-          const r = applyModifiers(p, ids());
-          el.querySelector('[data-price]').textContent = money(priceOf(p) + (r.extra_cents || 0));
-        };
-        el.querySelector('[data-mods]').addEventListener('change', showPrice);
-        showPrice();
-        el.querySelector('[data-ok]').addEventListener('click', () => {
-          const chosen = ids();
-          const r = applyModifiers(p, chosen);
-          if (r.error) { el.querySelector('[data-err]').textContent = r.error; return; }
-          close();
-          done(chosen);
-        });
-      },
-    });
+    pickModifiers(p, { preset, basePrice: priceOf(p) }).then((r) => { if (r) done(r.ids); });
   }
 
   // ---------------------------------------------------------------- events
@@ -627,6 +608,17 @@ export async function render(root) {
         </div>
         <label class="field"><span data-amount-label>Cash received</span><input type="text" inputmode="decimal" data-amount></label>
         <div class="quick-cash" data-quick style="margin-top:.5rem"></div>
+        <div class="stack hidden" data-momo style="margin-top:.5rem">
+          <div class="form-grid">
+            <label class="field"><span>Customer's mobile money number</span>
+              <input type="tel" data-momo-phone value="${esc(basket.customer?.phone || '')}" autocomplete="off"></label>
+            <label class="field"><span>Network</span><select data-momo-net>
+              ${['MTN', 'Telecel', 'AirtelTigo', 'M-Pesa', 'Airtel', 'Other'].map((n) => `<option>${n}</option>`).join('')}</select></label>
+          </div>
+          <button class="btn primary" data-momo-send>Send payment request to phone</button>
+          <p class="small" data-momo-status></p>
+          <label class="checkbox small"><input type="checkbox" data-momo-manual> Already paid another way (e.g. to the shop's number): type the reference instead</label>
+        </div>
         <label class="field hidden" data-ref-wrap style="margin-top:.5rem"><span>Reference (optional; type DECLINE to simulate a decline)</span>
           <input type="text" data-ref></label>
         <p class="muted small" data-change></p>
@@ -645,7 +637,9 @@ export async function render(root) {
             <span>${money(t.amount_cents)} <button class="btn sm ghost" data-rm="${i}">✕</button></span></div>`).join('');
           el.querySelectorAll('.pay-methods .btn').forEach((x) => x.classList.toggle('active', x.dataset.m === method));
           el.querySelector('[data-amount-label]').textContent = method === 'cash' ? 'Cash received' : 'Amount';
-          el.querySelector('[data-ref-wrap]').classList.toggle('hidden', method === 'cash');
+          const manualMomo = el.querySelector('[data-momo-manual]').checked;
+          el.querySelector('[data-momo]').classList.toggle('hidden', method !== 'mobile_money');
+          el.querySelector('[data-ref-wrap]').classList.toggle('hidden', method === 'cash' || (method === 'mobile_money' && !manualMomo));
           el.querySelector('[data-quick]').innerHTML = method === 'cash'
             ? [rem, ...quick.filter((q) => q > rem)].slice(0, 5).map((c) => `<button class="btn sm" data-qc="${c}">${money(c)}</button>`).join('') : '';
           amount.value = fromCents(rem);
@@ -675,7 +669,40 @@ export async function render(root) {
           toast(`${x.dataset.even} people: ${money(share)} each. Add each person's payment with "Split: add tender".`);
         }));
         el.querySelector('[data-by-item]')?.addEventListener('click', () => { close(); splitByItem(); });
+        // US-503: ask the customer's phone for the money and wait for the provider to confirm.
+        const momoWaiting = () => method === 'mobile_money' && !el.querySelector('[data-momo-manual]').checked;
+        el.querySelector('[data-momo-manual]').addEventListener('change', draw);
+        el.querySelector('[data-momo-send]').addEventListener('click', async (e) => {
+          const status = el.querySelector('[data-momo-status]');
+          const amt = Math.min(toCents(amount.value), remaining());
+          if (!(amt > 0)) return toast('Enter the amount to request', 'error');
+          e.target.disabled = true;
+          try {
+            let r = await api('/momo/requests', { method: 'POST', body: { register_id: register.id, amount_cents: amt,
+              phone: el.querySelector('[data-momo-phone]').value, network: el.querySelector('[data-momo-net]').value } });
+            status.textContent = `Waiting for the customer to approve ${money(amt)} on their phone…`;
+            const started = Date.now();
+            while (r.status === 'pending' && el.isConnected && Date.now() - started < 6 * 60_000) {
+              await new Promise((ok) => setTimeout(ok, 1500));
+              r = await api(`/momo/requests/${r.id}`);
+            }
+            if (!el.isConnected) return;
+            if (r.status === 'successful') {
+              tenders.push({ method: 'mobile_money', amount_cents: r.amount_cents, reference: r.provider_ref, momo_request_id: r.id });
+              status.textContent = '';
+              toast(`Mobile money received: ${money(r.amount_cents)}`, 'ok');
+              draw();
+              if (remaining() <= 0) el.querySelector('[data-complete]').click();
+            } else {
+              status.innerHTML = `<span class="error-text">${esc(r.status === 'pending' ? 'No answer from the customer yet. Try again, or take another payment method.'
+                : r.failure_reason || 'The payment did not go through')}</span>`;
+            }
+          } catch (err) {
+            status.innerHTML = `<span class="error-text">${esc(err.network ? 'Mobile money needs a connection. If the customer has paid, tick the box below and type the reference.' : err.message)}</span>`;
+          } finally { e.target.disabled = false; }
+        });
         el.querySelector('[data-add]').addEventListener('click', () => {
+          if (momoWaiting()) return toast('Send the payment request to the customer\'s phone', 'error');
           const t = current();
           if (!(t.amount_cents > 0)) return toast('Enter an amount', 'error');
           if (t.amount_cents >= remaining()) return toast('That covers the full amount: use Complete sale', '');
@@ -685,6 +712,7 @@ export async function render(root) {
         });
         el.querySelector('[data-complete]').addEventListener('click', async (e) => {
           const t = current();
+          if (momoWaiting() && t.amount_cents > 0) return toast('Send the payment request to the customer\'s phone', 'error');
           const all = t.amount_cents > 0 ? [...tenders, t] : [...tenders];
           const settled = settlePayments(b.total_cents, all);
           if (settled.balance_cents > 0) return toast(`Still due: ${money(settled.balance_cents)}`, 'error');
@@ -715,6 +743,9 @@ export async function render(root) {
       payments,
       customer_email: basket.customer_email || undefined,
       customer_id: basket.customer?.id,
+      table_order_id: basket.table?.order_id,
+      // The table is closed by the payment that leaves nothing in the basket.
+      close_table_order: !partLines || partLines.reduce((s2, l) => s2 + l.qty, 0) === basket.lines.reduce((s2, l) => s2 + l.qty, 0),
       // Points are used on the whole basket, not on one person's share.
       redeem_points: partLines ? 0 : basket.redeem_points || 0,
       sold_at: new Date().toISOString(),

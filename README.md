@@ -60,7 +60,9 @@ Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yes
 | Customers: find or add a customer at the till by name, phone or email, with a duplicate warning; profile with visits, spend, average basket, favourite products and purchase history | US-701, 702 |
 | Loyalty points: each business sets points earned per unit spent, point value, minimum to redeem and the largest share of a sale points can pay; points are taken off before tax and never count towards a cashier's discount limit; refunds reverse points in proportion; append-only points ledger with owner corrections. On at Kofi's (1 point per cedi) and Ama's (2 points per cedi) | US-703 |
 | Marketing consent recorded at the till or in the back office, with a full history of who recorded each change and how; the marketing export only includes customers who currently agree | US-704 |
+| Table service: floor plan per store, one open order per table, items grouped into courses and held until sent, kitchen display with tickets (bump, recall, print, late tickets highlighted), voids with reasons, moving a party, and the bill handed to the till (closing the table when fully paid). Ama's Café has tables at both stores and a table mid-meal on the patio | US-409 |
 | Split bills: by amount (any mix of tenders, with ÷2 to ÷5 even-split helpers) or by item, where each person pays for their own items, gets their own receipt, and the rest stays in the basket for the next person | US-408 |
+| Mobile money: the till sends a payment request to the customer's phone, the provider confirms with a signed webhook, and the sale can only use a confirmed payment, once; lost webhooks and unanswered requests are reconciled automatically; a reconciliation report shows matched payments, customers charged without a sale, declines and typed-in references | US-503 |
 | Cash, card and mobile money tenders, split payments, shifts, paid-outs and cash drops, drawer reconciliation | US-501, 504, 505, 506, 408 |
 | Offline selling: catalog cached on the device, sales queued and synced with idempotency keys | US-901, 902 |
 | Dashboard, sales by product, category, cashier, store, day or payment method, profit, tax report, CSV export | US-801, 802, 803, 804 |
@@ -71,6 +73,7 @@ Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yes
 **Simulated in this MVP:**
 - **Card and mobile-money payments** don't call a real provider. Entering the reference `DECLINE` simulates a declined payment.
 - **Subscription payments** are simulated too.
+- **Mobile money** uses a simulated provider that works like the real collection APIs (request to the phone, approval, signed webhook). Numbers ending `0000` are declined, numbers ending `9999` never answer (the request expires after 5 minutes), and anything else is approved after a few seconds. `src/momo.js` is where a real provider plugs in.
 - **Emailed receipts and staff invitations** are written to the audit log, and new staff get a one-time temporary password shown on screen.
 - **Sign-up confirmation emails** are printed in the app log too (look for `#/verify/...`). Demo accounts and staff added by an owner count as already confirmed.
 - **Low-stock alert emails** to owners and managers, and **purchase orders emailed to suppliers**, are printed in the app log as well.
