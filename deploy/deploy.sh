@@ -97,7 +97,7 @@ if [[ -z "$("${COMPOSE[@]}" ps -q proxy 2>/dev/null)" ]]; then
   target=$active
   export "$(echo "${target#app_}" | tr a-z A-Z)_TAG=$version"
   log "first release: starting $target and the proxy"
-  "${COMPOSE[@]}" up -d db "$target"
+  "${COMPOSE[@]}" up -d db pitr "$target"
   wait_ready "$target" || { log "$target did not become ready"; "${COMPOSE[@]}" logs --tail 50 "$target"; exit 1; }
   write_active "$target"
   "${COMPOSE[@]}" up -d proxy
@@ -105,6 +105,7 @@ else
   target=$idle
   export "$(echo "${target#app_}" | tr a-z A-Z)_TAG=$version"
   log "starting $target with $version (live: $active)"
+  "${COMPOSE[@]}" up -d --no-deps pitr
   "${COMPOSE[@]}" up -d --no-deps "$target"
   if ! wait_ready "$target"; then
     log "$target did not become ready: release abandoned, $active stays live"

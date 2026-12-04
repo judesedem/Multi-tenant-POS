@@ -1,10 +1,10 @@
 // US-1204 / US-1203: platform console → Compliance. The annual PCI DSS SAQ A,
 // quarterly restore tests and penetration tests, with what is overdue.
 import { api } from '../api.js';
-import { esc, toast, errorToast, fmtDate, formValues } from '../ui.js';
+import { esc, toast, errorToast, fmtDate, fmtDateTime, formValues } from '../ui.js';
 
 export async function render(root) {
-  const [items, sec] = await Promise.all([api('/platform/compliance'), api('/platform/security')]);
+  const [items, sec, pitr] = await Promise.all([api('/platform/compliance'), api('/platform/security'), api('/platform/pitr')]);
   const yes = (ok, text) => `<span class="badge ${ok ? 'ok' : 'danger'}">${ok ? 'Yes' : 'No'}</span> ${text ? `<span class="small muted">${esc(text)}</span>` : ''}`;
   root.innerHTML = `<h1>Compliance</h1>
     <p class="muted">TillCloud keeps card data out of scope: cards are read only by the gateway's terminals, only tokens, brand and last four digits are stored,
@@ -12,6 +12,19 @@ export async function render(root) {
     <div class="kpis">${items.map((i) => `<div class="kpi"><div class="label">${esc(i.name)}</div>
       <div class="value ${i.overdue ? 'text-danger' : ''}">${i.last ? fmtDate(i.last.completed_at) : 'Never'}</div>
       <div class="small ${i.overdue ? 'text-danger' : 'muted'}">${i.overdue ? 'Overdue' : `Next due ${fmtDate(i.due_on)}`} · every ${i.every_days} days</div></div>`).join('')}</div>
+    <section class="card stack" style="max-width:720px;margin-top:1rem">
+      <h2>Point-in-time recovery</h2>
+      ${pitr.alerts.length ? pitr.alerts.map((w) => `<div class="badge warn" style="align-self:flex-start">${esc(w)}</div>`).join('') : '<p><span class="badge ok">No warnings</span></p>'}
+      <p>The database can be restored to any moment from <strong>${pitr.window.from ? fmtDateTime(pitr.window.from) : '—'}</strong>
+        to <strong>${pitr.window.to ? fmtDateTime(pitr.window.to) : '—'}</strong> (${pitr.window.days} days; the target is ${pitr.window.target_days}).
+        WAL archiving is <strong>${esc(pitr.settings.archive_mode)}</strong> (a segment at least every ${esc(pitr.settings.archive_timeout)} when there are writes);
+        ${pitr.archiver.archived_count} segments archived, ${pitr.archiver.failed_count} failures.</p>
+      <p class="muted small">Restore with <code>./build.sh restore "TIME"</code> into a scratch database; <code>./build.sh restore-test</code> runs the quarterly drill and records it below.
+        Last restore test: ${pitr.restore_test.last ? `${fmtDate(pitr.restore_test.last.completed_at)}, ${esc(pitr.restore_test.last.notes)}` : 'never'}.</p>
+      ${pitr.base_backups.length ? `<div class="table-wrap"><table><thead><tr><th>Base backup</th><th>Finished</th><th class="num">Size</th></tr></thead><tbody>
+        ${pitr.base_backups.map((b) => `<tr><td><code>${esc(b.label)}</code></td><td>${fmtDateTime(b.finished_at)}</td><td class="num">${(b.size_bytes / 1048576).toFixed(1)} MB</td></tr>`).join('')}
+      </tbody></table></div>` : ''}
+    </section>
     <section class="card stack" style="max-width:720px;margin-top:1rem">
       <h2>Encryption</h2>
       ${sec.warnings.length ? `<div class="stack">${sec.warnings.map((w) => `<div class="badge warn" style="align-self:flex-start">${esc(w)}</div>`).join('')}</div>` : '<p><span class="badge ok">No warnings</span></p>'}

@@ -8,11 +8,13 @@ services:
       POSTGRES_DB: ${DB_NAME:-pos}
       POSTGRES_USER: ${DB_OWNER_USER:-pos_owner}
       POSTGRES_PASSWORD: ${DB_OWNER_PASSWORD:?Run ./build.sh to create .env}
-    # US-1202: TLS only. The server key is copied in with the ownership
-    # PostgreSQL requires; pg_hba accepts network connections over TLS only.
-    entrypoint: ["sh", "-c", "install -o postgres -g postgres -m 600 /certs/db.key /var/lib/postgresql/db.key && install -o postgres -g postgres -m 644 /certs/db.crt /var/lib/postgresql/db.crt && printf 'local all all trust\\nhostssl all all all scram-sha-256\\n' > /var/lib/postgresql/pg_hba.conf && chown postgres /var/lib/postgresql/pg_hba.conf && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/var/lib/postgresql/db.crt -c ssl_key_file=/var/lib/postgresql/db.key -c ssl_min_protocol_version=TLSv1.2 -c hba_file=/var/lib/postgresql/pg_hba.conf"]
+    # TLS only (US-1202) and WAL archiving for point-in-time recovery (US-1203).
+    entrypoint: ["/ops/db/start.sh"]
     volumes:
       - db-data:/var/lib/postgresql/data
+      - ./ops/db/start.sh:/ops/db/start.sh:ro
+      # US-1203: archived WAL, for point-in-time recovery.
+      - wal-archive:/wal-archive
       - ./certs/db.crt:/certs/db.crt:ro
       - ./certs/db.key:/certs/db.key:ro
     # Not published to the host by default (port 5432 is often already in use).
@@ -24,6 +26,28 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  # US-1203: base backups for point-in-time recovery (ops/pitr/backup.sh).
+  pitr:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["/ops/pitr/backup.sh", "loop"]
+    environment:
+      PGHOST: db
+      PGUSER: ${DB_OWNER_USER:-pos_owner}
+      PGDATABASE: ${DB_NAME:-pos}
+      PGPASSWORD: ${DB_OWNER_PASSWORD:?Run ./build.sh to create .env}
+      PGSSLMODE: verify-full
+      PGSSLROOTCERT: /certs/ca.crt
+      PITR_RETENTION_DAYS: ${PITR_RETENTION_DAYS:-8}
+    volumes:
+      - ./ops/pitr:/ops/pitr:ro
+      - ./certs/ca.crt:/certs/ca.crt:ro
+      - wal-archive:/wal-archive
+      - pitr-base:/backups
 
   app:
     build: ./app
@@ -54,3 +78,5 @@ services:
 
 volumes:
   db-data:
+  wal-archive:
+  pitr-base:

@@ -352,6 +352,35 @@ export async function securityStatus() {
 }
 router.get('/security', async (_req, res) => res.json(await securityStatus()));
 
+// ---------------------------------------------------------------- point-in-time recovery (US-1203)
+
+/** The window the database can be restored to, and whether archiving and base backups keep it at 7 days. */
+export async function pitrStatus() {
+  const q = async (sql) => (await adminPool.query(sql)).rows;
+  const [settings] = await q(`SELECT current_setting('archive_mode') AS archive_mode, current_setting('archive_timeout') AS archive_timeout,
+    current_setting('wal_level') AS wal_level`);
+  const [arch] = await q(`SELECT archived_count::int, last_archived_wal, last_archived_time, failed_count::int, last_failed_wal, last_failed_time, stats_reset
+    FROM pg_stat_archiver`);
+  const backups = await q(`SELECT label, started_at, finished_at, size_bytes FROM pitr_base_backups WHERE deleted_at IS NULL ORDER BY finished_at DESC`);
+  const oldest = backups.at(-1)?.finished_at || null;
+  const to = arch.last_archived_time || null;
+  const windowDays = oldest && to ? Math.max(0, (Date.parse(to) - Date.parse(oldest)) / 86_400_000) : 0;
+  const restore = (await complianceStatus()).find((c) => c.kind === 'restore_test');
+  const alerts = [];
+  if (settings.archive_mode !== 'on') alerts.push('WAL archiving is off: point-in-time recovery is not possible');
+  if (arch.failed_count && (!arch.last_archived_time || Date.parse(arch.last_failed_time) > Date.parse(arch.last_archived_time))) {
+    alerts.push(`WAL archiving is failing (last failure ${new Date(arch.last_failed_time).toISOString()})`);
+  }
+  if (!backups.length) alerts.push('No base backup yet');
+  else if (Date.now() - Date.parse(backups[0].finished_at) > 26 * 3_600_000) alerts.push('No base backup in the last 26 hours');
+  const runningDays = backups.length ? (Date.now() - Date.parse(backups.at(-1).started_at)) / 86_400_000 : 0;
+  if (backups.length && windowDays < 7 && runningDays >= 7) alerts.push(`The recovery window is ${windowDays.toFixed(1)} days, under 7`);
+  if (restore.overdue) alerts.push('The quarterly restore test is overdue');
+  return { settings, archiver: arch, base_backups: backups, window: { from: oldest, to, days: Number(windowDays.toFixed(2)), target_days: 7 },
+    restore_test: { last: restore.last, overdue: restore.overdue, due_on: restore.due_on }, alerts };
+}
+router.get('/pitr', async (_req, res) => res.json(await pitrStatus()));
+
 // ---------------------------------------------------------------- health (US-1303)
 
 router.get('/health', async (req, res) => {

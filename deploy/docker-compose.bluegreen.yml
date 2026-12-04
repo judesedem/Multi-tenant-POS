@@ -42,13 +42,15 @@ services:
     environment:
       POSTGRES_DB: ${DB_NAME:-pos}
       POSTGRES_USER: ${DB_OWNER_USER:-pos_owner}
-      POSTGRES_PASSWORD_FILE: /var/lib/postgresql/owner_password
+      DB_OWNER_PASSWORD_SECRET: /run/secrets/db_owner_password
     secrets: [db_owner_password]
-    # TLS only (see docker-compose.yml); the secret and key are copied in with
-    # the ownership PostgreSQL requires.
-    entrypoint: ["sh", "-c", "for f in db.key:600 db.crt:644; do install -o postgres -g postgres -m $${f#*:} /certs/$${f%:*} /var/lib/postgresql/$${f%:*}; done && install -o postgres -g postgres -m 600 /run/secrets/db_owner_password /var/lib/postgresql/owner_password && printf 'local all all trust\\nhostssl all all all scram-sha-256\\n' > /var/lib/postgresql/pg_hba.conf && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/var/lib/postgresql/db.crt -c ssl_key_file=/var/lib/postgresql/db.key -c ssl_min_protocol_version=TLSv1.2 -c hba_file=/var/lib/postgresql/pg_hba.conf"]
+    # TLS only (US-1202) and WAL archiving (US-1203): ops/db/start.sh.
+    entrypoint: ["/ops/db/start.sh"]
     volumes:
       - db-data:/var/lib/postgresql/data
+      - ../ops/db/start.sh:/ops/db/start.sh:ro
+      # US-1203: archived WAL, for point-in-time recovery.
+      - wal-archive:/wal-archive
       - ./tls/db.crt:/certs/db.crt:ro
       - ./tls/db.key:/certs/db.key:ro
     healthcheck:
@@ -56,6 +58,29 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  # US-1203: base backups for point-in-time recovery (ops/pitr/backup.sh).
+  pitr:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["/ops/pitr/backup.sh", "loop"]
+    environment:
+      PGHOST: db
+      PGUSER: ${DB_OWNER_USER:-pos_owner}
+      PGDATABASE: ${DB_NAME:-pos}
+      PGPASSWORD_FILE: /run/secrets/db_owner_password
+      PGSSLMODE: verify-full
+      PGSSLROOTCERT: /certs/ca.crt
+      PITR_RETENTION_DAYS: ${PITR_RETENTION_DAYS:-8}
+    volumes:
+      - ../ops/pitr:/ops/pitr:ro
+      - ./tls/ca.crt:/certs/ca.crt:ro
+      - wal-archive:/wal-archive
+      - pitr-base:/backups
+    secrets: [db_owner_password]
 
   app_blue:
     <<: *app
@@ -84,6 +109,8 @@ services:
 
 volumes:
   db-data:
+  wal-archive:
+  pitr-base:
 
 secrets:
   db_owner_password: { file: ./secrets/db_owner_password }
