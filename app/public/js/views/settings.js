@@ -315,35 +315,80 @@ export async function render(root) {
   // ---------------------------------------------------------------- billing (US-1101..1104)
   async function billing(el) {
     const b = await api('/billing');
-    const status = b.tenant.subscription_status;
+    const t = b.tenant;
+    const status = t.subscription_status;
+    const current = b.plans.find((p) => p.code === t.plan_code);
+    const paying = status === 'active';
+    const usd = (c) => money(c, 'USD');
+    const KIND = { new: 'New subscription', renewal: 'Renewal', proration: 'Plan change' };
     el.innerHTML = `
       <div class="card"><div class="row between"><div>
-        <h2>Current plan: ${esc(b.plans.find((p) => p.code === b.tenant.plan_code)?.name)}</h2>
-        <p class="muted">${status === 'trialing' ? `Free trial ends ${esc(fmtDate(b.tenant.trial_ends_at))}` : `Status: ${esc(status.replace('_', ' '))}`}</p></div>
-        ${statusBadge(status.replace('_', ' '), status === 'active' ? 'ok' : status === 'trialing' ? 'brand' : 'danger')}</div>
-        <p class="small">Using ${b.usage.stores} store(s), ${b.usage.registers} register(s), ${b.usage.users} staff.</p></div>
-      <div class="kpis" style="margin-top:1rem">${b.plans.map((p) => `<div class="kpi">
-        <div class="label">${esc(p.name)}</div><div class="value">${money(p.price_cents, 'USD')}<span class="muted small"> / month</span></div>
+        <h2>Current plan: ${esc(current?.name)}</h2>
+        <p class="muted">${status === 'trialing' ? `Free trial ends ${esc(fmtDate(t.trial_ends_at))}`
+          : paying && t.cancel_at_period_end ? `Cancelled: your plan stays active until ${esc(fmtDate(t.current_period_end))}, then ends`
+          : paying ? `Renews ${esc(fmtDate(t.current_period_end))} for ${usd(current.price_cents)}`
+          : `Status: ${esc(status.replace('_', ' '))}`}</p></div>
+        ${statusBadge(t.cancel_at_period_end ? 'ending' : status.replace('_', ' '), status === 'active' && !t.cancel_at_period_end ? 'ok' : status === 'trialing' ? 'brand' : status === 'active' ? 'warn' : 'danger')}</div>
+        <p class="small">Using ${b.usage.stores} store(s), ${b.usage.registers} register(s), ${b.usage.users} staff.
+          ${t.account_credit_cents ? `<b>Account credit: ${usd(t.account_credit_cents)}</b>, used on your next invoices.` : ''}</p>
+        ${paying ? `<div class="row">${t.cancel_at_period_end ? '<button class="btn primary" data-resume>Keep my subscription</button>'
+          : '<button class="btn danger" data-cancel>Cancel subscription</button>'}</div>` : ''}</div>
+      <div class="kpis" style="margin-top:1rem">${b.plans.map((p) => {
+        const label = !paying ? 'Subscribe' : p.price_cents > current.price_cents ? 'Upgrade' : 'Downgrade';
+        return `<div class="kpi">
+        <div class="label">${esc(p.name)}</div><div class="value">${usd(p.price_cents)}<span class="muted small"> / month</span></div>
         <p class="small">Up to ${p.max_stores} store(s), ${p.max_registers} registers, ${p.max_users} staff</p>
-        ${p.code === b.tenant.plan_code && status === 'active' ? statusBadge('current plan', 'ok')
-          : `<button class="btn ${p.code === b.tenant.plan_code ? 'primary' : ''} block" data-plan="${p.code}">${status === 'active' ? 'Switch' : 'Subscribe'}</button>`}
-      </div>`).join('')}</div>
-      <p class="muted small">Demo mode: payment is simulated and no card is charged.</p>
+        ${p.code === t.plan_code && paying ? statusBadge('current plan', 'ok')
+          : `<button class="btn ${p.code === t.plan_code || label === 'Upgrade' ? 'primary' : ''} block" data-plan="${p.code}">${label}</button>`}
+      </div>`;
+      }).join('')}</div>
+      <p class="muted small">Changing plan part way through a month is prorated by the days left: upgrades are charged the difference now,
+        downgrades leave the difference as credit. Demo mode: payment is simulated and no card is charged.</p>
       <h2 style="margin-top:1rem">Invoices</h2>
-      ${b.invoices.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Plan</th><th>Period</th><th>Reference</th><th class="num">Amount</th><th>Status</th></tr></thead>
-        <tbody>${b.invoices.map((i) => `<tr><td>${esc(fmtDate(i.created_at))}</td><td>${esc(i.plan_code)}</td><td>${esc(i.period_start)} – ${esc(i.period_end)}</td>
-          <td class="muted small">${esc(i.reference)}</td><td class="num">${money(i.amount_cents, 'USD')}</td>
+      ${b.invoices.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>For</th><th>Period</th><th>Reference</th><th class="num">Amount</th><th>Status</th></tr></thead>
+        <tbody>${b.invoices.map((i) => `<tr><td class="nowrap">${esc(fmtDate(i.created_at))}</td>
+          <td>${esc(KIND[i.kind] || i.kind)} · ${esc(b.plans.find((p) => p.code === i.plan_code)?.name || i.plan_code)}
+            ${i.lines.length > 1 || i.credit_applied_cents ? `<div class="muted small">${i.lines.map((l) => `${esc(l.description)}: ${usd(l.amount_cents)}`).join('<br>')}
+              ${i.credit_applied_cents ? `<br>Credit used: −${usd(i.credit_applied_cents)}` : ''}</div>` : ''}</td>
+          <td class="nowrap">${esc(i.period_start)} – ${esc(i.period_end)}</td>
+          <td class="muted small">${esc(i.reference)}</td><td class="num">${usd(i.amount_cents)}</td>
           <td>${statusBadge(i.status, i.status === 'paid' ? 'ok' : 'danger')}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No invoices yet.</p>'}`;
+
     el.querySelectorAll('[data-plan]').forEach((btn) => btn.addEventListener('click', async () => {
-      const plan = b.plans.find((p) => p.code === btn.dataset.plan);
-      if (!(await confirmDialog(`Subscribe to ${plan.name}?`, `${money(plan.price_cents, 'USD')} per month (simulated payment).`))) return;
-      try {
-        await api('/billing/subscribe', { method: 'POST', body: { plan_code: plan.code } });
-        await loadMe();
-        toast(`You are now on ${plan.name}`, 'ok');
-        location.reload();
-      } catch (err) { errorToast(err); }
+      let pv;
+      try { pv = await api(`/billing/preview?plan_code=${encodeURIComponent(btn.dataset.plan)}`); } catch (err) { errorToast(err); return; }
+      const title = { new: `Subscribe to ${pv.plan_name}`, upgrade: `Upgrade to ${pv.plan_name}`, downgrade: `Downgrade to ${pv.plan_name}` }[pv.kind];
+      modal({
+        title,
+        body: pv.blocked.length ? `<div class="banner warn" style="border-radius:var(--radius)"><b>You cannot move to ${esc(pv.plan_name)} yet.</b>
+            <ul>${pv.blocked.map((m) => `<li>${esc(m)}</li>`).join('')}</ul></div>`
+          : `<table><tbody>${pv.lines.map((l) => `<tr><td>${esc(l.description)}</td><td class="num">${usd(l.amount_cents)}</td></tr>`).join('')}
+            ${pv.credit_applied_cents ? `<tr><td>Account credit used</td><td class="num">−${usd(pv.credit_applied_cents)}</td></tr>` : ''}
+            <tr><td><b>Charged now</b></td><td class="num"><b>${usd(pv.amount_due_cents)}</b></td></tr>
+            ${pv.credit_added_cents ? `<tr><td>Added to your account credit</td><td class="num">${usd(pv.credit_added_cents)}</td></tr>` : ''}</tbody></table>
+            <p class="small muted">${pv.kind === 'new' ? `Then ${usd(pv.lines[0].amount_cents)} each month from ${esc(fmtDate(pv.period_end))}.`
+              : `Your billing date stays the same; from ${esc(fmtDate(pv.period_end))} you pay the ${esc(pv.plan_name)} price.`}</p>`,
+        foot: `<button class="btn" data-close>${pv.blocked.length ? 'Close' : 'Cancel'}</button>
+          ${pv.blocked.length ? '' : `<button class="btn primary" data-ok>${pv.amount_due_cents ? `Pay ${usd(pv.amount_due_cents)}` : 'Confirm'}</button>`}`,
+        onOpen: (m, close) => m.querySelector('[data-ok]')?.addEventListener('click', async () => {
+          try {
+            await api('/billing/subscribe', { method: 'POST', body: { plan_code: pv.plan_code } });
+            close();
+            await loadMe();
+            toast(`You are now on ${pv.plan_name}`, 'ok');
+            location.reload();
+          } catch (err) { errorToast(err); }
+        }),
+      });
     }));
+    el.querySelector('[data-cancel]')?.addEventListener('click', async () => {
+      if (!(await confirmDialog('Cancel your subscription?', `You keep ${current.name} until ${fmtDate(t.current_period_end)} and are not charged again. You can change your mind until then.`,
+        { confirmText: 'Cancel subscription', danger: true }))) return;
+      try { await api('/billing/cancel', { method: 'POST' }); toast('Subscription will end at the end of the period', 'ok'); billing(el); } catch (err) { errorToast(err); }
+    });
+    el.querySelector('[data-resume]')?.addEventListener('click', async () => {
+      try { await api('/billing/resume', { method: 'POST' }); toast('Your subscription will continue', 'ok'); billing(el); } catch (err) { errorToast(err); }
+    });
   }
 
   // ---------------------------------------------------------------- audit (US-1201)

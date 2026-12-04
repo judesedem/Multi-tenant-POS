@@ -670,10 +670,16 @@ async function seedTenant(def, index) {
         const start = new Date(trialEnds.getTime() + (Math.floor(def.created_days_ago / 30) - m) * 30 * 86_400_000);
         if (start > now) break;
         const failed = def.subscription_status === 'past_due' && m === 0;
-        await q(`INSERT INTO subscription_invoices (tenant_id, plan_code, amount_cents, status, period_start, period_end, reference, created_at)
-                 VALUES ($1, $2, $3, $4, $5::date, $5::date + interval '1 month', $6, $5)`,
-        [tid, plan.code, plan.price_cents, failed ? 'failed' : 'paid', start, `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`]);
+        await q(`INSERT INTO subscription_invoices (tenant_id, plan_code, amount_cents, subtotal_cents, status, period_start, period_end, reference, created_at, kind, lines)
+                 VALUES ($1, $2, $3, $3, $4, $5::date, $5::date + interval '1 month', $6, $5, $7, $8)`,
+        [tid, plan.code, plan.price_cents, failed ? 'failed' : 'paid', start, `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+          m === Math.floor(def.created_days_ago / 30) ? 'new' : 'renewal',
+          JSON.stringify([{ description: `${plan.name} plan, one month`, amount_cents: plan.price_cents }])]);
       }
+      // US-1104: the current billing period is the latest invoice's.
+      await q(`UPDATE tenants t SET current_period_start = i.period_start, current_period_end = i.period_end
+                 FROM (SELECT period_start, period_end FROM subscription_invoices WHERE tenant_id = $1 ORDER BY period_start DESC LIMIT 1) i
+                WHERE t.id = $1`, [tid]);
     }
     if (def.suspended) {
       await q("UPDATE tenants SET status = 'suspended' WHERE id = $1", [tid]);

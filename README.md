@@ -73,6 +73,7 @@ Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yes
 | Public REST API (`/api/v1`) with an OpenAPI 3.1 spec at `/api/v1/openapi.json` and docs at `/api-docs.html`; API keys made in Settings → API keys, limited to chosen permissions (never more than their creator's), rate limited per key with standard headers, shown once, stored hashed, revocable | US-1001 |
 | Webhooks (Settings → Webhooks) for `sale.created`, `sale.refunded` and `stock.changed`: queued in the same transaction as the change, sent as HMAC-SHA256-signed HTTPS POSTs (`X-TillCloud-Signature: t=…,v1=…`), retried with back-off (1 min → 12 h) then marked failed, delivery log with resend, test event, signing secret shown once and stored encrypted, private-network URLs refused | US-1002 |
 | Plans with enforced limits, subscription checkout, invoices | US-1101, 1102 |
+| Plan upgrades and downgrades prorated by the days left in the period (upgrade charged now, downgrade left as account credit used by later invoices), preview before paying, downgrade blocked with a clear message when usage is over the new plan's limits, cancel at period end (and undo), hourly renewal job | US-1104 |
 | Append-only audit log | US-1201 |
 | Platform console: tenants, MRR, suspend and reactivate | US-105, 1301 |
 

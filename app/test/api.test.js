@@ -10,6 +10,7 @@ import { outbox } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
 import { acquirer, capturePending } from '../src/acquirer.js';
 import { deliverDue, checkUrl } from '../src/webhooks.js';
+import { addMonth, prorate, renewSubscriptions, gateway } from '../src/billing.js';
 import http from 'node:http';
 
 const run = crypto.randomBytes(3).toString('hex');
@@ -1217,5 +1218,104 @@ test('webhooks: signed events from the sale transaction, retries with back-off, 
     assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM webhook_deliveries WHERE endpoint_id = $1', [ep.data.id])).rows[0].n, 0);
   } finally {
     receiver.close();
+  }
+});
+
+test('billing: proration arithmetic', () => {
+  const p = prorate({ oldPrice: 2900, newPrice: 7900, periodStart: '2026-01-01T00:00:00Z', periodEnd: '2026-01-31T00:00:00Z',
+    now: '2026-01-16T00:00:00Z' });
+  assert.deepEqual([p.days_left, p.total_days, p.subtotal_cents, p.amount_due_cents, p.credit_added_cents], [15, 30, 2500, 2500, 0]);
+  const down = prorate({ oldPrice: 7900, newPrice: 2900, periodStart: '2026-01-01T00:00:00Z', periodEnd: '2026-01-31T00:00:00Z',
+    now: '2026-01-16T00:00:00Z', credit: 1000 });
+  assert.deepEqual([down.amount_due_cents, down.credit_added_cents, down.credit_applied_cents], [0, 2500, 0]);
+  const withCredit = prorate({ oldPrice: 2900, newPrice: 7900, periodStart: '2026-01-01T00:00:00Z', periodEnd: '2026-01-31T00:00:00Z',
+    now: '2026-01-16T00:00:00Z', credit: 1000 });
+  assert.deepEqual([withCredit.credit_applied_cents, withCredit.amount_due_cents], [1000, 1500]);
+  // A started day counts as used; at the very end nothing is owed either way.
+  assert.equal(prorate({ oldPrice: 2900, newPrice: 7900, periodStart: '2026-01-01T00:00:00Z', periodEnd: '2026-01-31T00:00:00Z',
+    now: '2026-01-30T12:00:00Z' }).amount_due_cents, 0);
+  assert.equal(addMonth('2026-01-31T10:00:00Z').toISOString(), '2026-02-28T10:00:00.000Z');
+  assert.equal(addMonth('2026-12-15T10:00:00Z').toISOString(), '2027-01-15T10:00:00.000Z');
+});
+
+test('billing: upgrade, downgrade with credit, blocked downgrade, cancel at period end', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await api('/billing/preview?plan_code=growth', 'GET', null, cashier)).status, 403);
+  try {
+    // From the trial: a full month, charged now.
+    const pv = (await api('/billing/preview?plan_code=growth')).data;
+    assert.equal(pv.kind, 'new');
+    assert.equal(pv.amount_due_cents, 7900);
+    const sub = await api('/billing/subscribe', 'POST', { plan_code: 'growth' });
+    assert.equal(sub.status, 200, JSON.stringify(sub.data));
+    assert.equal(sub.data.invoice.amount_cents, 7900);
+    assert.equal((await api('/billing/subscribe', 'POST', { plan_code: 'growth' })).status, 400, 'already on it');
+
+    // Half way through a 30-day period.
+    await adminPool.query(`UPDATE tenants SET current_period_start = now() - interval '15 days',
+                                              current_period_end = now() + interval '15 days 1 hour' WHERE id = $1`, [A.id]);
+    gateway.decline = true;
+    const declined = await api('/billing/subscribe', 'POST', { plan_code: 'enterprise' });
+    assert.equal(declined.status, 402);
+    gateway.decline = false;
+    assert.equal((await api('/billing')).data.tenant.plan_code, 'growth', 'a declined payment changes nothing');
+
+    const up = (await api('/billing/preview?plan_code=enterprise')).data;
+    assert.equal(up.kind, 'upgrade');
+    assert.deepEqual(up.lines.map((l) => l.amount_cents), [-3950, 12450]);
+    assert.equal(up.amount_due_cents, 8500);
+    const upgraded = (await api('/billing/subscribe', 'POST', { plan_code: 'enterprise' })).data;
+    assert.equal(upgraded.invoice.kind, 'proration');
+    assert.equal(upgraded.invoice.amount_cents, 8500);
+
+    // Downgrade: nothing charged, the unused difference becomes credit.
+    const down = (await api('/billing/subscribe', 'POST', { plan_code: 'growth' })).data;
+    assert.equal(down.invoice.amount_cents, 0);
+    assert.equal(down.credit_added_cents, 8500);
+    let b = (await api('/billing')).data;
+    assert.equal(b.tenant.account_credit_cents, 8500);
+    assert.equal(b.tenant.plan_code, 'growth');
+
+    // Usage over the smaller plan's limits blocks the downgrade, saying what to do.
+    while ((await api('/billing')).data.usage.stores < 2) {
+      assert.equal((await api('/stores', 'POST', { name: `Extra ${run}` })).status, 201);
+    }
+    const blocked = await api('/billing/subscribe', 'POST', { plan_code: 'starter' });
+    assert.equal(blocked.status, 409);
+    assert.match(blocked.data.error, /active stores; Starter allows 1\. Deactivate 1 store first/);
+    assert.ok((await api('/billing/preview?plan_code=starter')).data.blocked.length >= 1);
+
+    // Renewal uses credit first.
+    await adminPool.query("UPDATE tenants SET current_period_end = now() - interval '1 minute' WHERE id = $1", [A.id]);
+    await renewSubscriptions();
+    b = (await api('/billing')).data;
+    assert.equal(b.invoices[0].kind, 'renewal');
+    assert.equal(b.invoices[0].credit_applied_cents, 7900);
+    assert.equal(b.invoices[0].amount_cents, 0);
+    assert.equal(b.tenant.account_credit_cents, 600);
+    assert.ok(new Date(b.tenant.current_period_end) > new Date(Date.now() + 27 * 86_400_000));
+
+    // Cancel keeps access until the period ends; it can be withdrawn.
+    assert.equal((await api('/billing/cancel', 'POST')).status, 200);
+    assert.equal((await api('/billing/cancel', 'POST')).status, 409);
+    assert.equal((await api('/billing/resume', 'POST')).status, 200);
+    assert.equal((await api('/billing/cancel', 'POST')).status, 200);
+    await renewSubscriptions();
+    assert.equal((await api('/billing')).data.tenant.subscription_status, 'active', 'still paid up');
+    await adminPool.query("UPDATE tenants SET current_period_end = now() - interval '1 minute' WHERE id = $1", [A.id]);
+    const before = (await api('/billing')).data.invoices.length;
+    await renewSubscriptions();
+    const ended = (await adminPool.query('SELECT subscription_status FROM tenants WHERE id = $1', [A.id])).rows[0];
+    assert.equal(ended.subscription_status, 'canceled');
+    assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM subscription_invoices WHERE tenant_id = $1', [A.id])).rows[0].n, before, 'not charged again');
+    const actions = (await api('/audit?action=billing.')).data.map((r) => r.action);
+    for (const a of ['billing.subscribed', 'billing.upgraded', 'billing.downgraded', 'billing.cancel_scheduled', 'billing.cancel_withdrawn']) {
+      assert.ok(actions.includes(a), a);
+    }
+  } finally {
+    gateway.decline = false;
+    await adminPool.query(`UPDATE tenants SET subscription_status = 'trialing', trial_ends_at = now() + interval '14 days',
+                                              cancel_at_period_end = false WHERE id = $1`, [A.id]);
   }
 });

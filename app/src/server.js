@@ -25,6 +25,7 @@ import platformRoutes from './routes/platform.js';
 import apiKeyRoutes, { apiKeyAuth, rateLimit } from './routes/apiKeys.js';
 import webhookRoutes from './routes/webhooks.js';
 import { deliverDue } from './webhooks.js';
+import { renewSubscriptions } from './billing.js';
 import { openapi } from './openapi.js';
 import { tx } from './http.js';
 
@@ -114,4 +115,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   setInterval(() => capturePending().catch((err) => console.error('[cards] capture failed', err)), 30_000).unref();
   // US-1002: send queued webhook events.
   setInterval(() => deliverDue().catch((err) => console.error('[webhooks] delivery failed', err)), 5_000).unref();
+  // US-1104: renew subscriptions and end cancelled ones at period end.
+  const renew = () => renewSubscriptions().catch((err) => console.error('[billing] renewal failed', err));
+  renew();
+  setInterval(renew, 3_600_000).unref();
 }

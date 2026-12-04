@@ -5,6 +5,7 @@ import { adminPool, withAdmin } from '../db.js';
 import { requirePermission, revokeSessions } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, notFound, str, tx, uuid, int } from '../http.js';
 import { DISCOUNT_LIMIT_PCT, PERMISSIONS, ROLES, permissionsFor } from '../permissions.js';
+import { changePlan, previewChange, usage } from '../billing.js';
 
 const router = Router();
 
@@ -449,46 +450,68 @@ router.delete('/roles/:id', requirePermission('staff.manage'), async (req, res) 
   res.status(204).end();
 });
 
-// ---------------------------------------------------------------- billing (US-1101..1104, mock gateway)
+// ---------------------------------------------------------------- billing (US-1101..1104, simulated gateway)
 
-router.get('/billing', requirePermission('billing.manage'), async (req, res) => {
+const billing = requirePermission('billing.manage');
+
+router.get('/billing', billing, async (req, res) => {
   res.json(await tx(req, async (client) => ({
-    tenant: (await client.query('SELECT plan_code, subscription_status, trial_ends_at FROM tenants')).rows[0],
+    tenant: (await client.query(`SELECT plan_code, subscription_status, trial_ends_at, current_period_start, current_period_end,
+                                        cancel_at_period_end, canceled_at, account_credit_cents FROM tenants`)).rows[0],
     plans: (await client.query('SELECT * FROM plans ORDER BY sort_order')).rows,
-    usage: (await client.query(`SELECT
-        (SELECT count(*)::int FROM stores WHERE active) AS stores,
-        (SELECT count(*)::int FROM registers WHERE active) AS registers,
-        (SELECT count(*)::int FROM memberships WHERE active) AS users`)).rows[0],
-    invoices: (await client.query('SELECT * FROM subscription_invoices ORDER BY created_at DESC LIMIT 24')).rows,
+    usage: await usage(client),
+    invoices: (await client.query(
+      `SELECT id, plan_code, kind, lines, subtotal_cents, credit_applied_cents, amount_cents, status, reference, created_at,
+              period_start::text AS period_start, period_end::text AS period_end
+         FROM subscription_invoices ORDER BY created_at DESC LIMIT 24`)).rows,
   })));
 });
 
-// Mock checkout: a real build would redirect to the payment provider's hosted
-// page and activate the plan from its webhook.
-router.post('/billing/subscribe', requirePermission('billing.manage'), async (req, res) => {
+// US-1104: what a plan change would cost (or credit), and anything blocking it.
+router.get('/billing/preview', billing, async (req, res) => {
+  res.json(await tx(req, async (client) => {
+    const tenant = (await client.query('SELECT * FROM tenants')).rows[0];
+    const plans = (await client.query('SELECT * FROM plans ORDER BY sort_order')).rows;
+    const { plan, ...change } = previewChange(tenant, plans, String(req.query.plan_code || ''), await usage(client));
+    return { ...change, plan_code: plan.code, plan_name: plan.name };
+  }));
+});
+
+// Mock checkout: a real build would use the payment provider's hosted page.
+router.post('/billing/subscribe', billing, async (req, res) => {
   const code = String(req.body?.plan_code || '');
   const out = await tx(req, async (client) => {
-    const plan = (await client.query('SELECT * FROM plans WHERE code = $1', [code])).rows[0];
-    if (!plan) throw badRequest('Unknown plan');
-    const usage = (await client.query(`SELECT
-        (SELECT count(*)::int FROM stores WHERE active) AS stores,
-        (SELECT count(*)::int FROM registers WHERE active) AS registers,
-        (SELECT count(*)::int FROM memberships WHERE active) AS users`)).rows[0];
-    for (const k of ['stores', 'registers', 'users']) {
-      if (usage[k] > plan[`max_${k}`]) {
-        throw conflict(`You have ${usage[k]} ${k}, but ${plan.name} allows ${plan[`max_${k}`]}. Remove some first.`);
-      }
-    }
-    await client.query("UPDATE tenants SET plan_code = $1, subscription_status = 'active'", [code]);
-    const ref = `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-    await client.query(
-      `INSERT INTO subscription_invoices (tenant_id, plan_code, amount_cents, period_start, period_end, reference)
-       VALUES (current_tenant_id(), $1, $2, current_date, current_date + interval '1 month', $3)`,
-      [code, plan.price_cents, ref]);
-    await audit(client, req, 'billing.subscribed', 'plan', code, { reference: ref, amount_cents: plan.price_cents });
-    return { plan_code: code, subscription_status: 'active', reference: ref };
+    const from = (await client.query('SELECT plan_code, subscription_status FROM tenants')).rows[0];
+    const r = await changePlan(client, code);
+    await audit(client, req, r.kind === 'new' ? 'billing.subscribed' : `billing.${r.kind}d`, 'plan', code, {
+      from: from.plan_code, to: code, amount_cents: r.invoice.amount_cents, credit_added_cents: r.credit_added_cents || 0,
+      reference: r.invoice.reference });
+    return { plan_code: code, subscription_status: 'active', kind: r.kind, invoice: r.invoice, credit_added_cents: r.credit_added_cents || 0 };
   });
   res.json(out);
+});
+
+// Cancelling keeps the plan until the end of the period already paid for.
+router.post('/billing/cancel', billing, async (req, res) => {
+  res.json(await tx(req, async (client) => {
+    const t = (await client.query(
+      `UPDATE tenants SET cancel_at_period_end = true WHERE subscription_status = 'active' AND NOT cancel_at_period_end
+       RETURNING current_period_end`)).rows[0];
+    if (!t) throw conflict('There is no active subscription to cancel');
+    await audit(client, req, 'billing.cancel_scheduled', 'plan', '', { ends_at: t.current_period_end });
+    return { cancel_at_period_end: true, current_period_end: t.current_period_end };
+  }));
+});
+
+router.post('/billing/resume', billing, async (req, res) => {
+  res.json(await tx(req, async (client) => {
+    const t = (await client.query(
+      `UPDATE tenants SET cancel_at_period_end = false WHERE subscription_status = 'active' AND cancel_at_period_end
+       RETURNING current_period_end`)).rows[0];
+    if (!t) throw conflict('The subscription is not set to cancel');
+    await audit(client, req, 'billing.cancel_withdrawn', 'plan', '', {});
+    return { cancel_at_period_end: false, current_period_end: t.current_period_end };
+  }));
 });
 
 // ---------------------------------------------------------------- audit log (US-1201)
