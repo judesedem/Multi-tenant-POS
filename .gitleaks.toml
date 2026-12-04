@@ -16,4 +16,5 @@ regexes = [
   '''demo-client-secret''',
   '''password123''',
   '''admin12345''',
+  '''tc_live_x+_your-key''',
 ]
