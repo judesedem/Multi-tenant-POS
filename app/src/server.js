@@ -45,6 +45,7 @@ import helpRoutes from './routes/help.js';
 import headOfficeRoutes from './routes/headOffice.js';
 import storeCatalogRoutes from './routes/storeCatalog.js';
 import { listRegions, defaultRegion, runBackups } from './regions.js';
+import { requestMetrics, captureError, flushMetrics, pruneObservability } from './observability.js';
 import { installLogRedaction, refuseCardNumbers } from './pci.js';
 import cardPaymentRoutes, { cardWebhook } from './routes/cardPayments.js';
 import { gateway as cardGateway, refundOrphans } from './cardGateway.js';
@@ -58,6 +59,8 @@ const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 
 export function createApp() {
   installLogRedaction();
   const app = express();
+  // US-1303: request ids, and timing and counting per business.
+  app.use(requestMetrics);
   app.disable('x-powered-by');
   // rawBody lets webhooks check the sender's signature over the exact bytes sent.
   app.use(express.json({ limit: '5mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
@@ -155,7 +158,11 @@ export function createApp() {
     // US-1401: row-level security refused a write (another store's rows).
     if (err.code === '42501' && /row-level security/.test(err.message)) err = new HttpError(403, 'You do not have access to that store');
     const status = err.status || 500;
-    if (status >= 500) console.error(`[error] ${req.method} ${req.path}`, err);
+    if (status >= 500) {
+      // US-1303: tagged with the business and request, stored for the platform console.
+      console.error(`[error] ${req.method} ${req.path} tenant=${req.auth?.tenantId || '-'} request=${req.id}`, err);
+      captureError(err, req, status);
+    }
     res.status(status).json({ error: status >= 500 ? 'Something went wrong on our side' : err.message, ...(err.details || {}) });
   });
   return app;
@@ -169,6 +176,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   // US-502: the simulated card gateway sends its webhooks here; abandoned card charges are refunded.
   cardGateway.webhookUrl ||= `http://127.0.0.1:${config.port}/api/card-webhooks/stripe`;
   setInterval(() => refundOrphans().catch((err) => console.error('[cards] refunds failed', err)), 300_000).unref();
+  // US-1303: request metrics are written every minute; old ones are pruned daily.
+  setInterval(() => flushMetrics().catch((err) => console.error('[metrics] flush failed', err)), 60_000).unref();
+  setInterval(() => pruneObservability().catch((err) => console.error('[metrics] prune failed', err)), 86_400_000).unref();
   // US-1404: daily backups of each business, to storage in its own region.
   setInterval(() => runBackups().catch((err) => console.error('[backups] failed', err)), 3_600_000).unref();
   // US-904: alert managers about registers in use that stopped reporting in.
