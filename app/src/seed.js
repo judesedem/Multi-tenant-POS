@@ -504,14 +504,14 @@ async function seedTenant(def, index) {
       await q('UPDATE customers SET points_balance = $2 WHERE id = $1', [c.id, c.balance]);
     }
 
-    // Mobile money (US-503): the last week's mobile money payments went through
+    // Mobile money (US-503): the last two weeks' mobile money payments went through
     // the provider (request, approval, webhook); a few requests were declined
     // or never answered, and one customer paid but the sale was not finished.
     if (def.currency !== 'USD') {
       const recent = (await q(
         `SELECT p.id, p.amount_cents, s.id AS sale_id, s.store_id, s.register_id, s.cashier_id, s.sold_at
            FROM payments p JOIN sales s ON s.id = p.sale_id
-          WHERE s.tenant_id = $1 AND p.method = 'mobile_money' AND s.kind = 'sale' AND s.sold_at > now() - interval '7 days'`, [tid])).rows;
+          WHERE s.tenant_id = $1 AND p.method = 'mobile_money' AND s.kind = 'sale' AND s.sold_at > now() - interval '15 days'`, [tid])).rows;
       const network = () => (def.currency === 'NGN' ? ['MTN', 'Airtel'] : ['MTN', 'Telecel', 'AirtelTigo'])[Math.floor(crand() * (def.currency === 'NGN' ? 2 : 3))];
       const phone = () => `${PHONE_PREFIX[def.currency]}${String(4100000 + Math.floor(crand() * 5899999)).replace(/(\d{3})(\d{4})/, '$1 $2')}`;
       const momo = async (r, status, saleId, reason = '') => (await q(

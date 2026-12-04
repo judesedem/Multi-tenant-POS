@@ -912,3 +912,71 @@ test('mobile money: request, signed webhook confirms, one sale per payment, reco
   assert.equal(rec.requests.find((r) => r.id === req1.data.id).receipt_no, sale.data.receipt_no);
   assert.equal(await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM momo_requests')).rows[0].n), 0);
 });
+
+// ---------------------------------------------------------------- US-507 daily settlements
+
+test('settlements: one statement per gateway per closed day, compared with the tills', async () => {
+  const api = (path, method = 'GET', body) => call(path, { token: A.token, method, body });
+  const sell = async (payment) => {
+    const r = await api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+      lines: [{ product_id: A.product, qty: 1 }], payments: [payment] });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    return r.data.id;
+  };
+  const day = (n) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+  // Two days ago: a card sale, a typed-in mobile money sale, and a customer
+  // charged by mobile money whose sale was never finished.
+  await adminPool.query("UPDATE tenants SET created_at = now() - interval '5 days' WHERE id = $1", [A.id]);
+  const ids = [await sell({ method: 'card', amount_cents: 1100 }), await sell({ method: 'mobile_money', amount_cents: 1100, reference: 'TYPED-1' })];
+  await adminPool.query("UPDATE sales SET sold_at = sold_at - interval '2 days' WHERE id = ANY($1::uuid[])", [ids]);
+  await adminPool.query(
+    `INSERT INTO momo_requests (tenant_id, store_id, register_id, provider, provider_ref, phone, amount_cents, currency, status, created_at, confirmed_at)
+     VALUES ($1, $2, $3, 'mock_momo', $4, '0244000111', 2000, 'USD', 'successful', now() - interval '2 days', now() - interval '2 days')`,
+    [A.id, A.store, A.register, `MOMO-TEST-${run}`]);
+
+  const report = async () => (await api(`/reports/settlements?from=${day(4)}&to=${day(0)}`)).data;
+  let rows = await report();
+  assert.equal(rows.length, 8, 'card and mobile money for each of the four closed days');
+  const card = rows.find((r) => r.business_date === day(2) && r.gateway === 'card');
+  assert.deepEqual([card.statement_cents, card.recorded_cents, card.status], [1100, 1100, 'matched']);
+  assert.equal(card.fees_cents, 28); // 2.5% of 11.00
+  assert.equal(card.net_payout_cents, 1072);
+  const momo = rows.find((r) => r.business_date === day(2) && r.gateway === 'mobile_money');
+  assert.deepEqual([momo.statement_cents, momo.recorded_cents, momo.difference_cents], [2000, 1100, 900]);
+  assert.match(momo.reasons, /1 typed-in reference/);
+  assert.match(momo.reasons, /1 customer charged with no sale/);
+  assert.ok(rows.filter((r) => r.business_date !== day(2)).every((r) => r.status === 'matched'));
+
+  // A statement is final: a sale synced late for that day shows as a difference.
+  const late = await sell({ method: 'card', amount_cents: 1100 });
+  await adminPool.query("UPDATE sales SET sold_at = sold_at - interval '2 days' WHERE id = $1", [late]);
+  rows = await report();
+  assert.equal(rows.length, 8);
+  const again = rows.find((r) => r.business_date === day(2) && r.gateway === 'card');
+  assert.deepEqual([again.statement_cents, again.recorded_cents, again.difference_cents], [1100, 2200, -1100]);
+  const csv = await fetch(`${base}/api/reports/settlements?from=${day(4)}&to=${day(0)}&format=csv`, { headers: { Authorization: `Bearer ${A.token}` } });
+  assert.match(await csv.text(), /^business_date,gateway,/);
+  await assert.rejects(withTenant(A.id, (c) => c.query('UPDATE settlement_batches SET net_cents = 0')), /permission denied/);
+});
+
+// ---------------------------------------------------------------- US-804 gross profit
+
+test('gross profit: margin per product uses the cost at the time of sale', async () => {
+  const api = (path, method = 'GET', body) => call(path, { token: A.token, method, body });
+  const p = (await api('/products', 'POST', { name: 'Margin test', sku: `MT-${run}`, price: '10.00', cost: '6.00', opening_stock: 10 })).data;
+  const sell = () => api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: p.id, qty: 1 }], payments: [{ method: 'card', amount_cents: 1100 }] });
+  assert.equal((await sell()).status, 201);
+  const row = async () => (await api('/reports/sales?group=product')).data.find((r) => r.label.startsWith('Margin test'));
+  let r = await row();
+  assert.deepEqual([r.cost_cents, r.profit_cents, r.margin_pct], [600, 400, 40]);
+  // The cost goes up; the sale already made keeps its 40% margin.
+  assert.equal((await api(`/products/${p.id}`, 'PUT', { name: 'Margin test', sku: `MT-${run}`, price: '10.00', cost: '8.00' })).status, 200);
+  r = await row();
+  assert.deepEqual([r.cost_cents, r.margin_pct], [600, 40]);
+  assert.equal((await sell()).status, 201);
+  r = await row();
+  assert.deepEqual([r.cost_cents, r.profit_cents, r.margin_pct], [1400, 600, 30]);
+  const cat = (await api('/reports/sales?group=category')).data;
+  assert.ok(cat.every((c) => 'margin_pct' in c));
+});

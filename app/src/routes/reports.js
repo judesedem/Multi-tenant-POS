@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { requirePermission } from '../auth.js';
 import { badRequest, date, tx, uuid } from '../http.js';
+import { settlementReport } from '../settlements.js';
 
 const router = Router();
 router.use(requirePermission('reports.view'));
@@ -113,7 +114,11 @@ router.get('/sales', async (req, res) => {
                   sum(l.total_cents)::int AS net_cents,
                   sum(l.unit_cost_cents * l.qty)::int AS cost_cents,
                   -- Revenue excluding tax, minus cost (same formula for inclusive and exclusive tax).
-                  sum(l.total_cents - l.tax_cents - l.unit_cost_cents * l.qty)::int AS profit_cents
+                  sum(l.total_cents - l.tax_cents - l.unit_cost_cents * l.qty)::int AS profit_cents,
+                  -- US-804: margin on revenue excluding tax. Each line keeps the cost at the
+                  -- time of sale, so later cost changes never restate past periods.
+                  round(100.0 * sum(l.total_cents - l.tax_cents - l.unit_cost_cents * l.qty)
+                        / nullif(sum(l.total_cents - l.tax_cents), 0), 1)::float AS margin_pct
              FROM sale_lines l JOIN sales s ON s.id = l.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
             WHERE ${RANGE} GROUP BY ${g.key} ORDER BY net_cents DESC`;
   } else if (g.payments) {
@@ -164,5 +169,12 @@ function send(req, res, rows, name) {
   res.set('Content-Disposition', `attachment; filename="${name}.csv"`);
   res.send(body);
 }
+
+// US-507: daily settlement per gateway, compared with what the tills recorded.
+router.get('/settlements', async (req, res) => {
+  const { from, to } = filters(req);
+  const rows = await tx(req, (c) => settlementReport(c, from, to));
+  send(req, res, rows, `settlements-${from}-to-${to}`);
+});
 
 export default router;

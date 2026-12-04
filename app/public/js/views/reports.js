@@ -18,7 +18,7 @@ export async function render(root) {
         <label class="field"><span>From</span><input type="date" name="from" value="${localToday(-29)}"></label>
         <label class="field"><span>To</span><input type="date" name="to" value="${localToday()}"></label>
         <label class="field"><span>Report</span><select name="group">
-          <option value="product">Sales by product</option><option value="category">Sales by category</option>
+          <option value="product">Sales and profit by product</option><option value="category">Sales and profit by category</option>
           <option value="cashier">Sales by cashier</option><option value="store">Sales by store</option>
           <option value="day">Sales by day</option><option value="payment">Payments by method</option>
           <option value="tax">Tax report</option></select></label>
@@ -27,6 +27,7 @@ export async function render(root) {
       </form>
       <div data-report style="margin-top:1rem"></div>
     </div>
+    <div class="card" style="margin-top:1rem" data-settle-card></div>
     <div class="card" style="margin-top:1rem" data-momo-card></div>`;
   const $ = (s) => root.querySelector(s);
   const storeId = () => $('[data-store]')?.value || '';
@@ -118,7 +119,49 @@ export async function render(root) {
   $('[data-store]')?.addEventListener('change', () => { dash().catch(errorToast); report().catch(errorToast); });
   await dash();
   await report();
+  await settlements($('[data-settle-card]'));
   await momoReconciliation($('[data-momo-card]'));
+}
+
+// US-507: what each gateway paid out per day, against what the tills recorded.
+async function settlements(el) {
+  el.innerHTML = `<div class="row between"><h2>Daily settlements</h2>
+      <form class="row" data-sf>
+        <label class="field"><span>From</span><input type="date" name="from" value="${localToday(-13)}"></label>
+        <label class="field"><span>To</span><input type="date" name="to" value="${localToday(-1)}"></label>
+        <button class="btn" style="align-self:flex-end">Show</button>
+        <button class="btn" type="button" data-scsv style="align-self:flex-end">Download CSV</button></form></div>
+    <p class="muted small">Each closed day, the card acquirer and the mobile money provider pay out what they collected, less fees
+      (card 2.5%, mobile money 1%). A difference means the statement and the tills disagree; the reason column says why.</p>
+    <div data-sbody></div>`;
+  const f = el.querySelector('[data-sf]');
+  const path = (fmt = '') => `/reports/settlements?from=${f.from.value}&to=${f.to.value}${fmt ? `&format=${fmt}` : ''}`;
+  const draw = async () => {
+    const rows = await api(path());
+    const sum = (k) => rows.reduce((t, r) => t + r[k], 0);
+    const diffs = rows.filter((r) => r.status !== 'matched').length;
+    el.querySelector('[data-sbody]').innerHTML = rows.length ? `
+      <div class="kpis">
+        <div class="kpi"><div class="label">Paid out</div><div class="value">${money(sum('net_payout_cents'))}</div></div>
+        <div class="kpi"><div class="label">Gateway fees</div><div class="value">${money(sum('fees_cents'))}</div></div>
+        <div class="kpi"><div class="label">Days with a difference</div><div class="value ${diffs ? 'text-warn' : ''}">${diffs}</div></div>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Day</th><th>Gateway</th><th class="num">Txns</th><th class="num">Statement</th><th class="num">Tills</th>
+          <th class="num">Difference</th><th class="num">Fees</th><th class="num">Paid out</th><th>Payout ref</th></tr></thead>
+        <tbody>${rows.map((r) => `<tr>
+          <td class="nowrap">${esc(r.business_date)}</td><td>${esc(methodName(r.gateway))}</td><td class="num">${r.transactions}</td>
+          <td class="num">${money(r.statement_cents)}</td><td class="num">${money(r.recorded_cents)}</td>
+          <td class="num">${r.difference_cents ? `<span class="badge warn">${money(r.difference_cents)}</span><div class="muted small">${esc(r.reasons)}</div>`
+            : '<span class="badge ok">matched</span>'}</td>
+          <td class="num">${money(r.fees_cents)}</td><td class="num"><b>${money(r.net_payout_cents)}</b></td>
+          <td><code class="small">${esc(r.payout_ref)}</code></td></tr>`).join('')}</tbody></table></div>`
+      : '<div class="empty">No closed days in this period.</div>';
+  };
+  f.addEventListener('submit', (e) => { e.preventDefault(); draw().catch(errorToast); });
+  el.querySelector('[data-scsv]').addEventListener('click', () =>
+    download(path('csv'), `settlements-${f.from.value}-to-${f.to.value}.csv`).catch(errorToast));
+  await draw();
 }
 
 // US-503: every mobile money request and what became of it.
