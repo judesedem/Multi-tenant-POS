@@ -81,8 +81,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -1919,4 +1919,79 @@ test('stock counts: blind full and cycle counts, scan entry, variance report wit
   assert.equal((await api('/staff', 'POST', { email: `cashier-e-${run}@example.test`, full_name: 'Eve Cashier', role: 'cashier', pin: '6666' })).status, 201);
   const cashier = (await pinSwitch(E, '6666')).data.token;
   assert.equal((await call('/stock-counts', { token: cashier })).status, 403);
+});
+
+// ---------------------------------------------------------------- US-606 stock transfers
+
+test('stock transfers: dispatch takes stock out, in transit is visible and not sellable, receive adds what arrived', async () => {
+  const F = { slug: `test-f-${run}`, email: `owner-f-${run}@example.test` };
+  await signup(F);
+  await adminPool.query("UPDATE tenants SET plan_code = 'growth' WHERE id = $1", [F.id]);
+  const api = (path, method = 'GET', body, token = F.token) => call(path, { token, method, body });
+  const north = (await api('/stores', 'POST', { name: 'North' })).data.id;
+  const tea = (await api('/products', 'POST', { name: 'Tea', sku: 'T-1', price: '3', cost: '1.50', opening_stock: 30 })).data.id;
+  const inv = async (store) => Object.fromEntries((await api(`/inventory?store_id=${store}`)).data.rows.map((r) => [r.sku, r]));
+
+  assert.equal((await api('/stock-transfers', 'POST', { from_store_id: F.store, to_store_id: F.store, lines: [{ product_id: tea, qty: 1 }] })).status, 400);
+  const draft = await api('/stock-transfers', 'POST', { from_store_id: F.store, to_store_id: north, note: 'Weekend',
+    lines: [{ product_id: tea, qty: 25 }, { product_id: F.product, qty: 10 }] });
+  assert.equal(draft.status, 201, JSON.stringify(draft.data));
+  assert.equal(draft.data.transfer_no, 'TR-0001');
+  assert.equal(draft.data.value_cents, 25 * 150 + 10 * 400);
+  assert.equal((await inv(F.store))['T-1'].qty, 30, 'a draft moves nothing');
+  assert.equal((await api(`/stock-transfers/${draft.data.id}/receive`, 'POST', {})).status, 409, 'dispatch first');
+
+  // More than the store has: refused, nothing moves.
+  const tooMuch = await api(`/stock-transfers/${draft.data.id}`, 'PUT', { from_store_id: F.store, to_store_id: north,
+    lines: [{ product_id: tea, qty: 31 }] });
+  assert.equal(tooMuch.status, 200);
+  assert.equal((await api(`/stock-transfers/${draft.data.id}/dispatch`, 'POST')).status, 409);
+  assert.equal((await inv(F.store))['T-1'].qty, 30);
+  await api(`/stock-transfers/${draft.data.id}`, 'PUT', { from_store_id: F.store, to_store_id: north,
+    lines: [{ product_id: tea, qty: 25 }, { product_id: F.product, qty: 10 }] });
+
+  const sent = await api(`/stock-transfers/${draft.data.id}/dispatch`, 'POST');
+  assert.equal(sent.status, 200, JSON.stringify(sent.data));
+  assert.equal(sent.data.status, 'in_transit');
+  assert.equal((await api(`/stock-transfers/${draft.data.id}`, 'PUT', { from_store_id: F.store, to_store_id: north, lines: [{ product_id: tea, qty: 1 }] })).status, 409);
+  const src = await inv(F.store);
+  const dst = await inv(north);
+  assert.deepEqual([src['T-1'].qty, src['T-1'].outgoing, dst['T-1'].qty, dst['T-1'].incoming], [5, 25, 0, 25], 'in transit: visible, in neither store');
+  assert.equal((await api(`/inventory?store_id=${north}`)).data.totals.incoming, 35);
+  const transit = (await api(`/stock-transfers/in-transit?store_id=${north}`)).data;
+  assert.equal(transit.find((r) => r.product_id === tea).incoming, 25);
+
+  // Not sellable: the sending till only has what is left.
+  assert.equal((await api('/shifts/open', 'POST', { register_id: F.register, opening_float_cents: 0 })).status, 201);
+  const sale = await api('/sales', 'POST', { register_id: F.register, idempotency_key: crypto.randomUUID(),
+    lines: [{ product_id: tea, qty: 6 }], payments: [{ method: 'cash', amount_cents: 5000 }] });
+  assert.equal(sale.status, 409);
+  assert.match(sale.data.error, /Only 5 of "Tea" left/);
+
+  // Receive with a shortfall: a note is required; only what arrived is added.
+  const recv = (body) => api(`/stock-transfers/${draft.data.id}/receive`, 'POST', body);
+  assert.equal((await recv({ lines: [{ product_id: tea, qty_received: 23 }] })).status, 400, 'shortfall needs a note');
+  assert.equal((await recv({ lines: [{ product_id: tea, qty_received: 26 }] })).status, 400, 'more than sent');
+  const got = await recv({ lines: [{ product_id: tea, qty_received: 23 }], note: 'Two boxes crushed in the van' });
+  assert.equal(got.status, 200, JSON.stringify(got.data));
+  assert.equal(got.data.units_received, 33);
+  const after = await inv(north);
+  assert.deepEqual([after['T-1'].qty, after['W-1'].qty, after['T-1'].incoming], [23, 10, 0]);
+  const moves = (await api(`/inventory/movements?product_id=${tea}&store_id=${north}`)).data;
+  assert.equal(moves[0].reason, 'transfer_in');
+  assert.match(moves[0].note, /TR-0001 from/);
+  assert.equal((await recv({})).status, 409, 'received once');
+
+  // Cancelling in transit returns the stock.
+  const second = await api('/stock-transfers', 'POST', { from_store_id: north, to_store_id: F.store, lines: [{ product_id: tea, qty: 3 }] });
+  assert.equal(second.data.transfer_no, 'TR-0002');
+  await api(`/stock-transfers/${second.data.id}/dispatch`, 'POST');
+  assert.equal((await inv(north))['T-1'].qty, 20);
+  const cancelled = await api(`/stock-transfers/${second.data.id}/cancel`, 'POST');
+  assert.equal(cancelled.data.status, 'cancelled');
+  assert.equal((await inv(north))['T-1'].qty, 23);
+  assert.equal((await api(`/stock-transfers/${second.data.id}/cancel`, 'POST')).status, 409);
+
+  assert.equal((await api('/stock-transfers?status=received')).data.length, 1);
+  assert.equal((await call(`/stock-transfers/${draft.data.id}`, { token: A.token })).status, 404, 'other businesses cannot see it');
 });

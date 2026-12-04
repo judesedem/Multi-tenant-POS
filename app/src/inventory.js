@@ -14,7 +14,7 @@ import { emitEvent } from './webhooks.js';
  * Returns { before, after, crossedReorderPoint }.
  */
 export async function moveStock(client, { storeId, product, change, reason, saleId = null, memberId = null,
-  note = '', allowNegative = false, purchaseOrderId = null }) {
+  note = '', allowNegative = false, purchaseOrderId = null, transferId = null }) {
   const level = (await client.query(
     `INSERT INTO stock_levels (tenant_id, store_id, product_id, qty) VALUES (current_tenant_id(), $1, $2, $3)
      ON CONFLICT (tenant_id, store_id, product_id) DO UPDATE SET qty = stock_levels.qty + EXCLUDED.qty, updated_at = now()
@@ -27,12 +27,12 @@ export async function moveStock(client, { storeId, product, change, reason, sale
   }
   await client.query(
     `INSERT INTO stock_movements (tenant_id, store_id, product_id, change, qty_after, reason, note, sale_id, member_id,
-                                  purchase_order_id)
-     VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [storeId, product.id, change, after, reason, note, saleId, memberId, purchaseOrderId]);
+                                  purchase_order_id, transfer_id)
+     VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+    [storeId, product.id, change, after, reason, note, saleId, memberId, purchaseOrderId, transferId]);
   await emitEvent(client, 'stock.changed', { store_id: storeId, product_id: product.id, sku: product.sku, name: product.name,
     variant_name: product.variant_name || '', change, qty_before: before, qty_after: after, reason, sale_id: saleId,
-    purchase_order_id: purchaseOrderId });
+    purchase_order_id: purchaseOrderId, transfer_id: transferId });
   const rp = product.reorder_point;
   return { before, after, crossedReorderPoint: rp != null && before > rp && after <= rp };
 }

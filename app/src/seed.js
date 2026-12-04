@@ -178,7 +178,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -900,6 +900,51 @@ export async function seed({ resetFirst = false } = {}) {
             i < 3 ? second.member_id : null, i < 3 ? new Date(Date.now() - 20 * 60_000) : null]);
       }
     }
+  });
+
+  // US-606: HealthPlus moved stock between its two stores: one transfer received
+  // last week (one item short), one dispatched this morning and still in transit.
+  await withAdmin(async (c) => {
+    const [a, b] = (await c.query(
+      `SELECT s.id, s.name, s.tenant_id, m.id AS member_id FROM stores s JOIN tenants t ON t.id = s.tenant_id
+         JOIN memberships m ON m.tenant_id = t.id AND m.role = 'owner' WHERE t.slug = 'healthplus' ORDER BY s.created_at`)).rows;
+    if (!b) return;
+    const items = (await c.query(
+      `SELECT p.id, p.cost_cents, coalesce(sl.qty, 0) AS qty FROM products p
+         LEFT JOIN stock_levels sl ON sl.product_id = p.id AND sl.store_id = $2
+        WHERE p.tenant_id = $1 AND p.track_stock AND p.active AND coalesce(sl.qty, 0) >= 8 ORDER BY p.name LIMIT 5`, [a.tenant_id, a.id])).rows;
+    if (items.length < 5) return;
+    const move = async (store, p, change, reason, note, transferId, at) => {
+      const after = (await c.query(
+        `INSERT INTO stock_levels (tenant_id, store_id, product_id, qty) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (tenant_id, store_id, product_id) DO UPDATE SET qty = stock_levels.qty + EXCLUDED.qty RETURNING qty`,
+        [a.tenant_id, store, p.id, change])).rows[0].qty;
+      await c.query(
+        `INSERT INTO stock_movements (tenant_id, store_id, product_id, change, qty_after, reason, note, member_id, transfer_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [a.tenant_id, store, p.id, change, after, reason, note, a.member_id, transferId, at]);
+    };
+    const plan = [
+      { no: 'TR-0001', lines: items.slice(0, 3).map((p, i) => [p, 4, i === 1 ? 3 : 4]), days: 7, received: true,
+        note: 'Restock the branch before the clinic week', receiveNote: 'One pack arrived damaged and was thrown away' },
+      { no: 'TR-0002', lines: items.slice(3, 5).map((p) => [p, 3, null]), days: 0, received: false, note: 'Branch is running low' },
+    ];
+    for (const t of plan) {
+      const sentAt = new Date(Date.now() - t.days * 86_400_000 - 3 * 3_600_000);
+      const recvAt = new Date(sentAt.getTime() + 5 * 3_600_000);
+      const row = (await c.query(
+        `INSERT INTO stock_transfers (tenant_id, transfer_no, from_store_id, to_store_id, status, note, receive_note, created_by, created_at,
+                                      dispatched_by, dispatched_at, received_by, received_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $8, $9, $10, $11) RETURNING id`,
+        [a.tenant_id, t.no, a.id, b.id, t.received ? 'received' : 'in_transit', t.note, t.receiveNote || '', a.member_id, sentAt,
+          t.received ? a.member_id : null, t.received ? recvAt : null])).rows[0];
+      for (const [p, sent, got] of t.lines) {
+        await c.query(`INSERT INTO stock_transfer_lines (tenant_id, transfer_id, product_id, qty_sent, qty_received, unit_cost_cents)
+                       VALUES ($1, $2, $3, $4, $5, $6)`, [a.tenant_id, row.id, p.id, sent, got, p.cost_cents]);
+        await move(a.id, p, -sent, 'transfer_out', `${t.no} to ${b.name}`, row.id, sentAt);
+        if (got) await move(b.id, p, got, 'transfer_in', `${t.no} from ${a.name}`, row.id, recvAt);
+      }
+    }
+    await c.query('UPDATE tenants SET transfer_seq = 2 WHERE id = $1', [a.tenant_id]);
   });
 
   // US-805: the café owner gets a weekly sales-by-day PDF on Monday mornings.

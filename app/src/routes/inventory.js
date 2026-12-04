@@ -28,8 +28,14 @@ router.get('/', async (req, res) => {
     return (await c.query(
       `SELECT p.id, p.name, p.variant_name, p.sku, p.cost_cents, p.reorder_point, p.reorder_qty, p.active,
               c.name AS category_name, coalesce(sl.qty, 0) AS qty, sl.updated_at,
-              (p.reorder_point IS NOT NULL AND coalesce(sl.qty, 0) <= p.reorder_point) AS low
+              (p.reorder_point IS NOT NULL AND coalesce(sl.qty, 0) <= p.reorder_point) AS low,
+              coalesce(tr.incoming, 0) AS incoming, coalesce(tr.outgoing, 0) AS outgoing
          FROM products p
+         LEFT JOIN LATERAL (
+           SELECT sum(l.qty_sent) FILTER (WHERE t.to_store_id = $1)::int AS incoming,
+                  sum(l.qty_sent) FILTER (WHERE t.from_store_id = $1)::int AS outgoing
+             FROM stock_transfer_lines l JOIN stock_transfers t ON t.id = l.transfer_id
+            WHERE l.product_id = p.id AND t.status = 'in_transit') tr ON true
          LEFT JOIN categories c ON c.id = p.category_id
          LEFT JOIN stock_levels sl ON sl.product_id = p.id AND sl.store_id = $1
         WHERE ${STOCKED} AND p.active
@@ -42,6 +48,8 @@ router.get('/', async (req, res) => {
     low: rows.filter((r) => r.low).length,
     out: rows.filter((r) => r.qty <= 0).length,
     value_cents: rows.reduce((s, r) => s + Math.max(r.qty, 0) * r.cost_cents, 0),
+    incoming: rows.reduce((s, r) => s + r.incoming, 0),
+    outgoing: rows.reduce((s, r) => s + r.outgoing, 0),
   };
   res.json({ rows, totals, reasons: ADJUST_REASONS });
 });
