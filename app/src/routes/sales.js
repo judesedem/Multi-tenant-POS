@@ -2,6 +2,7 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { requirePermission, resolveApproval } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, int, notFound, str, tx, uuid, date } from '../http.js';
+import { storeOverrides } from './storeCatalog.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '../../public/shared/calc.js';
 import { movePoints } from './customers.js';
 import { modifierGroupsSql } from './modifiers.js';
@@ -107,6 +108,14 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       p.list_prices = { ...(p.list_prices || {}), [row.price_list_id]: row.price_cents };
     }
     const pricing = { customerListId: customer?.price_list_id, storeListId: store?.price_list_id };
+    // US-1402: this store's own prices and menu.
+    for (const [pid, o] of await storeOverrides(client, register.store_id, ids)) {
+      const p = products.get(pid);
+      if (!p) continue;
+      if (o.price_cents != null) p.store_price_cents = Number(o.price_cents);
+      // A sale rung up offline before the item came off the menu still counts.
+      if (!o.available && !b.offline) throw badRequest(`${p.name} is not on the menu in this store`);
+    }
 
     const lines = b.lines.map((l) => {
       const p = products.get(l.product_id);

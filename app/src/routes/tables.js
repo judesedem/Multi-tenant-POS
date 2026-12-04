@@ -107,11 +107,12 @@ async function loadOrder(c, id, { lock = false } = {}) {
       WHERE o.id = $1 ${lock ? 'FOR UPDATE OF o' : ''}`, [id])).rows[0];
   if (!o) throw notFound('Order not found');
   o.items = (await c.query(
-    `SELECT i.*, p.price_cents, p.variant_name, u.full_name AS added_by_name, k.number AS ticket_number
+    `SELECT i.*, coalesce(so.price_cents, p.price_cents) AS price_cents, p.variant_name, u.full_name AS added_by_name, k.number AS ticket_number
        FROM table_order_items i JOIN products p ON p.id = i.product_id
+       LEFT JOIN store_product_overrides so ON so.product_id = p.id AND so.store_id = $2
        LEFT JOIN memberships m ON m.id = i.added_by LEFT JOIN users u ON u.id = m.user_id
        LEFT JOIN kitchen_tickets k ON k.id = i.ticket_id
-      WHERE i.order_id = $1 ORDER BY i.course, i.created_at`, [id])).rows;
+      WHERE i.order_id = $1 ORDER BY i.course, i.created_at`, [id, o.store_id])).rows;
   // A running total at normal prices; the till prices the bill exactly.
   o.estimate_cents = o.items.filter((i) => i.status !== 'void')
     .reduce((s, i) => s + i.qty * (i.price_cents + i.modifiers.reduce((a, m) => a + m.price_cents, 0)), 0);
@@ -133,8 +134,10 @@ router.post('/orders/:id/items', serve, async (req, res) => {
     requireOpen(o);
     const ids = items.map((it) => uuid(it.product_id, 'product_id'));
     const products = new Map((await c.query(
-      `SELECT p.*, ${modifierGroupsSql('p')} AS modifier_groups FROM products p WHERE p.id = ANY($1::uuid[]) AND p.active`,
-      [ids])).rows.map((p) => [p.id, p]));
+      `SELECT p.*, ${modifierGroupsSql('p')} AS modifier_groups FROM products p
+        WHERE p.id = ANY($1::uuid[]) AND p.active
+          AND NOT EXISTS (SELECT 1 FROM store_product_overrides so WHERE so.product_id = p.id AND so.store_id = $2 AND NOT so.available)`,
+      [ids, o.store_id])).rows.map((p) => [p.id, p]));
     for (const it of items) {
       const p = products.get(it.product_id);
       if (!p) throw badRequest('A product is no longer on sale');

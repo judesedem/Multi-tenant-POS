@@ -181,7 +181,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE custom_domains, ecommerce_sync_log, ecommerce_orders, ecommerce_links, ecommerce_connections, journal_postings, accounting_settings, campaign_messages, campaigns, stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE store_override_events, store_product_overrides, custom_domains, ecommerce_sync_log, ecommerce_orders, ecommerce_links, ecommerce_connections, journal_postings, accounting_settings, campaign_messages, campaigns, stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -1031,6 +1031,29 @@ export async function seed({ resetFirst = false } = {}) {
      SELECT id, 'tills.healthplus-lekki.example', $2, 'pending', now() - interval '5 minutes', NULL, 'none', NULL, NULL,
             'No TXT record found at _tillcloud-challenge.tills.healthplus-lekki.example yet. DNS changes can take up to an hour.'
        FROM tenants WHERE slug = 'healthplus'`, [crypto.randomBytes(16).toString('hex'), crypto.randomBytes(16).toString('hex')]);
+
+  // US-1402: HealthPlus head office lets stores move prices up to 15%. Femi
+  // (Ikeja only) raised two prices and took sunscreen off Ikeja's menu.
+  await adminPool.query("UPDATE tenants SET store_overrides = 'price_and_menu', override_max_pct = 15 WHERE slug = 'healthplus'");
+  for (const [sku, factor, available, reason, daysAgo] of [
+    ['OTC-PARA', 1.1, true, 'Higher rent and delivery costs in Ikeja', 12],
+    ['OTC-ORS', 1.08, true, 'Matching the pharmacy across the road', 6],
+    ['PC-SUN', null, false, 'Not selling in Ikeja; stock moved to Lekki', 3]]) {
+    await adminPool.query(
+      `WITH x AS (
+         SELECT t.id AS tenant_id, s.id AS store_id, p.id AS product_id, p.price_cents, m.id AS member_id, u.full_name
+           FROM tenants t JOIN stores s ON s.tenant_id = t.id AND s.name = 'Ikeja'
+           JOIN products p ON p.tenant_id = t.id AND p.sku = $1
+           JOIN users u ON u.email = 'femi@healthplus.test' JOIN memberships m ON m.user_id = u.id AND m.tenant_id = t.id
+          WHERE t.slug = 'healthplus'),
+       o AS (INSERT INTO store_product_overrides (tenant_id, store_id, product_id, price_cents, available, reason, updated_by, updated_at)
+             SELECT tenant_id, store_id, product_id, CASE WHEN $2::numeric IS NULL THEN NULL ELSE round(price_cents * $2::numeric / 1000) * 10 END,
+                    $3, $4, member_id, now() - make_interval(days => $5) FROM x RETURNING *)
+       INSERT INTO store_override_events (tenant_id, store_id, product_id, action, new_price_cents, new_available, central_price_cents,
+                                          reason, actor_id, actor_name, created_at)
+       SELECT o.tenant_id, o.store_id, o.product_id, 'set', o.price_cents, o.available, x.price_cents, o.reason, x.member_id, x.full_name, o.updated_at
+         FROM o JOIN x ON x.product_id = o.product_id`, [sku, factor, available, reason, daysAgo]);
+  }
 
   // US-805: the café owner gets a weekly sales-by-day PDF on Monday mornings.
   await adminPool.query(`INSERT INTO report_schedules (tenant_id, member_id, report, frequency, weekday, hour, format, unsubscribe_token,

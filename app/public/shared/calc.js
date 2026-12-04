@@ -128,9 +128,10 @@ export function formatMoney(cents, currency = 'USD', locale = undefined) {
  */
 export function resolvePrice(product, { customerListId = null, storeListId = null } = {}) {
   const lp = product.list_prices || {};
-  for (const id of [customerListId, storeListId]) {
-    if (id && lp[id] != null) return { cents: lp[id], listId: id };
-  }
+  if (customerListId && lp[customerListId] != null) return { cents: lp[customerListId], listId: customerListId };
+  // US-1402: the store's own price beats the store's price list.
+  if (product.store_price_cents != null) return { cents: product.store_price_cents, listId: null, storeOverride: true };
+  if (storeListId && lp[storeListId] != null) return { cents: lp[storeListId], listId: storeListId };
   return { cents: product.price_cents, listId: null };
 }
 

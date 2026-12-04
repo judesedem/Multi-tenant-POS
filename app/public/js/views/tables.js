@@ -131,7 +131,7 @@ async function orderView(root, orderId) {
     toast(`That order is ${order.status}`);
     return go('tables');
   }
-  const products = await api(`/products?store_id=${order.store_id}`);
+  const products = await api(`/products?store_id=${order.store_id}&till=1`);
   const byId = new Map(products.map((p) => [p.id, p]));
   const categories = [...new Map(products.filter((p) => p.category_id).map((p) => [p.category_id, p.category_name])).entries()];
   let course = 1;
