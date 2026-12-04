@@ -853,6 +853,55 @@ export async function seed({ resetFirst = false } = {}) {
     SELECT 'scheduled_reports', id, true, 'Pilot customer for scheduled reports', $1 FROM tenants WHERE slug = 'ama-cafe'
     ON CONFLICT DO NOTHING`, [PLATFORM_ADMIN.name]);
 
+  // US-605: a completed month-end count at HealthPlus's first store (two items
+  // short, one over), and a cycle count in progress at its second store.
+  await withAdmin(async (c) => {
+    const stores = (await c.query(
+      `SELECT s.id, s.tenant_id, m.id AS member_id FROM stores s JOIN tenants t ON t.id = s.tenant_id
+         JOIN memberships m ON m.tenant_id = t.id AND m.role = 'owner' WHERE t.slug = 'healthplus' ORDER BY s.created_at`)).rows;
+    if (!stores.length) return;
+    const stocked = (st) => c.query(
+      `SELECT p.id, p.cost_cents, p.category_id, coalesce(sl.qty, 0) AS qty FROM products p
+         LEFT JOIN stock_levels sl ON sl.product_id = p.id AND sl.store_id = $2
+        WHERE p.tenant_id = $1 AND p.track_stock AND p.active AND NOT EXISTS (SELECT 1 FROM products v WHERE v.parent_id = p.id)
+        ORDER BY p.name`, [st.tenant_id, st.id]);
+    const [first, second] = stores;
+    const done = (await c.query(
+      `INSERT INTO stock_counts (tenant_id, store_id, name, kind, blind, status, started_by, started_at, completed_by, completed_at, uncounted)
+       VALUES ($1, $2, 'Month-end count', 'full', true, 'completed', $3, now() - interval '5 days 3 hours', $3, now() - interval '5 days', 'unchanged')
+       RETURNING id`, [first.tenant_id, first.id, first.member_id])).rows[0];
+    const items = (await stocked(first)).rows;
+    for (const [i, p] of items.entries()) {
+      const diff = i === 1 ? -2 : i === 3 ? -1 : i === 4 ? 1 : 0;
+      const expected = Math.max(p.qty - diff, 0);
+      await c.query(
+        `INSERT INTO stock_count_lines (tenant_id, count_id, product_id, expected_qty, counted_qty, unit_cost_cents, counted_by, counted_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now() - interval '5 days 1 hour')`,
+        [first.tenant_id, done.id, p.id, expected, expected + diff, p.cost_cents, first.member_id]);
+      if (diff && expected + diff >= 0) {
+        await c.query(
+          `INSERT INTO stock_movements (tenant_id, store_id, product_id, change, qty_after, reason, note, member_id, created_at)
+           VALUES ($1, $2, $3, $4, $5, 'count', 'Month-end count', $6, now() - interval '5 days')`,
+          [first.tenant_id, first.id, p.id, diff, expected + diff, first.member_id]);
+      }
+    }
+    if (second) {
+      const cyc = (await stocked(second)).rows.slice(0, 6);
+      if (!cyc.length) return;
+      const open = (await c.query(
+        `INSERT INTO stock_counts (tenant_id, store_id, name, kind, blind, started_by, started_at)
+         VALUES ($1, $2, 'Weekly spot check', 'cycle', true, $3, now() - interval '40 minutes') RETURNING id`,
+        [second.tenant_id, second.id, second.member_id])).rows[0];
+      for (const [i, p] of cyc.entries()) {
+        await c.query(
+          `INSERT INTO stock_count_lines (tenant_id, count_id, product_id, expected_qty, counted_qty, unit_cost_cents, counted_by, counted_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [second.tenant_id, open.id, p.id, i < 3 ? p.qty : null, i < 3 ? Math.max(p.qty - (i === 2 ? 1 : 0), 0) : null, p.cost_cents,
+            i < 3 ? second.member_id : null, i < 3 ? new Date(Date.now() - 20 * 60_000) : null]);
+      }
+    }
+  });
+
   // US-805: the café owner gets a weekly sales-by-day PDF on Monday mornings.
   await adminPool.query(`INSERT INTO report_schedules (tenant_id, member_id, report, frequency, weekday, hour, format, unsubscribe_token,
                                                        next_run_at, last_sent_at)

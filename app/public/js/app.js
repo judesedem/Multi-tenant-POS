@@ -23,6 +23,7 @@ const ROUTES = {
   customers: { load: () => import('./views/customers.js'), label: 'Customers', perm: 'customers.manage' },
   inventory: { load: () => import('./views/inventory.js'), label: 'Inventory', perm: 'inventory.manage' },
   purchasing: { load: () => import('./views/purchasing.js'), label: 'Purchasing', perm: 'inventory.manage' },
+  'stock-counts': { load: () => import('./views/stockCounts.js'), perm: 'inventory.manage' },
   reports: { load: () => import('./views/reports.js'), label: 'Reports', perm: 'reports.view' },
   staff: { load: () => import('./views/staff.js'), label: 'Staff', perm: 'staff.manage' },
   settings: { load: () => import('./views/settings.js'), label: 'Settings', perm: null },
