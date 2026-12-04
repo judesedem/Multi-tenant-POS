@@ -1,0 +1,1913 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Multi-Tenant POS Platform: Epics, User Stories &amp; Product Backlog</title>
+<style>
+:root{--ink:#1f2933;--muted:#5b6770;--line:#d9dee3;--accent:#0b6e4f;--head:#eef3f1;--bg:#fbfcfc}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.6 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:var(--bg)}
+main{max-width:1200px;margin:0 auto;padding:40px 24px 80px}
+h1{font-size:2rem;margin:0 0 .5rem;color:var(--accent)}
+h2{font-size:1.5rem;margin:2.5rem 0 .75rem;padding-bottom:.35rem;border-bottom:2px solid var(--accent)}
+h3{font-size:1.15rem;margin:2rem 0 .5rem;color:var(--accent)}
+p,li{color:var(--ink)}
+code{background:#eef1f3;padding:.1em .35em;border-radius:4px;font-size:.92em}
+hr{border:0;border-top:1px solid var(--line);margin:2rem 0}
+.table-wrap{overflow-x:auto;margin:.75rem 0 1.25rem;border:1px solid var(--line);border-radius:8px;background:#fff}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head);font-weight:600;position:sticky;top:0}
+tr:last-child td{border-bottom:0}
+td:nth-child(n){min-width:60px}
+</style>
+</head>
+<body>
+<main>
+<h1>Multi-Tenant POS Platform: Epics, User Stories &amp; Product Backlog</h1>
+<p><strong>Written for:</strong> the founding product and engineering team, to decide what gets built, in what order, and how success is measured.</p>
+<hr />
+<h2>1. Product Vision</h2>
+<p>A cloud point-of-sale platform that any type of small or mid-size business (retail shops, restaurants, pharmacies, salons, wholesalers) can sign up for, configure to its own needs, and run from any browser, tablet or till. One codebase serves many businesses (tenants). Each tenant's data, staff, branding, tax rules and billing are fully isolated from every other tenant.</p>
+<p><strong>Business goal:</strong> recurring subscription revenue from many tenants, with low onboarding cost and high retention.</p>
+<hr />
+<h2>2. Users and Personas</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Persona</th>
+<th>Who they are</th>
+<th>What they need most</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Platform Admin</strong> (internal)</td>
+<td>Our team running the SaaS</td>
+<td>Onboard tenants, see health, handle support, manage plans</td>
+</tr>
+<tr>
+<td><strong>Tenant Owner</strong></td>
+<td>Business owner</td>
+<td>Dashboards, multi-store view, billing, staff control, profit visibility</td>
+</tr>
+<tr>
+<td><strong>Store Manager</strong></td>
+<td>Runs one location</td>
+<td>Inventory, refunds approval, shift reports, staff schedules</td>
+</tr>
+<tr>
+<td><strong>Cashier</strong></td>
+<td>Front-of-house sales staff</td>
+<td>Fast checkout, works on a slow connection, simple screens</td>
+</tr>
+<tr>
+<td><strong>Accountant</strong> (external)</td>
+<td>Works for many tenants</td>
+<td>Exports, tax reports, read-only access</td>
+</tr>
+<tr>
+<td><strong>Customer</strong></td>
+<td>Buys from the tenant</td>
+<td>Receipts by SMS/email, loyalty points</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2>3. Success Metrics</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Metric</th>
+<th>Target (first 12 months)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Time to first sale after sign-up</td>
+<td>under 30 minutes</td>
+</tr>
+<tr>
+<td>Checkout time per transaction (cashier)</td>
+<td>under 20 seconds for a 5-item basket</td>
+</tr>
+<tr>
+<td>Monthly active tenants retained after 90 days</td>
+<td>80% or more</td>
+</tr>
+<tr>
+<td>Transactions processed without data loss during outages</td>
+<td>100% (offline queue)</td>
+</tr>
+<tr>
+<td>Uptime of checkout service</td>
+<td>99.9% or more</td>
+</tr>
+<tr>
+<td>Tenant data leakage incidents</td>
+<td>zero (any incident is a P0)</td>
+</tr>
+<tr>
+<td>Net revenue retention</td>
+<td>110% or more</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2>4. Epic Overview</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Epic</th>
+<th>Purpose</th>
+<th>Release</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>EP-01</td>
+<td>Tenant Onboarding &amp; Lifecycle</td>
+<td>Create, configure, suspend and delete tenants</td>
+<td>MVP</td>
+</tr>
+<tr>
+<td>EP-02</td>
+<td>Identity, Access &amp; Roles</td>
+<td>Secure login and per-tenant role-based access</td>
+<td>MVP</td>
+</tr>
+<tr>
+<td>EP-03</td>
+<td>Store &amp; Catalog Management</td>
+<td>Stores, registers, products, prices, taxes</td>
+<td>MVP</td>
+</tr>
+<tr>
+<td>EP-04</td>
+<td>Point of Sale Checkout</td>
+<td>The fast cashier experience</td>
+<td>MVP</td>
+</tr>
+<tr>
+<td>EP-05</td>
+<td>Payments &amp; Cash Management</td>
+<td>Tender types, shifts, cash drawer reconciliation</td>
+<td>MVP</td>
+</tr>
+<tr>
+<td>EP-06</td>
+<td>Inventory Management</td>
+<td>Stock levels, movements, purchase orders</td>
+<td>R2</td>
+</tr>
+<tr>
+<td>EP-07</td>
+<td>Customers &amp; Loyalty</td>
+<td>Customer profiles, receipts, points</td>
+<td>R2</td>
+</tr>
+<tr>
+<td>EP-08</td>
+<td>Reporting &amp; Analytics</td>
+<td>Sales, tax, staff and profit reports</td>
+<td>MVP (basic), R2 (advanced)</td>
+</tr>
+<tr>
+<td>EP-09</td>
+<td>Offline &amp; Reliability</td>
+<td>Keep selling when the network fails</td>
+<td>MVP</td>
+</tr>
+<tr>
+<td>EP-10</td>
+<td>Integrations</td>
+<td>Payment gateways, mobile money, accounting, e-commerce, hardware</td>
+<td>R2 / R3</td>
+</tr>
+<tr>
+<td>EP-11</td>
+<td>Subscription &amp; Billing (SaaS)</td>
+<td>Charge tenants, plans, usage limits</td>
+<td>MVP</td>
+</tr>
+<tr>
+<td>EP-12</td>
+<td>Security, Compliance &amp; Audit</td>
+<td>Tenant isolation, audit trail, data protection</td>
+<td>MVP</td>
+</tr>
+<tr>
+<td>EP-13</td>
+<td>Platform Operations &amp; Support</td>
+<td>Internal admin console, monitoring, support tooling</td>
+<td>MVP (basic), R3</td>
+</tr>
+<tr>
+<td>EP-14</td>
+<td>Multi-Store &amp; Enterprise</td>
+<td>Head-office view, transfers between stores, franchise controls</td>
+<td>R3</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2>5. Epics and User Stories</h2>
+<p>Story points use a Fibonacci scale (1, 2, 3, 5, 8, 13). Priority: <strong>P0</strong> = must have for launch, <strong>P1</strong> = should have soon after, <strong>P2</strong> = nice to have.</p>
+<h3>EP-01: Tenant Onboarding &amp; Lifecycle</h3>
+<p><strong>Epic goal:</strong> a new business can sign up and be selling within 30 minutes, without help from us, and the platform keeps every tenant's data in its own boundary.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-101</td>
+<td>As a business owner, I want to sign up with my email and create a tenant so that I can start using the POS.</td>
+<td>Sign-up creates one tenant and one owner account. Email is verified before first login. Tenant gets a unique slug (e.g. <code>acme.pos.app</code>).</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-102</td>
+<td>As a business owner, I want a guided setup wizard (business name, currency, timezone, tax, first store, first register) so that I can start selling quickly.</td>
+<td>Wizard can be skipped and resumed. Each step saves progress. Finishing the wizard lands the user on a working POS screen.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-103</td>
+<td>As a platform admin, I want every tenant's data stored with a tenant key and isolated at the database level so that no business can see another's data.</td>
+<td>Every tenant-owned table has <code>tenant_id</code> and row-level security. Automated test proves a user of tenant A cannot read or write tenant B rows.</td>
+<td>P0</td>
+<td>13</td>
+</tr>
+<tr>
+<td>US-104</td>
+<td>As a business owner, I want to set my business profile (logo, address, receipt header, currency, locale) so that receipts look like my business.</td>
+<td>Settings apply to all new receipts. Currency cannot change after the first transaction without an admin override.</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>US-105</td>
+<td>As a platform admin, I want to suspend or reactivate a tenant so that I can enforce non-payment or policy breaches.</td>
+<td>Suspended tenants cannot log in or take sales. Data is retained. Reactivation restores full access within 1 minute.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-106</td>
+<td>As a business owner, I want to export all my data or close my account so that I am never locked in.</td>
+<td>Export produces CSV/JSON for all tenant entities. Account closure starts a 30-day recovery window before permanent deletion.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-107</td>
+<td>As a business owner, I want to use my own custom domain (e.g. <code>pos.mybusiness.com</code>) so that the system looks like my brand.</td>
+<td>Custom domain with automatic TLS. Domain ownership is verified via DNS record.</td>
+<td>P2</td>
+<td>5</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-02: Identity, Access &amp; Roles</h3>
+<p><strong>Epic goal:</strong> the right people can do the right things in each tenant, and staff can switch quickly at a shared till.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-201</td>
+<td>As a business owner, I want to invite staff by email with a role so that they can join my tenant.</td>
+<td>Invite expires in 7 days. Invitee sets their password on acceptance. A user can belong to several tenants with separate roles.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-202</td>
+<td>As a business owner, I want predefined roles (Owner, Manager, Cashier, Accountant, Read-only) so that access is easy to assign.</td>
+<td>Each role maps to a permission set. Permissions are checked on the server, not only hidden in the UI.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-203</td>
+<td>As a business owner, I want to create custom roles from a permission list so that I can fit my own structure.</td>
+<td>Custom role CRUD. Changing a role updates effective permissions immediately for its users.</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-204</td>
+<td>As a cashier, I want to log in to a shared till with a short PIN so that I can start selling in seconds.</td>
+<td>PIN is 4 to 6 digits, locked after 5 failed attempts for 5 minutes. PIN is tenant-scoped and hashed.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-205</td>
+<td>As a manager, I want to approve sensitive actions (refunds, voids, discounts above a limit) with my PIN so that cashiers cannot abuse them.</td>
+<td>Approval prompt appears at the point of action. Approval is logged with the approver's identity.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-206</td>
+<td>As a business owner, I want multi-factor authentication for owner and manager accounts so that accounts are hard to take over.</td>
+<td>TOTP support. Can be enforced per tenant.</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-207</td>
+<td>As a security officer, I want sessions to expire after inactivity and to be revocable so that lost devices are safe.</td>
+<td>Idle timeout is configurable per tenant (default 15 min for till terminals). Owner can revoke all sessions for a user.</td>
+<td>P1</td>
+<td>3</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-03: Store &amp; Catalog Management</h3>
+<p><strong>Epic goal:</strong> a business can model its locations, tills and products in a way that fits its industry.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-301</td>
+<td>As an owner, I want to create stores and registers (tills) so that sales are tied to the right location.</td>
+<td>A store has address, timezone and tax rule set. A register belongs to exactly one store. Each register has a device ID.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-302</td>
+<td>As a manager, I want to create products with name, SKU, barcode, price, cost and tax category so that I can sell them.</td>
+<td>Product saved with all fields. SKU and barcode are unique within the tenant. Validation errors are shown inline.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-303</td>
+<td>As a manager, I want product variants (size, colour) so that one product can have many sellable options.</td>
+<td>Variants share a parent product. Each variant has its own SKU, barcode and price.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-304</td>
+<td>As a manager, I want to import products from a CSV file so that I can move from my old system quickly.</td>
+<td>Import previews rows, reports errors per row, and supports update-by-SKU. Import of 10,000 rows completes in under 2 minutes.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-305</td>
+<td>As a manager, I want categories and modifiers (e.g. extra cheese, no sugar) so that restaurant and café menus work.</td>
+<td>Modifiers can have price adjustments and be required or optional. Modifiers can be attached to multiple products.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-306</td>
+<td>As a manager, I want different prices per store or price list (e.g. wholesale vs retail) so that one catalog serves many locations.</td>
+<td>Price lists assigned to stores or customer groups. Missing price falls back to the default list.</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-307</td>
+<td>As an owner, I want configurable tax rules (rates, inclusive or exclusive, exemptions) so that I comply with local tax law.</td>
+<td>Multiple tax rates per tenant. Receipts show tax breakdown. Tax-inclusive and exclusive prices both supported.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-04: Point of Sale Checkout</h3>
+<p><strong>Epic goal:</strong> a cashier can complete a sale quickly and correctly with minimal training.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-401</td>
+<td>As a cashier, I want to add items by scanning a barcode, tapping a tile or searching so that I can build a basket quickly.</td>
+<td>All three methods work. Barcode scan adds the item in under 300 ms on the till. Search matches name, SKU and barcode.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-402</td>
+<td>As a cashier, I want to change quantities, remove lines and see totals update live so that I can correct mistakes.</td>
+<td>Totals (subtotal, tax, discount, total) recalculate on every change. Removing a line is logged.</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>US-403</td>
+<td>As a cashier, I want to apply line and basket discounts (percent or amount) within my limit so that I can handle promotions.</td>
+<td>Discount above the role's limit requires manager approval (US-205). Discount is shown on the receipt.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-404</td>
+<td>As a cashier, I want to hold and recall a basket so that I can serve the next customer and come back.</td>
+<td>Held baskets are tied to the register and cashier. Held baskets are listed and can be resumed.</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>US-405</td>
+<td>As a cashier, I want to process a return or refund against the original receipt so that stock and money are corrected correctly.</td>
+<td>Refund links to original sale. Cannot refund more than sold. Refund needs approval if configured. Stock is returned to inventory when applicable.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-406</td>
+<td>As a cashier, I want to void a sale before it is paid so that I can cancel a mistaken basket.</td>
+<td>Void is logged with reason and user. Voided sales are never deleted, only marked.</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>US-407</td>
+<td>As a customer, I want a printed or emailed receipt so that I have proof of purchase.</td>
+<td>Supports thermal printers (ESC/POS), A4 PDF, email and SMS. Receipt content matches tenant template.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-408</td>
+<td>As a cashier, I want to split a bill between payment methods or between people so that customers can pay their way.</td>
+<td>Split by amount or by item. Total of tenders must equal the sale total.</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-409</td>
+<td>As a restaurant owner, I want to manage table orders and send them to the kitchen so that service runs smoothly.</td>
+<td>Tables with open orders, kitchen ticket printing or display, course firing.</td>
+<td>P1</td>
+<td>13</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-05: Payments &amp; Cash Management</h3>
+<p><strong>Epic goal:</strong> every tender is recorded, every drawer is reconciled, and cash cannot disappear unnoticed.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-501</td>
+<td>As a cashier, I want to take cash, card and manual tenders so that I can accept what customers have.</td>
+<td>Each tender is recorded with type, amount and reference. Change due is calculated for cash.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-502</td>
+<td>As an owner, I want card payments through a supported payment gateway so that card sales are settled to my bank.</td>
+<td>Integration with at least one gateway (e.g. Stripe or Adyen). Card-present terminal support via gateway SDK. Failed payments do not create sales.</td>
+<td>P0</td>
+<td>13</td>
+</tr>
+<tr>
+<td>US-503</td>
+<td>As a tenant in a mobile-money market, I want to accept mobile money payments so that my customers can pay from their phones.</td>
+<td>At least one mobile-money provider integrated. Payment status is confirmed by webhook and reconciled automatically.</td>
+<td>P1</td>
+<td>13</td>
+</tr>
+<tr>
+<td>US-504</td>
+<td>As a cashier, I want to open and close a shift with an opening float so that cash is counted at handover.</td>
+<td>Shift opens with float count. Close requires counted cash. Shift cannot close while a sale is in progress.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-505</td>
+<td>As a manager, I want a cash drawer reconciliation report showing expected vs counted cash so that discrepancies are visible.</td>
+<td>Report lists opening float, cash sales, refunds, paid-outs and expected cash. Variance above threshold is flagged.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-506</td>
+<td>As a manager, I want to record paid-outs and cash drops with a reason so that every movement of cash is traceable.</td>
+<td>Paid-out requires reason and approver. Entries appear in the drawer report.</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>US-507</td>
+<td>As an owner, I want tenders to be settled to my accounts daily with a settlement summary so that I can reconcile with my bank.</td>
+<td>Daily settlement report per gateway. Totals match gateway statements.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-06: Inventory Management</h3>
+<p><strong>Epic goal:</strong> stock levels are accurate across stores, and the business knows what to reorder.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-601</td>
+<td>As a manager, I want stock levels per store and variant that update on every sale and refund so that I know what is on the shelf.</td>
+<td>Stock decremented at sale, incremented at refund. Negative stock allowed only if the tenant enables it.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-602</td>
+<td>As a manager, I want manual stock adjustments with a reason so that counts and damage are recorded.</td>
+<td>Adjustment requires reason code. Full movement history is kept.</td>
+<td>P1</td>
+<td>3</td>
+</tr>
+<tr>
+<td>US-603</td>
+<td>As a manager, I want low-stock alerts with reorder points so that I never run out of best sellers.</td>
+<td>Alert when stock falls below reorder point. Alert shown in dashboard and sent by email.</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-604</td>
+<td>As a manager, I want to create purchase orders to suppliers and receive stock against them so that deliveries are tracked.</td>
+<td>PO lifecycle: draft, sent, partially received, received, closed. Receiving updates stock and cost.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-605</td>
+<td>As a manager, I want stock counts (full or cycle counts) with variance reports so that I can correct inventory.</td>
+<td>Count sheet can be printed or entered on a tablet. Variance report shows value impact.</td>
+<td>P2</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-606</td>
+<td>As an owner, I want stock transfers between stores so that I can rebalance inventory.</td>
+<td>Transfer has dispatch and receive steps. In-transit stock is visible and not sellable.</td>
+<td>P2</td>
+<td>8</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-07: Customers &amp; Loyalty</h3>
+<p><strong>Epic goal:</strong> repeat customers are recognised, rewarded and contactable, within privacy rules.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-701</td>
+<td>As a cashier, I want to find or create a customer by phone or email during checkout so that I can attach the sale to them.</td>
+<td>Search by phone, email or name. Quick-create requires only name and one contact. Duplicate detection warns before creating.</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-702</td>
+<td>As a manager, I want a customer purchase history view so that I can answer questions and handle returns.</td>
+<td>Lists last sales, totals and average basket. Respects role permissions.</td>
+<td>P1</td>
+<td>3</td>
+</tr>
+<tr>
+<td>US-703</td>
+<td>As a business owner, I want a points-based loyalty programme so that customers return.</td>
+<td>Points earned per currency unit, redeemable as discount. Earn and redeem rules configurable per tenant.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-704</td>
+<td>As a customer, I want to consent to marketing and be able to withdraw that consent so that the business respects my choice.</td>
+<td>Consent captured at sign-up and stored with timestamp. Withdrawal honoured in all outbound messaging.</td>
+<td>P1</td>
+<td>3</td>
+</tr>
+<tr>
+<td>US-705</td>
+<td>As a business owner, I want to send SMS or email campaigns to segments of customers so that I can drive repeat sales.</td>
+<td>Segment builder by visit date and spend. Sends only to consenting customers. Delivery stats recorded.</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-08: Reporting &amp; Analytics</h3>
+<p><strong>Epic goal:</strong> owners and managers see what is selling, what is profitable and where money is going, without exporting to a spreadsheet.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-801</td>
+<td>As an owner, I want a live dashboard of today's sales, transactions and average basket so that I know how the day is going.</td>
+<td>Updates within 60 seconds. Filter by store. Data is tenant-scoped.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-802</td>
+<td>As a manager, I want a sales report by product, category, staff and time period so that I can see what drives revenue.</td>
+<td>Filters for date range, store and register. Exports to CSV and PDF.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-803</td>
+<td>As an accountant, I want a tax report by rate and period so that I can file returns.</td>
+<td>Totals per tax rate, taxable and tax amounts. Matches sum of receipts exactly.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-804</td>
+<td>As an owner, I want gross profit reports using cost prices so that I know my real margins.</td>
+<td>Margin per product and category. Cost changes do not restate past periods.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-805</td>
+<td>As an owner, I want scheduled report emails so that I get the numbers without logging in.</td>
+<td>Schedule by daily, weekly or monthly. PDF or CSV attachment. Unsubscribe link.</td>
+<td>P2</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-806</td>
+<td>As an owner, I want a cross-store comparison and forecast so that I can plan staffing and stock.</td>
+<td>Compares stores on same metrics. Basic forecast from previous periods.</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-09: Offline &amp; Reliability</h3>
+<p><strong>Epic goal:</strong> a till in a shop with unstable internet keeps selling and never loses a transaction.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-901</td>
+<td>As a cashier, I want to keep selling when the internet drops so that trade does not stop.</td>
+<td>Till works offline for sales, refunds and tender capture using local storage. Status bar shows offline mode.</td>
+<td>P0</td>
+<td>13</td>
+</tr>
+<tr>
+<td>US-902</td>
+<td>As a manager, I want offline transactions to sync automatically when connectivity returns so that the back office stays accurate.</td>
+<td>Sync queue with retries and exponential backoff. Idempotent sync: no duplicate sales. Conflict rules documented and tested.</td>
+<td>P0</td>
+<td>13</td>
+</tr>
+<tr>
+<td>US-903</td>
+<td>As a cashier, I want offline card payments to be handled safely so that no card sale is lost.</td>
+<td>Offline card sales are stored as pending and only captured when the gateway is reachable, or limited by tenant policy.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-904</td>
+<td>As an owner, I want a status page and alerts when a register has not synced for a set time so that I can act quickly.</td>
+<td>Register heartbeat. Alert after configurable silence (default 30 minutes).</td>
+<td>P1</td>
+<td>3</td>
+</tr>
+<tr>
+<td>US-905</td>
+<td>As a platform admin, I want the checkout service to be deployed with zero downtime so that tenants never notice releases.</td>
+<td>Blue-green or rolling deployments. Health checks gate traffic.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-10: Integrations</h3>
+<p><strong>Epic goal:</strong> the POS fits into the wider toolset a business already uses, through a stable public API.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-1001</td>
+<td>As a developer at a tenant, I want a documented REST API with API keys scoped to one tenant so that I can build on top of the POS.</td>
+<td>OpenAPI spec published. Keys can be scoped by permission and revoked. Rate limits per key.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-1002</td>
+<td>As an owner, I want webhooks for sales, refunds and stock changes so that other systems stay in sync.</td>
+<td>Subscriptions per event type. Signed payloads. Retries with back-off and a delivery log.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-1003</td>
+<td>As an owner, I want exports to my accounting software (e.g. QuickBooks, Xero) so that bookkeeping is automatic.</td>
+<td>Daily journal export mapped to chart of accounts. Idempotent posting.</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+<tr>
+<td>US-1004</td>
+<td>As a retailer, I want to sync products and stock with my online store so that online and in-store stock match.</td>
+<td>Two-way sync with at least one e-commerce platform (e.g. Shopify, WooCommerce). Conflict rule: POS wins on stock.</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+<tr>
+<td>US-1005</td>
+<td>As a cashier, I want receipt printers, barcode scanners, cash drawers and customer displays to work without manual setup so that hardware is plug and play.</td>
+<td>Supported hardware list. Drivers via a local helper app. Test print button.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-11: Subscription &amp; Billing (SaaS)</h3>
+<p><strong>Epic goal:</strong> we charge tenants reliably, and tenants can see and manage their plan.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-1101</td>
+<td>As a platform admin, I want to define plans (e.g. Starter, Growth, Enterprise) with limits on stores, registers and users so that pricing is clear.</td>
+<td>Plan entity with feature flags and limits. Limits enforced at the API.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-1102</td>
+<td>As a business owner, I want to subscribe and pay by card or local payment method so that my account is active.</td>
+<td>Hosted checkout for subscription. Invoice generated per billing cycle.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-1103</td>
+<td>As a business owner, I want a 14-day free trial without a card so that I can evaluate the product.</td>
+<td>Trial starts at sign-up. Reminder emails at day 7, 12 and 14. Data kept for 30 days after trial ends.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-1104</td>
+<td>As a business owner, I want to upgrade, downgrade or cancel my plan with prorated billing so that I only pay for what I use.</td>
+<td>Proration calculated correctly. Downgrade blocked if usage exceeds new limits, with clear message.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-1105</td>
+<td>As a platform admin, I want dunning (failed-payment retries and reminders) so that revenue is recovered.</td>
+<td>Retry schedule configurable. Tenant suspended after final failure (links to US-105).</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-1106</td>
+<td>As a platform admin, I want MRR, churn and trial-conversion metrics so that I can run the business.</td>
+<td>Metrics dashboard updated daily. Data reconciles with payment provider.</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-12: Security, Compliance &amp; Audit</h3>
+<p><strong>Epic goal:</strong> the platform is trustworthy enough for businesses to store their sales and customer data with us.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-1201</td>
+<td>As a tenant owner, I want a complete audit log of who changed what and when so that I can investigate issues.</td>
+<td>Logs for price changes, refunds, voids, discounts, role changes, settings changes. Immutable and searchable.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-1202</td>
+<td>As a platform admin, I want all data encrypted in transit and at rest so that data is protected.</td>
+<td>TLS 1.2+ everywhere. Encryption at rest for database and backups. Secrets in a managed vault.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-1203</td>
+<td>As a business owner, I want backups with point-in-time recovery so that accidental deletes can be undone.</td>
+<td>Point-in-time recovery of at least 7 days. Restore tested quarterly.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-1204</td>
+<td>As a compliance officer, I want PCI DSS scope kept minimal by using hosted payment fields so that we do not store card data.</td>
+<td>No card numbers stored or logged. Only tokens are stored. Annual SAQ A completed.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-1205</td>
+<td>As a data subject, I want to request access or deletion of my personal data so that privacy laws are respected.</td>
+<td>Request workflow for tenant admins. Deletion removes or anonymises customer data across systems within 30 days.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-1206</td>
+<td>As a platform admin, I want automated security testing and dependency scanning in the pipeline so that vulnerabilities are caught before release.</td>
+<td>SAST, dependency scan and secret scan run on every merge. Build fails on high-severity findings.</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-13: Platform Operations &amp; Support</h3>
+<p><strong>Epic goal:</strong> our small team can support many tenants without losing track of any of them.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-1301</td>
+<td>As a support agent, I want an internal console to search tenants and see their status, plan and recent errors so that I can help quickly.</td>
+<td>Search by name, domain, email. Shows plan, status, last login, last sync. Read-only by default.</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-1302</td>
+<td>As a support agent, I want to impersonate a tenant user with a logged and time-limited session so that I can reproduce problems.</td>
+<td>Impersonation needs a reason. Tenant owner is notified. Session expires automatically. Every action is audited.</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-1303</td>
+<td>As an engineer, I want per-tenant metrics and error tracking so that I can spot issues before tenants report them.</td>
+<td>Errors tagged with tenant ID. Dashboards for latency, error rate and sync backlog per tenant.</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-1304</td>
+<td>As a platform admin, I want feature flags per tenant so that we can roll out features gradually.</td>
+<td>Flags can be set per tenant or per plan. Changes take effect without redeploy.</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>US-1305</td>
+<td>As a platform admin, I want in-app help and a knowledge base so that tenants can self-serve.</td>
+<td>Help centre searchable from within the app. Context links on key screens.</td>
+<td>P2</td>
+<td>5</td>
+</tr>
+</tbody>
+</table></div>
+<h3>EP-14: Multi-Store &amp; Enterprise</h3>
+<p><strong>Epic goal:</strong> chains and franchises can run many locations with central control and local freedom.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>User story</th>
+<th>Acceptance criteria</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>US-1401</td>
+<td>As a chain owner, I want a head-office view across all stores so that I can compare performance in real time.</td>
+<td>Store switcher and consolidated view. Permissions limit what each manager sees.</td>
+<td>P2</td>
+<td>8</td>
+</tr>
+<tr>
+<td>US-1402</td>
+<td>As a franchise owner, I want central control of price and menu with local overrides so that brand consistency is maintained.</td>
+<td>Global catalog with per-store overrides. Overrides are visible and auditable.</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+<tr>
+<td>US-1403</td>
+<td>As an enterprise customer, I want SSO (SAML or OIDC) with my identity provider so that staff access is centrally managed.</td>
+<td>SSO login with JIT provisioning. Role mapping from IdP groups.</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+<tr>
+<td>US-1404</td>
+<td>As an enterprise customer, I want a dedicated data region for my tenant so that data residency rules are met.</td>
+<td>Tenant can be pinned to a region at creation. Backups stay in region.</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2>6. Product Backlog (Ranked)</h2>
+<p>This is the single ordered list the team pulls from. Items at the top are built first. Rank changes only through the product owner.</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Rank</th>
+<th>ID</th>
+<th>Item</th>
+<th>Epic</th>
+<th>Priority</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>US-103</td>
+<td>Tenant data isolation (RLS + tests)</td>
+<td>EP-01</td>
+<td>P0</td>
+<td>13</td>
+</tr>
+<tr>
+<td>2</td>
+<td>US-101</td>
+<td>Tenant sign-up with email verification</td>
+<td>EP-01</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>3</td>
+<td>US-202</td>
+<td>Predefined roles with server-side permissions</td>
+<td>EP-02</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>4</td>
+<td>US-201</td>
+<td>Staff invitations</td>
+<td>EP-02</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>5</td>
+<td>US-102</td>
+<td>Guided setup wizard</td>
+<td>EP-01</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>6</td>
+<td>US-104</td>
+<td>Business profile and receipt settings</td>
+<td>EP-01</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>7</td>
+<td>US-301</td>
+<td>Stores and registers</td>
+<td>EP-03</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>8</td>
+<td>US-302</td>
+<td>Products with SKU and barcode</td>
+<td>EP-03</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>9</td>
+<td>US-303</td>
+<td>Product variants</td>
+<td>EP-03</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>10</td>
+<td>US-307</td>
+<td>Tax rules</td>
+<td>EP-03</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>11</td>
+<td>US-304</td>
+<td>CSV product import</td>
+<td>EP-03</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>12</td>
+<td>US-204</td>
+<td>PIN login at shared till</td>
+<td>EP-02</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>13</td>
+<td>US-401</td>
+<td>Add items by scan, tile or search</td>
+<td>EP-04</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>14</td>
+<td>US-402</td>
+<td>Live basket totals</td>
+<td>EP-04</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>15</td>
+<td>US-501</td>
+<td>Cash, card and manual tenders</td>
+<td>EP-05</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>16</td>
+<td>US-502</td>
+<td>Card payments via gateway</td>
+<td>EP-05</td>
+<td>P0</td>
+<td>13</td>
+</tr>
+<tr>
+<td>17</td>
+<td>US-504</td>
+<td>Shift open and close</td>
+<td>EP-05</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>18</td>
+<td>US-403</td>
+<td>Discounts with approval limits</td>
+<td>EP-04</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>19</td>
+<td>US-205</td>
+<td>Manager PIN approvals</td>
+<td>EP-02</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>20</td>
+<td>US-406</td>
+<td>Void sale</td>
+<td>EP-04</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>21</td>
+<td>US-405</td>
+<td>Refunds against original receipt</td>
+<td>EP-04</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>22</td>
+<td>US-407</td>
+<td>Receipts (thermal, PDF, email/SMS)</td>
+<td>EP-04</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>23</td>
+<td>US-404</td>
+<td>Hold and recall basket</td>
+<td>EP-04</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>24</td>
+<td>US-506</td>
+<td>Paid-outs and cash drops</td>
+<td>EP-05</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>25</td>
+<td>US-505</td>
+<td>Cash drawer reconciliation</td>
+<td>EP-05</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>26</td>
+<td>US-1005</td>
+<td>Hardware plug and play</td>
+<td>EP-10</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>27</td>
+<td>US-901</td>
+<td>Offline selling</td>
+<td>EP-09</td>
+<td>P0</td>
+<td>13</td>
+</tr>
+<tr>
+<td>28</td>
+<td>US-902</td>
+<td>Offline sync with idempotency</td>
+<td>EP-09</td>
+<td>P0</td>
+<td>13</td>
+</tr>
+<tr>
+<td>29</td>
+<td>US-905</td>
+<td>Zero-downtime deployments</td>
+<td>EP-09</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>30</td>
+<td>US-801</td>
+<td>Live sales dashboard</td>
+<td>EP-08</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>31</td>
+<td>US-802</td>
+<td>Sales reports with export</td>
+<td>EP-08</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>32</td>
+<td>US-803</td>
+<td>Tax report</td>
+<td>EP-08</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>33</td>
+<td>US-1101</td>
+<td>Plans and limits</td>
+<td>EP-11</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>34</td>
+<td>US-1102</td>
+<td>Subscription checkout</td>
+<td>EP-11</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>35</td>
+<td>US-1103</td>
+<td>14-day free trial</td>
+<td>EP-11</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>36</td>
+<td>US-1201</td>
+<td>Audit log</td>
+<td>EP-12</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>37</td>
+<td>US-1202</td>
+<td>Encryption in transit and at rest</td>
+<td>EP-12</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>38</td>
+<td>US-1203</td>
+<td>Backups and point-in-time recovery</td>
+<td>EP-12</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>39</td>
+<td>US-1204</td>
+<td>PCI scope minimisation</td>
+<td>EP-12</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>40</td>
+<td>US-1206</td>
+<td>Security scanning in pipeline</td>
+<td>EP-12</td>
+<td>P0</td>
+<td>3</td>
+</tr>
+<tr>
+<td>41</td>
+<td>US-105</td>
+<td>Suspend and reactivate tenant</td>
+<td>EP-01</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>42</td>
+<td>US-1301</td>
+<td>Internal tenant console</td>
+<td>EP-13</td>
+<td>P0</td>
+<td>8</td>
+</tr>
+<tr>
+<td>43</td>
+<td>US-1303</td>
+<td>Per-tenant metrics and errors</td>
+<td>EP-13</td>
+<td>P0</td>
+<td>5</td>
+</tr>
+<tr>
+<td>44</td>
+<td>US-206</td>
+<td>Owner and manager MFA</td>
+<td>EP-02</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>45</td>
+<td>US-207</td>
+<td>Session timeout and revocation</td>
+<td>EP-02</td>
+<td>P1</td>
+<td>3</td>
+</tr>
+<tr>
+<td>46</td>
+<td>US-203</td>
+<td>Custom roles</td>
+<td>EP-02</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>47</td>
+<td>US-601</td>
+<td>Stock per store and variant</td>
+<td>EP-06</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>48</td>
+<td>US-602</td>
+<td>Stock adjustments</td>
+<td>EP-06</td>
+<td>P1</td>
+<td>3</td>
+</tr>
+<tr>
+<td>49</td>
+<td>US-603</td>
+<td>Low-stock alerts</td>
+<td>EP-06</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>50</td>
+<td>US-604</td>
+<td>Purchase orders and receiving</td>
+<td>EP-06</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>51</td>
+<td>US-306</td>
+<td>Price lists</td>
+<td>EP-03</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>52</td>
+<td>US-305</td>
+<td>Modifiers</td>
+<td>EP-03</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>53</td>
+<td>US-408</td>
+<td>Split bills</td>
+<td>EP-04</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>54</td>
+<td>US-409</td>
+<td>Restaurant table orders</td>
+<td>EP-04</td>
+<td>P1</td>
+<td>13</td>
+</tr>
+<tr>
+<td>55</td>
+<td>US-503</td>
+<td>Mobile money payments</td>
+<td>EP-05</td>
+<td>P1</td>
+<td>13</td>
+</tr>
+<tr>
+<td>56</td>
+<td>US-507</td>
+<td>Daily settlement reports</td>
+<td>EP-05</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>57</td>
+<td>US-804</td>
+<td>Gross profit reports</td>
+<td>EP-08</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>58</td>
+<td>US-701</td>
+<td>Customer lookup at checkout</td>
+<td>EP-07</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>59</td>
+<td>US-702</td>
+<td>Customer history</td>
+<td>EP-07</td>
+<td>P1</td>
+<td>3</td>
+</tr>
+<tr>
+<td>60</td>
+<td>US-703</td>
+<td>Loyalty points</td>
+<td>EP-07</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>61</td>
+<td>US-704</td>
+<td>Marketing consent</td>
+<td>EP-07</td>
+<td>P1</td>
+<td>3</td>
+</tr>
+<tr>
+<td>62</td>
+<td>US-903</td>
+<td>Offline card handling</td>
+<td>EP-09</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>63</td>
+<td>US-904</td>
+<td>Register silence alerts</td>
+<td>EP-09</td>
+<td>P1</td>
+<td>3</td>
+</tr>
+<tr>
+<td>64</td>
+<td>US-1001</td>
+<td>Public REST API and API keys</td>
+<td>EP-10</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>65</td>
+<td>US-1002</td>
+<td>Webhooks</td>
+<td>EP-10</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>66</td>
+<td>US-1104</td>
+<td>Upgrade, downgrade, proration</td>
+<td>EP-11</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>67</td>
+<td>US-1105</td>
+<td>Dunning</td>
+<td>EP-11</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>68</td>
+<td>US-1106</td>
+<td>SaaS metrics</td>
+<td>EP-11</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>69</td>
+<td>US-1205</td>
+<td>Personal data requests</td>
+<td>EP-12</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>70</td>
+<td>US-1302</td>
+<td>Audited tenant impersonation</td>
+<td>EP-13</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>71</td>
+<td>US-1304</td>
+<td>Feature flags</td>
+<td>EP-13</td>
+<td>P1</td>
+<td>5</td>
+</tr>
+<tr>
+<td>72</td>
+<td>US-106</td>
+<td>Data export and account closure</td>
+<td>EP-01</td>
+<td>P1</td>
+<td>8</td>
+</tr>
+<tr>
+<td>73</td>
+<td>US-805</td>
+<td>Scheduled reports</td>
+<td>EP-08</td>
+<td>P2</td>
+<td>5</td>
+</tr>
+<tr>
+<td>74</td>
+<td>US-605</td>
+<td>Stock counts</td>
+<td>EP-06</td>
+<td>P2</td>
+<td>8</td>
+</tr>
+<tr>
+<td>75</td>
+<td>US-606</td>
+<td>Stock transfers</td>
+<td>EP-06</td>
+<td>P2</td>
+<td>8</td>
+</tr>
+<tr>
+<td>76</td>
+<td>US-705</td>
+<td>Marketing campaigns</td>
+<td>EP-07</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+<tr>
+<td>77</td>
+<td>US-806</td>
+<td>Cross-store analytics and forecast</td>
+<td>EP-08</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+<tr>
+<td>78</td>
+<td>US-1003</td>
+<td>Accounting export</td>
+<td>EP-10</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+<tr>
+<td>79</td>
+<td>US-1004</td>
+<td>E-commerce sync</td>
+<td>EP-10</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+<tr>
+<td>80</td>
+<td>US-107</td>
+<td>Custom domains</td>
+<td>EP-01</td>
+<td>P2</td>
+<td>5</td>
+</tr>
+<tr>
+<td>81</td>
+<td>US-1305</td>
+<td>In-app help centre</td>
+<td>EP-13</td>
+<td>P2</td>
+<td>5</td>
+</tr>
+<tr>
+<td>82</td>
+<td>US-1401</td>
+<td>Head-office view</td>
+<td>EP-14</td>
+<td>P2</td>
+<td>8</td>
+</tr>
+<tr>
+<td>83</td>
+<td>US-1402</td>
+<td>Franchise catalog overrides</td>
+<td>EP-14</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+<tr>
+<td>84</td>
+<td>US-1403</td>
+<td>SSO for enterprise</td>
+<td>EP-14</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+<tr>
+<td>85</td>
+<td>US-1404</td>
+<td>Regional data residency</td>
+<td>EP-14</td>
+<td>P2</td>
+<td>13</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Technical enablers</strong> (not user-facing, but required; tracked as backlog items so they are not forgotten):</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Enabler</th>
+<th>Why it matters</th>
+<th>Points</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TE-01</td>
+<td>Spike: tenant isolation strategy (shared schema + RLS vs schema-per-tenant vs database-per-tenant)</td>
+<td>Decision drives cost, migrations and enterprise sales. Make it a recorded decision (ADR) before US-103.</td>
+<td>3</td>
+</tr>
+<tr>
+<td>TE-02</td>
+<td>Event-based sales ledger (append-only)</td>
+<td>Guarantees audit, offline sync and reporting all read the same truth.</td>
+<td>8</td>
+</tr>
+<tr>
+<td>TE-03</td>
+<td>Idempotency keys on all write APIs</td>
+<td>Prevents duplicate sales on retries and offline sync.</td>
+<td>5</td>
+</tr>
+<tr>
+<td>TE-04</td>
+<td>Tenant-aware caching and rate limiting</td>
+<td>Stops one busy tenant from slowing others (noisy neighbour).</td>
+<td>5</td>
+</tr>
+<tr>
+<td>TE-05</td>
+<td>Automated load test of checkout at 10x expected peak</td>
+<td>Confirms the 20-second checkout target holds under load.</td>
+<td>5</td>
+</tr>
+<tr>
+<td>TE-06</td>
+<td>Local-first data model for the till app</td>
+<td>Required by US-901 and US-902.</td>
+<td>8</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2>7. Release Plan</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Release</th>
+<th>Goal</th>
+<th>Includes</th>
+<th>Exit criteria</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>MVP (Alpha)</strong></td>
+<td>One real tenant selling in production with internal support</td>
+<td>All P0 items in the ranked list (ranks 1 to 43)</td>
+<td>3 pilot businesses for 30 days with zero data loss and zero tenant isolation incidents</td>
+</tr>
+<tr>
+<td><strong>R1 (Beta, public)</strong></td>
+<td>Open sign-up with self-serve onboarding</td>
+<td>P1 items for auth, inventory basics, loyalty, API</td>
+<td>Trial-to-paid conversion measured; checkout target met under load test</td>
+</tr>
+<tr>
+<td><strong>R2 (Growth)</strong></td>
+<td>Verticals and integrations</td>
+<td>Restaurant tables, mobile money, accounting export, e-commerce sync, advanced reports</td>
+<td>Two vertical packs live (retail and food service)</td>
+</tr>
+<tr>
+<td><strong>R3 (Enterprise)</strong></td>
+<td>Chains and franchises</td>
+<td>EP-14, SSO, data residency, advanced forecasting</td>
+<td>First enterprise contract signed</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2>8. Definition of Ready and Definition of Done</h2>
+<p><strong>Definition of Ready</strong> (a story can be pulled into a sprint only when):</p>
+<ul>
+<li>It has a user story statement and at least three acceptance criteria.</li>
+<li>Its tenant impact is stated (which tenants see it, what isolation rules apply).</li>
+<li>Its dependencies are resolved or named.</li>
+<li>Design for the affected screens is agreed (including the cashier flow for till screens).</li>
+<li>It is estimated.</li>
+</ul>
+<p><strong>Definition of Done</strong> (a story is done only when):</p>
+<ul>
+<li>Code is reviewed by one other engineer.</li>
+<li>Automated tests cover the acceptance criteria, including a cross-tenant test for any tenant-owned data.</li>
+<li>Permissions are enforced on the server and covered by tests.</li>
+<li>Audit events are emitted for any money, stock or permission change.</li>
+<li>Works offline if it is a till feature (or the offline gap is explicitly accepted).</li>
+<li>Metrics and logs include the tenant ID.</li>
+<li>Documentation or help text is updated.</li>
+<li>Passes the security scan with no high-severity findings.</li>
+</ul>
+<hr />
+<h2>9. Assumptions and Open Questions</h2>
+<p>These need answers before the related stories are started.</p>
+<ol>
+<li><strong>Target markets and currencies.</strong> Which countries launch first? This decides tax rules, payment providers and mobile-money integrations (US-503). <em>Assumption: one launch market, multi-currency support built in from day one.</em></li>
+<li><strong>Hardware.</strong> Which receipt printers, scanners and tills are supported at launch? <em>Assumption: browser-based POS on tablets or PCs, plus ESC/POS printers and USB barcode scanners.</em></li>
+<li><strong>Payment provider.</strong> Which card gateway and which mobile-money provider? This affects US-502 and US-503 scope and cost.</li>
+<li><strong>Offline card policy.</strong> Should offline card sales be allowed at all, and up to what amount? (US-903)</li>
+<li><strong>Pricing.</strong> Per tenant, per register, per transaction, or a mix? This shapes US-1101.</li>
+<li><strong>Verticals.</strong> Is the MVP generic retail, or does it target one vertical first (e.g. restaurants or pharmacies)? A vertical-first MVP is usually faster to sell.</li>
+<li><strong>Compliance.</strong> Which data protection laws apply to our tenants' customers (e.g. GDPR, local data protection acts)? This affects US-704 and US-1205.</li>
+<li><strong>Team size and sprint length.</strong> The velocity numbers in this document assume a team that completes about 40 to 50 story points per two-week sprint. Replace with measured velocity after two sprints.</li>
+</ol>
+<hr />
+<h2>10. Suggested First Sprints</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>Sprint</th>
+<th>Focus</th>
+<th>Stories</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Sprint 0 (1 week)</td>
+<td>Decisions and foundations</td>
+<td>TE-01, TE-06 spike, CI pipeline (US-1206), local dev environment</td>
+</tr>
+<tr>
+<td>Sprint 1</td>
+<td>Tenant and identity foundation</td>
+<td>US-103, US-101, US-201, US-202</td>
+</tr>
+<tr>
+<td>Sprint 2</td>
+<td>Onboarding and catalog</td>
+<td>US-102, US-104, US-301, US-302</td>
+</tr>
+<tr>
+<td>Sprint 3</td>
+<td>Catalog depth and PIN login</td>
+<td>US-303, US-307, US-304, US-204</td>
+</tr>
+<tr>
+<td>Sprint 4</td>
+<td>First sale end to end</td>
+<td>US-401, US-402, US-501, US-407</td>
+</tr>
+<tr>
+<td>Sprint 5</td>
+<td>Payments and shifts</td>
+<td>US-502, US-504, US-505, US-506</td>
+</tr>
+<tr>
+<td>Sprint 6</td>
+<td>Returns and approvals</td>
+<td>US-403, US-205, US-405, US-406, US-404</td>
+</tr>
+<tr>
+<td>Sprint 7</td>
+<td>Offline mode (first slice)</td>
+<td>US-901, TE-03</td>
+</tr>
+<tr>
+<td>Sprint 8</td>
+<td>Offline sync and hardware</td>
+<td>US-902, US-1005</td>
+</tr>
+<tr>
+<td>Sprint 9</td>
+<td>Reporting and billing</td>
+<td>US-801, US-802, US-803, US-1101, US-1102, US-1103</td>
+</tr>
+<tr>
+<td>Sprint 10</td>
+<td>Hardening for pilot</td>
+<td>US-1201, US-1202, US-1203, US-1204, US-1301, US-1303, US-105, TE-05</td>
+</tr>
+</tbody>
+</table></div>
+<p>Pilot launch follows Sprint 10 once the MVP exit criteria in section 7 are met.</p>
+
+</main>
+</body>
+</html>
