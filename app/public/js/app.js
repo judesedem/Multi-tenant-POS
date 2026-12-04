@@ -19,6 +19,8 @@ const ROUTES = {
   staff: { load: () => import('./views/staff.js'), label: 'Staff', perm: 'staff.manage' },
   settings: { load: () => import('./views/settings.js'), label: 'Settings', perm: null },
   platform: { load: () => import('./views/platform.js'), label: 'Platform', platform: true },
+  // My account: two-factor sign-in and sessions. Reached from the name in the top bar.
+  account: { load: () => import('./views/account.js'), both: true },
 };
 
 let currentView = null;
@@ -47,6 +49,8 @@ export async function signIn(token) {
 }
 
 export function signOut() {
+  // End the session on the server too (best effort: the device may be offline).
+  if (state.token) api('/auth/logout', { method: 'POST' }).catch(() => {});
   setToken(null);
   state.me = null;
   go('login');
@@ -72,7 +76,9 @@ async function route() {
   }
   if (state.me && (!def || (def.public && !def.anyone))) return go(defaultRoute());
   if (state.me && def.platform && !state.me.is_platform_admin) return go(defaultRoute());
-  if (state.me?.scope === 'platform' && !def.platform && !def.anyone) return go('platform');
+  if (state.me?.scope === 'platform' && !def.platform && !def.anyone && !def.both) return go('platform');
+  // US-206: the business requires two-factor sign-in and this person has not set it up.
+  if (state.me?.mfa_setup_required && name !== 'account' && !def.public) return go('account');
   if (def.perm && !can(def.perm)) return go(defaultRoute());
 
   currentView?.destroy?.();
@@ -100,7 +106,7 @@ function renderShell(root, active) {
   const me = state.me;
   const platform = me.scope === 'platform';
   const links = Object.entries(ROUTES)
-    .filter(([, r]) => !r.public)
+    .filter(([, r]) => !r.public && r.label)
     .filter(([, r]) => (r.platform ? me.is_platform_admin : !platform && (!r.perm || can(r.perm))))
     .map(([k, r]) => `<a href="#/${k}" class="${k === active ? 'active' : ''}">${r.label}</a>`).join('');
   const reg = currentRegister();
@@ -122,7 +128,7 @@ function renderShell(root, active) {
           <div class="right">
             <span class="net ${state.online ? 'online' : 'offline'}" data-net></span>
             ${!platform && reg ? `<span class="badge" title="This device">${esc(reg.name)}</span>` : ''}
-            <div class="who"><b>${esc(me.user.name)}</b><span>${platform ? 'platform admin' : esc(me.user.role)}</span></div>
+            <a class="who" href="#/account" title="My account: two-factor sign-in and devices"><b>${esc(me.user.name)}</b><span>${platform ? 'platform admin' : esc(me.user.role)}</span></a>
             ${!platform ? '<button class="btn sm" data-switch title="Switch user with a PIN">Switch user</button>' : ''}
             <button class="btn sm ghost" data-signout>Sign out</button>
           </div>
@@ -159,6 +165,55 @@ async function switchUser() {
   }
 }
 
+// ---------------------------------------------------------------- idle lock (US-207)
+
+let lockOpen = false;
+/** Covers the screen until someone enters a staff PIN (or signs in again). */
+async function lock() {
+  if (lockOpen || !state.token || !state.me || state.me.scope !== 'tenant') return;
+  lockOpen = true;
+  document.body.classList.add('locked');
+  try {
+    for (;;) {
+      const pin = await pinPad('Locked after inactivity', 'Enter a staff PIN to continue, or close this to sign in with a password');
+      if (!pin) { signOut(); return; }
+      try {
+        const { token } = await api('/auth/pin', { method: 'POST', body: { pin } });
+        setToken(token);
+        await loadMe();
+        toast(`Unlocked by ${state.me.user.name}`, 'ok');
+        route();
+        return;
+      } catch (err) {
+        errorToast(err);
+        if (err.status === 401 && err.data?.session_ended) { signOut(); return; }
+      }
+    }
+  } finally {
+    lockOpen = false;
+    document.body.classList.remove('locked');
+  }
+}
+
+// Lock this screen when nobody has touched it for the business's idle time,
+// and tell the server about activity so it does not lock a busy device.
+let lastActivity = Date.now();
+let lastBeat = Date.now();
+for (const ev of ['pointerdown', 'keydown', 'touchstart']) {
+  window.addEventListener(ev, () => { lastActivity = Date.now(); }, { passive: true });
+}
+setInterval(() => {
+  const minutes = state.me?.tenant?.idle_lock_minutes;
+  if (!minutes || !state.online || lockOpen) return;
+  if (Date.now() - lastActivity > minutes * 60_000) { lock(); return; }
+  if (lastActivity > lastBeat && Date.now() - lastBeat > 60_000) {
+    lastBeat = Date.now();
+    api('/auth/me').catch(() => {});
+  }
+}, 15_000);
+
+window.addEventListener('pos:locked', lock);
+window.addEventListener('pos:mfa-setup', () => { if (!location.hash.startsWith('#/account')) loadMe().then(() => go('account')).catch(() => {}); });
 window.addEventListener('hashchange', route);
 window.addEventListener('pos:signed-out', () => { state.me = null; go('login'); toast('Please sign in again'); });
 window.addEventListener('pos:network', updateNet);

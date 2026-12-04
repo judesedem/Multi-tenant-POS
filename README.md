@@ -35,6 +35,7 @@ Every staff password is `password123`.
 | `bella-salon`: Bella Hair Studio | Salon, USD, **suspended** for non-payment | `bella@bella-salon.test`: sign-in is refused |
 
 - `efua@books-and-tax.test` is an accountant at both Kofi's and Ama's, so she is asked to choose a business when she signs in.
+- Click your name in the top bar for **My account**: turn on two-factor sign-in (any authenticator app works) and see where you're signed in. Demo accounts start without it.
 - `admin@tillcloud.test` / `admin12345` opens the platform console, where tenants can be suspended and reactivated.
 - Till PINs (use **Switch user** and the manager-approval prompts): owner `1111`, manager `2222`, cashier `3333`.
 
@@ -47,6 +48,8 @@ Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yes
 | Self-serve sign-up wizard (resumable) with email confirmation before first login, business profile, 14-day trial, password reset by email | US-101, 102, 104, 1103 |
 | Tenant isolation with PostgreSQL RLS, plus automated cross-tenant tests | US-103 |
 | Roles (owner, manager, cashier, accountant, read-only), staff invites, till PIN with lockout, manager PIN approvals | US-201, 202, 204, 205 |
+| Two-factor sign-in with an authenticator app and one-time recovery codes; owners can require it for owners and managers | US-206 |
+| Server-side sessions: devices lock after the business's idle time (default 15 minutes) and unlock with a staff PIN; see and sign out your own devices; owners sign staff out of every device; a password reset signs out everywhere | US-207 |
 | Stores, registers, products, variants, categories, tax rates (inclusive or exclusive), CSV import with dry run | US-301, 302, 303, 304, 307 |
 | Till: scan, tap or search; quantities; line and basket discounts; hold and recall; void; refunds against the receipt; printable receipts | US-401 to 407 |
 | Inventory: stock per store and variant, updated by every sale and refund; overselling refused unless the business allows it; adjustments with reasons and full history; reorder points with dashboard and email alerts; opening stock and CSV `stock` column | US-601, 602, 603 |

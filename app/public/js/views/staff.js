@@ -1,7 +1,7 @@
 // Staff and roles (US-201, US-202, US-204).
 import { api } from '../api.js';
 import { state } from '../state.js';
-import { esc, modal, toast, formValues, statusBadge, fmtDate } from '../ui.js';
+import { esc, modal, toast, formValues, statusBadge, fmtDate, confirmDialog, errorToast } from '../ui.js';
 
 const ROLES = {
   owner: 'Everything, including billing and settings',
@@ -20,11 +20,15 @@ export async function render(root) {
   root.innerHTML = `
     <div class="row between"><h1>Staff</h1><button class="btn primary" data-add>Add staff member</button></div>
     <div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Till PIN</th><th>Since</th><th>Status</th></tr></thead>
+      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Till PIN</th><th>Two-factor</th><th class="num">Signed in on</th><th>Since</th><th>Status</th></tr></thead>
       <tbody>${staff.map((s) => `<tr class="clickable" data-id="${s.id}">
         <td><b>${esc(s.full_name)}</b>${s.id === state.me.user.member_id ? ' <span class="muted small">(you)</span>' : ''}</td>
         <td>${esc(s.email)}</td><td>${statusBadge(s.role, s.role === 'owner' ? 'brand' : '')}</td>
-        <td>${s.has_pin ? 'set' : '<span class="muted">none</span>'}</td><td>${esc(fmtDate(s.created_at))}</td>
+        <td>${s.has_pin ? 'set' : '<span class="muted">none</span>'}</td>
+        <td>${s.mfa_enabled ? statusBadge('on', 'ok') : ['owner', 'manager'].includes(s.role) && state.me.tenant.require_mfa
+          ? statusBadge('required', 'warn') : '<span class="muted">off</span>'}</td>
+        <td class="num">${s.active_sessions ? `${s.active_sessions} device${s.active_sessions === 1 ? '' : 's'}` : '<span class="muted">—</span>'}</td>
+        <td>${esc(fmtDate(s.created_at))}</td>
         <td>${s.active ? statusBadge('active', 'ok') : statusBadge('deactivated', 'danger')}</td></tr>`).join('')}</tbody></table></div>
     <div class="card" style="margin-top:1rem"><h2>What each role can do</h2>
       <table><tbody>${Object.entries(ROLES).map(([r, d]) => `<tr><td><b>${r}</b></td><td>${esc(d)}</td></tr>`).join('')}</tbody></table></div>`;
@@ -71,9 +75,21 @@ export async function render(root) {
         <label class="field"><span>Role</span><select name="role" ${s.role === 'owner' && state.me.user.role !== 'owner' ? 'disabled' : ''}>${roleOptions(s.role)}</select></label>
         <label class="field"><span>New till PIN (leave blank to keep)</span><input type="password" name="pin" inputmode="numeric" pattern="\\d{4,6}" autocomplete="off"></label>
         <label class="checkbox"><input type="checkbox" name="active" ${s.active ? 'checked' : ''}> Active (can sign in)</label>
+        <p class="muted small">Signed in on ${s.active_sessions} device${s.active_sessions === 1 ? '' : 's'} · two-factor sign-in ${s.mfa_enabled ? 'on' : 'off'}</p>
         <p class="error-text" data-err></p></form>`,
-      foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Save</button>',
-      onOpen: (el, close) => el.querySelector('[data-ok]').addEventListener('click', async () => {
+      foot: `${s.active_sessions && s.id !== state.me.user.member_id ? '<button class="btn danger" data-revoke>Sign out of all devices</button>' : ''}
+        <button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Save</button>`,
+      onOpen: (el, close) => {
+        el.querySelector('[data-revoke]')?.addEventListener('click', async () => {
+          if (!(await confirmDialog(`Sign ${s.full_name} out?`, 'They will need to sign in again (or use their PIN) on every device.', { confirmText: 'Sign out', danger: true }))) return;
+          try {
+            const r = await api(`/staff/${s.id}/revoke-sessions`, { method: 'POST' });
+            close();
+            toast(`Signed out of ${r.revoked} session${r.revoked === 1 ? '' : 's'}`, 'ok');
+            render(root);
+          } catch (err) { errorToast(err); }
+        });
+        el.querySelector('[data-ok]').addEventListener('click', async () => {
         const f = el.querySelector('[data-f]');
         if (!f.reportValidity()) return;
         const v = formValues(f);
@@ -83,7 +99,8 @@ export async function render(root) {
           toast('Saved', 'ok');
           render(root);
         } catch (err) { el.querySelector('[data-err]').textContent = err.message; }
-      }),
+      });
+      },
     });
   });
 }

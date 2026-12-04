@@ -7,10 +7,12 @@ import { createApp } from '../src/server.js';
 import { adminPool, withTenant, appPool, closePools } from '../src/db.js';
 import { migrate } from '../src/migrate.js';
 import { outbox } from '../src/mailer.js';
+import { totp, currentStep, fromBase32 } from '../src/mfa.js';
 
 const run = crypto.randomBytes(3).toString('hex');
 const A = { slug: `test-a-${run}`, email: `owner-a-${run}@example.test` };
 const B = { slug: `test-b-${run}`, email: `owner-b-${run}@example.test` };
+const C = {};
 let server;
 let base;
 
@@ -22,6 +24,14 @@ async function call(path, { token, method = 'GET', body } = {}) {
   });
   const data = res.status === 204 ? null : await res.json().catch(() => null);
   return { status: res.status, data };
+}
+
+// A PIN switch ends the session it was made from, so each one starts from a
+// fresh owner sign-in and leaves the tenant's main token untouched.
+async function pinSwitch(t, pin) {
+  const owner = await call('/auth/login', { method: 'POST', body: { email: t.email, password: 'password123' } });
+  assert.equal(owner.status, 200, JSON.stringify(owner.data));
+  return call('/auth/pin', { token: owner.data.token, method: 'POST', body: { pin } });
 }
 
 function emailedToken(to, kind) {
@@ -139,7 +149,7 @@ test('cashier needs a manager PIN for a big discount and for refunds', async () 
   const add = await call('/staff', { token: A.token, method: 'POST', body: {
     full_name: 'Casey Cashier', email: `cashier-a-${run}@example.test`, role: 'cashier', pin: '4321' } });
   assert.equal(add.status, 201, JSON.stringify(add.data));
-  const pin = await call('/auth/pin', { token: A.token, method: 'POST', body: { pin: '4321' } });
+  const pin = await pinSwitch(A, '4321');
   assert.equal(pin.status, 200);
   const cashier = pin.data.token;
 
@@ -228,7 +238,7 @@ test('inventory: sales and refunds move stock, overselling is refused, adjustmen
   assert.equal(dash.data.low_stock_count, 0, 'back above the reorder point');
 
   // Access: cashiers cannot manage stock, other tenants cannot see it, history cannot be rewritten.
-  const cashier = (await call('/auth/pin', { token: A.token, method: 'POST', body: { pin: '4321' } })).data.token;
+  const cashier = (await pinSwitch(A, '4321')).data.token;
   assert.equal((await call(`/inventory?store_id=${A.store}`, { token: cashier })).status, 403);
   assert.equal((await call(`/inventory?store_id=${A.store}`, { token: B.token })).status, 404);
   await assert.rejects(withTenant(A.id, (c) => c.query('UPDATE stock_movements SET change = 1')), /permission denied/);
@@ -300,7 +310,7 @@ test('purchase orders: draft, send, partial and full receiving update stock and 
   // Isolation and access.
   assert.equal((await call(`/purchasing/orders/${id}`, { token: B.token })).status, 404);
   assert.equal((await call('/purchasing/suppliers', { token: B.token })).data.length, 0);
-  const cashier = (await call('/auth/pin', { token: A.token, method: 'POST', body: { pin: '4321' } })).data.token;
+  const cashier = (await pinSwitch(A, '4321')).data.token;
   assert.equal((await call('/purchasing/orders', { token: cashier })).status, 403);
 });
 
@@ -391,7 +401,106 @@ test('sign-up: no session until the email is confirmed; the link works once', as
 
   const v = await call('/auth/verify', { method: 'POST', body: { token: second } });
   assert.equal(v.status, 200);
+  C.token = v.data.token;
+  C.email = email;
   assert.equal((await call('/auth/me', { token: v.data.token })).data.tenant.slug, `test-c-${run}`);
   assert.equal((await call('/auth/verify', { method: 'POST', body: { token: second } })).status, 400);
   assert.equal((await call('/auth/login', { method: 'POST', body: { email, password: 'password123' } })).status, 200);
+});
+
+// ---------------------------------------------------------------- US-207 sessions
+
+test('sessions: sign out, owner revokes a staff member, idle lock unlocks only with a PIN', async () => {
+  const login = async () => (await call('/auth/login', { method: 'POST', body: { email: C.email, password: 'password123' } })).data.token;
+  const t1 = await login();
+  const t2 = await login();
+  const mine = await call('/auth/sessions', { token: t1 });
+  assert.ok(mine.data.filter((x) => !x.current).length >= 2);
+  assert.equal((await call('/auth/logout', { token: t2, method: 'POST' })).status, 204);
+  const after = await call('/products', { token: t2 });
+  assert.equal(after.status, 401);
+  assert.equal(after.data.session_ended, true);
+
+  // The owner signs a staff member out of every device.
+  await call('/staff', { token: t1, method: 'POST', body: { full_name: 'Sam Cashier', email: `cashier-c-${run}@example.test`, role: 'cashier', pin: '2468' } });
+  const cashier = (await call('/auth/pin', { token: await login(), method: 'POST', body: { pin: '2468' } })).data.token;
+  assert.equal((await call('/sales', { token: cashier })).status, 200);
+  const staff = (await call('/staff', { token: t1 })).data;
+  const sam = staff.find((x) => x.email === `cashier-c-${run}@example.test`);
+  assert.equal(sam.active_sessions, 1);
+  assert.equal((await call(`/staff/${sam.id}/revoke-sessions`, { token: t1, method: 'POST' })).data.revoked, 1);
+  assert.equal((await call('/sales', { token: cashier })).status, 401);
+
+  // Idle lock: after the business's idle time the session is locked, not ended.
+  const rules = await call('/tenant/security', { token: t1, method: 'PUT', body: { require_mfa: false, idle_lock_minutes: 1 } });
+  assert.equal(rules.status, 200, JSON.stringify(rules.data));
+  const idle = await login();
+  await adminPool.query("UPDATE sessions SET last_seen_at = now() - interval '2 minutes' WHERE user_id = (SELECT id FROM users WHERE email = $1)", [C.email]);
+  const locked = await call('/products', { token: idle });
+  assert.equal(locked.status, 401);
+  assert.equal(locked.data.locked, true);
+  assert.equal((await call('/auth/pin', { token: idle, method: 'POST', body: { pin: '0000' } })).status, 401);
+  const unlocked = await call('/auth/pin', { token: idle, method: 'POST', body: { pin: '2468' } });
+  assert.equal(unlocked.status, 200, JSON.stringify(unlocked.data));
+  assert.equal((await call('/sales', { token: unlocked.data.token })).status, 200);
+  assert.equal((await call('/products', { token: idle })).data.session_ended, true, 'the locked session is replaced');
+  await call('/tenant/security', { token: await login(), method: 'PUT', body: { require_mfa: false, idle_lock_minutes: 15 } });
+
+  // Session and recovery-code tables are out of reach of the RLS app role.
+  await assert.rejects(appPool.query('SELECT * FROM sessions'), /permission denied/);
+  await assert.rejects(appPool.query('SELECT * FROM mfa_recovery_codes'), /permission denied/);
+});
+
+// ---------------------------------------------------------------- US-206 two-factor sign-in
+
+test('two-factor sign-in: set up, codes work once, recovery codes, enforcement for managers', async () => {
+  const signIn = () => call('/auth/login', { method: 'POST', body: { email: C.email, password: 'password123' } });
+  const token = (await signIn()).data.token;
+  const setup = await call('/auth/mfa/setup', { token, method: 'POST' });
+  assert.equal(setup.status, 200);
+  assert.match(setup.data.uri, /^otpauth:\/\/totp\/TillCloud/);
+  assert.match(setup.data.qr_svg, /^<svg/);
+  const secret = fromBase32(setup.data.secret);
+  const step = currentStep();
+
+  // Owners cannot require two-factor sign-in before using it themselves.
+  assert.equal((await call('/tenant/security', { token, method: 'PUT', body: { require_mfa: true, idle_lock_minutes: 15 } })).status, 409);
+
+  assert.equal((await call('/auth/mfa/enable', { token, method: 'POST', body: { code: '000000' } })).status, 400);
+  const enabled = await call('/auth/mfa/enable', { token, method: 'POST', body: { code: totp(secret, step) } });
+  assert.equal(enabled.status, 200, JSON.stringify(enabled.data));
+  assert.equal(enabled.data.recovery_codes.length, 10);
+
+  // The password alone is no longer enough.
+  const first = await signIn();
+  assert.equal(first.data.mfa_required, true);
+  assert.equal(first.data.token, undefined);
+  const verify = (code) => call('/auth/mfa/verify', { method: 'POST', body: { mfa_token: first.data.mfa_token, code } });
+  assert.equal((await verify('123456')).status, 401);
+  const next = totp(secret, step + 1);
+  const ok = await verify(next);
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal((await call('/auth/me', { token: ok.data.token })).data.user.mfa_enabled, true);
+  assert.equal((await verify(next)).status, 401, 'a code works once');
+  const recovery = enabled.data.recovery_codes[0];
+  assert.equal((await verify(recovery.toLowerCase())).status, 200, 'recovery codes are not case sensitive');
+  assert.equal((await verify(recovery)).status, 401, 'a recovery code works once');
+
+  // Enforce it: a manager without two-factor sign-in can only set it up.
+  const owner = ok.data.token;
+  assert.equal((await call('/tenant/security', { token: owner, method: 'PUT', body: { require_mfa: true, idle_lock_minutes: 15 } })).status, 200);
+  const added = await call('/staff', { token: owner, method: 'POST', body: { full_name: 'Max Manager', email: `manager-c-${run}@example.test`, role: 'manager' } });
+  const mgr = await call('/auth/login', { method: 'POST', body: { email: `manager-c-${run}@example.test`, password: added.data.temp_password } });
+  assert.equal(mgr.status, 200);
+  const blocked = await call('/products', { token: mgr.data.token });
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.data.mfa_setup_required, true);
+  const me = await call('/auth/me', { token: mgr.data.token });
+  assert.equal(me.status, 200);
+  assert.equal(me.data.mfa_setup_required, true);
+  assert.equal((await call('/auth/mfa/setup', { token: mgr.data.token, method: 'POST' })).status, 200);
+
+  // The owner cannot turn it off while the business requires it.
+  const off = await call('/auth/mfa/disable', { token: owner, method: 'POST', body: { password: 'password123', code: totp(secret, step + 2) } });
+  assert.equal(off.status, 409);
 });

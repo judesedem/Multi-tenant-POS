@@ -35,6 +35,7 @@ export function render(root) {
     try {
       const res = await api(path, { method: 'POST', body });
       if (res.token) return signIn(res.token);
+      if (res.mfa_required) return showMfa(res.mfa_token);
       creds = body;
       showChoices(res);
     } catch (err) {
@@ -51,6 +52,48 @@ export function render(root) {
       }
       error.textContent = err.message;
     }
+  }
+
+  // US-206: second step for people with two-factor sign-in.
+  function showMfa(mfaToken) {
+    form.classList.add('hidden');
+    choose.classList.remove('hidden');
+    let recovery = false;
+    const draw = (err = '') => {
+      choose.innerHTML = `
+        <form class="stack" data-mfa>
+          <h1>Enter your code</h1>
+          <p class="muted">${recovery ? 'Enter one of the recovery codes you saved when you turned on two-factor sign-in. Each works once.'
+            : 'Open your authenticator app and enter the 6-digit code for TillCloud.'}</p>
+          <input class="code-input" name="code" required autocomplete="one-time-code" ${recovery ? 'placeholder="XXXX-XXXX" maxlength="9"'
+            : 'inputmode="numeric" placeholder="000000" maxlength="7"'}>
+          <p class="error-text">${esc(err)}</p>
+          <button class="btn primary block lg">Verify</button>
+          <div class="row between small">
+            <button type="button" class="link" data-toggle>${recovery ? 'Use my authenticator app' : 'Use a recovery code'}</button>
+            <button type="button" class="link" data-back>Back to sign in</button>
+          </div>
+        </form>`;
+      const f = choose.querySelector('[data-mfa]');
+      f.code.focus();
+      f.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          const res = await api('/auth/mfa/verify', { method: 'POST', body: { mfa_token: mfaToken, code: f.code.value } });
+          signIn(res.token);
+        } catch (err) {
+          if (err.data?.restart) { back(); error.textContent = err.message; return; }
+          draw(err.message);
+        }
+      });
+      choose.querySelector('[data-toggle]').addEventListener('click', () => { recovery = !recovery; draw(); });
+      choose.querySelector('[data-back]').addEventListener('click', back);
+    };
+    const back = () => {
+      choose.classList.add('hidden');
+      form.classList.remove('hidden');
+    };
+    draw();
   }
 
   function showChoices(res) {
