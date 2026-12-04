@@ -87,8 +87,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -2504,4 +2504,97 @@ test('help centre: searchable from the app, context links per screen, articles m
   await assert.rejects(appPool.query("UPDATE help_articles SET title = 'x'"), /permission denied/);
   assert.equal((await p(`/${slug}`, 'DELETE')).status, 204);
   assert.equal((await help(`/${slug}`)).status, 404);
+});
+
+// ---------------------------------------------------------------- US-1401 head office
+
+test('head office: every store today against last week; staff limited to their stores by the database', async () => {
+  const L = { slug: `test-l-${run}`, email: `owner-l-${run}@example.test` };
+  await signup(L);
+  await adminPool.query("UPDATE tenants SET plan_code = 'growth' WHERE id = $1", [L.id]);
+  const api = (path, method = 'GET', body, token = L.token) => call(path, { token, method, body });
+  const west = (await api('/stores', 'POST', { name: 'West' })).data.id;
+  const reg = await api('/registers', 'POST', { store_id: west, name: 'West till' });
+  assert.equal(reg.status, 201, JSON.stringify(reg.data));
+  const westRegister = reg.data.id;
+  await api('/inventory/adjustments', 'POST', { store_id: L.store, product_id: L.product, reason: 'received', qty: 50 });
+  await api('/inventory/adjustments', 'POST', { store_id: west, product_id: L.product, reason: 'received', qty: 50 });
+  const sell = async (register, qty, token = L.token) => {
+    assert.ok([201, 409].includes((await api('/shifts/open', 'POST', { register_id: register, opening_float_cents: 0 }, token)).status));
+    const r = await api('/sales', 'POST', { register_id: register, idempotency_key: crypto.randomUUID(),
+      lines: [{ product_id: L.product, qty }], payments: [{ method: 'cash', amount_cents: qty * 1100 }] }, token);
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    return r.data.id;
+  };
+  await sell(L.register, 2);
+  await sell(westRegister, 1);
+  // Last week's same weekday, earlier in the day: the main store sold 1.
+  const old = await sell(L.register, 1);
+  await adminPool.query("UPDATE sales SET sold_at = now() - interval '7 days' - interval '1 minute' WHERE id = $1", [old]);
+
+  const all = (await api('/head-office')).data;
+  assert.equal(all.limited, false);
+  assert.equal(all.stores.length, 2);
+  const main = all.stores.find((s) => s.store_id === L.store);
+  assert.equal(main.net_cents, 2200);
+  assert.equal(main.last_week_cents, 1100);
+  assert.equal(main.change_pct, 100);
+  assert.equal(all.total.net_cents, 3300);
+  assert.equal(all.total.transactions, 2);
+  assert.equal(all.hourly.length, 24);
+  assert.equal(all.hourly.reduce((t, h) => t + h.today_cents, 0), 3300);
+  assert.equal(all.top_products[0].qty, 3);
+  const one = (await api(`/head-office?store_id=${west}`)).data;
+  assert.equal(one.summary.net_cents, 1100);
+  assert.equal(one.hourly.reduce((t, h) => t + h.today_cents, 0), 1100);
+
+  // A manager for West only.
+  assert.equal((await api('/staff', 'POST', { full_name: 'Wes Manager', email: `mgr0-l-${run}@example.test`, role: 'manager', store_ids: 'x' })).status, 400);
+  const added = await api('/staff', 'POST', { full_name: 'Wes Manager', email: `mgr-l-${run}@example.test`, role: 'manager', store_ids: [west] });
+  assert.equal(added.status, 201, JSON.stringify(added.data));
+  assert.deepEqual(added.data.store_ids, [west]);
+  const mgr = (await call('/auth/login', { method: 'POST', body: { email: `mgr-l-${run}@example.test`, password: added.data.temp_password } })).data.token;
+  const me = (await api('/auth/me', 'GET', undefined, mgr)).data;
+  assert.deepEqual(me.stores.map((s) => s.id), [west]);
+  assert.deepEqual(me.user.store_ids, [west]);
+
+  const ho = (await api('/head-office', 'GET', undefined, mgr)).data;
+  assert.equal(ho.limited, true);
+  assert.deepEqual(ho.stores.map((s) => s.store_id), [west]);
+  assert.equal(ho.total.net_cents, 1100);
+  assert.equal((await api(`/head-office?store_id=${L.store}`, 'GET', undefined, mgr)).status, 404);
+  // Lists and reports leave out the other store, without any code of their own.
+  const sales = (await api('/sales', 'GET', undefined, mgr)).data;
+  assert.equal(sales.length, 1);
+  assert.equal(sales[0].store_name, 'West');
+  assert.equal((await api('/sales', 'GET')).data.length, 3, 'the owner sees every store');
+  const inv = (await api(`/inventory?store_id=${L.store}`, 'GET', undefined, mgr)).data;
+  assert.equal(inv.rows.find((r) => r.id === L.product).qty, 0, 'no stock figures of the main store');
+  assert.equal((await api(`/inventory?store_id=${west}`, 'GET', undefined, mgr)).data.rows.find((r) => r.id === L.product).qty, 49);
+  // Writes to the other store are refused.
+  const adj = await api('/inventory/adjustments', 'POST', { store_id: L.store, product_id: L.product, reason: 'received', qty: 5 }, mgr);
+  assert.ok([403, 404].includes(adj.status), `${adj.status} ${JSON.stringify(adj.data)}`);
+  const shift = await api('/shifts/open', 'POST', { register_id: L.register, opening_float_cents: 0 }, mgr);
+  assert.ok([403, 404].includes(shift.status), `${shift.status}`);
+  assert.equal((await withTenant(L.id, (c) => c.query('SELECT qty FROM stock_levels WHERE store_id = $1 AND product_id = $2', [L.store, L.product]))).rows[0].qty, 147,
+    '100 opening + 50 received − 3 sold; untouched by the manager');
+  // The database itself: a transaction scoped to West cannot see or write the main store's rows.
+  await withTenant(L.id, async (c) => {
+    assert.equal((await c.query('SELECT count(*)::int AS n FROM sales WHERE store_id = $1', [L.store])).rows[0].n, 0);
+    assert.equal((await c.query('SELECT count(*)::int AS n FROM registers')).rows[0].n, 1);
+    assert.equal((await c.query('UPDATE stock_levels SET qty = 0 WHERE store_id = $1', [L.store])).rowCount, 0);
+  }, { storeIds: [west] });
+
+  // Granting: a limited manager cannot give access beyond their own stores or to all stores.
+  assert.equal((await api('/staff', 'POST', { full_name: 'Al Cashier', email: `c1-l-${run}@example.test`, role: 'cashier', store_ids: null }, mgr)).status, 403);
+  assert.equal((await api('/staff', 'POST', { full_name: 'Al Cashier', email: `c1-l-${run}@example.test`, role: 'cashier', store_ids: [L.store] }, mgr)).status, 403);
+  const cashier = await api('/staff', 'POST', { full_name: 'Al Cashier', email: `c2-l-${run}@example.test`, role: 'cashier', pin: '9494' }, mgr);
+  assert.equal(cashier.status, 201, JSON.stringify(cashier.data));
+  assert.deepEqual(cashier.data.store_ids, [west], 'staff added by a limited manager work at their stores');
+  const ownerId = (await api('/staff')).data.find((s) => s.role === 'owner').id;
+  assert.equal((await api(`/staff/${ownerId}`, 'PUT', { store_ids: [west] })).status, 400, 'owners always see every store');
+  // The owner widens the manager to all stores; the next request sees both.
+  assert.equal((await api(`/staff/${added.data.id}`, 'PUT', { store_ids: null })).status, 200);
+  assert.equal((await api('/head-office', 'GET', undefined, mgr)).data.stores.length, 2);
+  assert.equal((await api('/staff')).data.find((s) => s.id === added.data.id).store_ids, null);
 });

@@ -11,7 +11,7 @@ import { authenticate, authenticateAllowLocked, createSession, revokeSessions, p
   clearPinFailures, requireTenant } from '../auth.js';
 import { decryptSecret, encryptSecret, hashRecoveryCode, newRecoveryCodes, newSecret, otpauthUri, qrSvg, verifyTotp,
   base32 } from '../mfa.js';
-import { HttpError, badRequest, audit } from '../http.js';
+import { HttpError, badRequest, audit, tx } from '../http.js';
 import { provisionTenant } from '../provision.js';
 import { SENSITIVE_BUILTIN_ROLES, SENSITIVE_PERMISSIONS } from '../permissions.js';
 
@@ -404,7 +404,7 @@ router.get('/me', async (req, res) => {
     return res.json({ scope: 'platform', user: { id: req.auth.userId, name: req.auth.name, mfa_enabled: Boolean(u.totp_enabled_at) },
       is_platform_admin: true });
   }
-  const data = await withTenant(req.auth.tenantId, async (client) => {
+  const data = await tx(req, async (client) => {
     const tenant = (await client.query(
       `SELECT t.id, t.slug, t.name, t.business_type, t.currency, t.timezone, t.address, t.phone, t.receipt_header,
               t.receipt_footer, t.allow_negative_stock, t.require_mfa, t.idle_lock_minutes, t.loyalty_enabled, t.loyalty_points_per_unit,
@@ -416,7 +416,7 @@ router.get('/me', async (req, res) => {
     const stores = (await client.query(
       `SELECT s.id, s.name, s.address, s.price_list_id,
               EXISTS (SELECT 1 FROM dining_tables d WHERE d.store_id = s.id AND d.active) AS has_tables
-         FROM stores s WHERE s.active ORDER BY s.created_at`)).rows;
+         FROM stores s WHERE s.active AND ($1::uuid[] IS NULL OR s.id = ANY ($1)) ORDER BY s.created_at`, [req.auth.storeIds])).rows;
     const registers = (await client.query(
       'SELECT id, store_id, name FROM registers WHERE active ORDER BY created_at',
     )).rows;
@@ -429,7 +429,7 @@ router.get('/me', async (req, res) => {
     scope: 'tenant',
     user: { id: req.auth.userId, member_id: req.auth.memberId, name: req.auth.name, role: req.auth.role,
       role_id: req.auth.roleId, role_name: req.auth.roleName, discount_limit_pct: req.auth.discountLimitPct,
-      mfa_enabled: req.auth.mfaEnabled },
+      mfa_enabled: req.auth.mfaEnabled, store_ids: req.auth.storeIds },
     mfa_setup_required: req.auth.mfaSetupRequired,
     permissions: req.auth.permissions,
     is_platform_admin: req.auth.isPlatformAdmin,

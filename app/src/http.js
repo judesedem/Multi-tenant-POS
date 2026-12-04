@@ -15,7 +15,7 @@ export const conflict = (msg) => new HttpError(409, msg);
 
 /** Run fn inside a transaction bound to the requester's tenant. */
 export function tx(req, fn) {
-  return withTenant(req.auth.tenantId, fn);
+  return withTenant(req.auth.tenantId, fn, { storeIds: req.auth.storeIds });
 }
 
 /** Append an audit event (US-1201). Must be called with a tenant-bound client. */

@@ -213,10 +213,27 @@ router.post('/categories', requirePermission('products.manage'), async (req, res
 
 // ---------------------------------------------------------------- staff (US-201, US-202, US-204)
 
+// US-1401: which stores a staff member may see. null = all. Someone limited
+// to some stores can only give access within those stores.
+async function storeAccess(client, req, value, role) {
+  if (value === undefined) return undefined;
+  if (value === null || (Array.isArray(value) && !value.length)) {
+    if (req.auth.storeIds) throw new HttpError(403, 'You can only give access to your own stores');
+    return null;
+  }
+  if (!Array.isArray(value)) throw badRequest('store_ids must be a list of stores, or null for all stores');
+  if (role === 'owner') throw badRequest('Owners always see every store');
+  const ids = [...new Set(value.map((v) => uuid(v, 'store_id')))];
+  const found = (await client.query('SELECT count(*)::int AS n FROM stores WHERE id = ANY ($1::uuid[])', [ids])).rows[0].n;
+  if (found !== ids.length) throw notFound('Store not found');
+  if (req.auth.storeIds && ids.some((i) => !req.auth.storeIds.includes(i))) throw new HttpError(403, 'You can only give access to your own stores');
+  return ids;
+}
+
 router.get('/staff', requirePermission('staff.manage'), async (req, res) => {
   const rows = await tx(req, async (c) => (await c.query(
     `SELECT m.id, m.role, m.role_id, coalesce(r.name, m.role) AS role_name, m.active, (m.pin_hash IS NOT NULL) AS has_pin,
-            m.created_at, u.full_name, u.email, (u.totp_enabled_at IS NOT NULL) AS mfa_enabled
+            m.store_ids, m.created_at, u.full_name, u.email, (u.totp_enabled_at IS NOT NULL) AS mfa_enabled
        FROM memberships m JOIN users u ON u.id = m.user_id LEFT JOIN roles r ON r.id = m.role_id
       ORDER BY m.active DESC, u.full_name`)).rows);
   // Sessions are kept away from the app role, so they are counted here.
@@ -314,10 +331,13 @@ router.post('/staff', requirePermission('staff.manage'), async (req, res) => {
     const target = await resolveRole(client, req, req.body);
     await enforceLimit(client, 'users');
     if (pin && await pinInUse(client, pin)) throw conflict('That PIN is already used by someone else');
+    // A manager limited to some stores adds staff to those stores by default.
+    let stores = await storeAccess(client, req, req.body?.store_ids, target.role);
+    if (stores === undefined) stores = req.auth.storeIds;
     const row = (await client.query(
-      `INSERT INTO memberships (tenant_id, user_id, role, role_id, pin_hash) VALUES (current_tenant_id(), $1, $2, $3, $4)
-       ON CONFLICT (tenant_id, user_id) DO NOTHING RETURNING id, role, role_id`,
-      [userId, target.role, target.role_id, pin ? await bcrypt.hash(pin, 10) : null])).rows[0];
+      `INSERT INTO memberships (tenant_id, user_id, role, role_id, pin_hash, store_ids) VALUES (current_tenant_id(), $1, $2, $3, $4, $5)
+       ON CONFLICT (tenant_id, user_id) DO NOTHING RETURNING id, role, role_id, store_ids`,
+      [userId, target.role, target.role_id, pin ? await bcrypt.hash(pin, 10) : null, target.role === 'owner' ? null : stores])).rows[0];
     if (!row) throw conflict('That person is already on your staff');
     await audit(client, req, 'staff.added', 'membership', row.id, { email, role: target.name });
     return row;
@@ -353,14 +373,22 @@ router.put('/staff/:id', requirePermission('staff.manage'), async (req, res) => 
       pinHash = await bcrypt.hash(pin, 10);
       changes.pin = 'changed';
     }
+    let storeIds = current.store_ids;
+    // Someone limited to some stores cannot manage staff who work elsewhere.
+    if (req.auth.storeIds && (!current.store_ids || current.store_ids.some((x) => !req.auth.storeIds.includes(x)))) {
+      throw new HttpError(403, 'This person works at stores you do not manage');
+    }
+    const access = await storeAccess(client, req, req.body?.store_ids, role);
+    if (access !== undefined) { storeIds = access; changes.store_ids = access || 'all'; }
+    if (role === 'owner') storeIds = null;
     if (current.role === 'owner' && (role !== 'owner' || !active)) {
       const owners = (await client.query("SELECT count(*)::int AS n FROM memberships WHERE role = 'owner' AND active")).rows[0].n;
       if (owners <= 1) throw conflict('A business must keep at least one active owner');
     }
-    await client.query('UPDATE memberships SET role=$1, role_id=$2, active=$3, pin_hash=$4 WHERE id=$5',
-      [role, roleId, active, pinHash, id]);
+    await client.query('UPDATE memberships SET role=$1, role_id=$2, active=$3, pin_hash=$4, store_ids=$6 WHERE id=$5',
+      [role, roleId, active, pinHash, id, storeIds]);
     await audit(client, req, 'staff.updated', 'membership', id, changes);
-    return { id, role, role_id: roleId, active };
+    return { id, role, role_id: roleId, active, store_ids: storeIds };
   });
   res.json(out);
 });

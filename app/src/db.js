@@ -20,12 +20,14 @@ export const appPool = new pg.Pool({ ...base, user: config.db.appUser, password:
  * Run fn(client) inside a transaction bound to one tenant. Every query in fn
  * can only see and write rows of that tenant, enforced by PostgreSQL RLS.
  */
-export async function withTenant(tenantId, fn) {
+export async function withTenant(tenantId, fn, { storeIds = null } = {}) {
   if (!tenantId) throw new Error('withTenant requires a tenant id');
   const client = await appPool.connect();
   try {
     await client.query('BEGIN');
-    await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+    // US-1401: a member limited to some stores only sees and changes those stores' rows.
+    await client.query("SELECT set_config('app.tenant_id', $1, true), set_config('app.store_ids', $2, true)",
+      [tenantId, storeIds?.length ? `{${storeIds.join(',')}}` : '']);
     const result = await fn(client);
     await client.query('COMMIT');
     return result;

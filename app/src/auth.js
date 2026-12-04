@@ -99,7 +99,7 @@ async function authenticateWith(req, res, next, allowLocked, background = false)
   }
 
   const { rows } = await adminPool.query(
-    `SELECT m.id AS member_id, m.role, m.role_id, m.active, u.id AS user_id, u.full_name, u.is_platform_admin, u.totp_enabled_at,
+    `SELECT m.id AS member_id, m.role, m.role_id, m.active, m.store_ids, u.id AS user_id, u.full_name, u.is_platform_admin, u.totp_enabled_at,
             t.id AS tenant_id, t.status, t.subscription_status, t.trial_ends_at, t.require_mfa, t.closed_at,
             r.name AS custom_role_name, r.permissions AS custom_permissions, r.discount_limit_pct AS custom_discount_limit
        FROM memberships m
@@ -160,6 +160,8 @@ async function authenticateWith(req, res, next, allowLocked, background = false)
     impersonationId: impersonation?.id || null,
     role: m.role,
     roleId: m.role_id,
+    // US-1401: the stores this person may see (null: all). Owners always see everything.
+    storeIds: m.role === 'owner' || !m.store_ids?.length ? null : m.store_ids,
     roleName: m.role === 'custom' ? m.custom_role_name : m.role,
     discountLimitPct: m.role === 'custom' ? m.custom_discount_limit : (DISCOUNT_LIMIT_PCT[m.role] ?? 0),
     isPlatformAdmin: m.is_platform_admin,

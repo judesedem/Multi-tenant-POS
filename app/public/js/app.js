@@ -27,6 +27,7 @@ const ROUTES = {
   purchasing: { load: () => import('./views/purchasing.js'), label: 'Purchasing', perm: 'inventory.manage' },
   'stock-counts': { load: () => import('./views/stockCounts.js'), perm: 'inventory.manage' },
   'stock-transfers': { load: () => import('./views/stockTransfers.js'), perm: 'inventory.manage' },
+  'head-office': { load: () => import('./views/headOffice.js'), label: 'Head office', perm: 'reports.view', when: (me) => me.stores?.length > 1 },
   reports: { load: () => import('./views/reports.js'), label: 'Reports', perm: 'reports.view' },
   analytics: { load: () => import('./views/analytics.js'), perm: 'reports.view' },
   staff: { load: () => import('./views/staff.js'), label: 'Staff', perm: 'staff.manage' },
