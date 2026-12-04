@@ -5,6 +5,7 @@ import { adminPool, withAdmin } from '../db.js';
 import { requirePermission, revokeSessions } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, notFound, str, tx, uuid, int } from '../http.js';
 import { DISCOUNT_LIMIT_PCT, PERMISSIONS, ROLES, permissionsFor } from '../permissions.js';
+import { backupTenant } from '../regions.js';
 import { changePlan, payInvoice, previewChange, sendRecoveredMail, usage } from '../billing.js';
 
 const router = Router();
@@ -559,6 +560,24 @@ router.get('/audit', requirePermission('audit.view'), async (req, res) => {
   res.json(await tx(req, async (c) => (await c.query(
     `SELECT * FROM audit_log WHERE ($1::text IS NULL OR action LIKE $1 || '%') ORDER BY created_at DESC, id DESC LIMIT $2`,
     [q, limit])).rows));
+});
+
+// US-1404: where the business's data lives and its backups (always in that region).
+router.get('/data-region', requirePermission('settings.manage'), async (req, res) => {
+  res.json(await tx(req, async (c) => {
+    const region = (await c.query(
+      `SELECT r.code, r.name, r.location, r.backup_location FROM tenants t JOIN regions r ON r.code = t.region_code`)).rows[0];
+    const backups = (await c.query(
+      `SELECT id, region_code, location, object_key, size_bytes, sha256, row_count, status, error, created_at, expires_at
+         FROM tenant_backups ORDER BY created_at DESC LIMIT 30`)).rows;
+    return { region, backups, pinned: true };
+  }));
+});
+router.post('/data-region/backup', requirePermission('settings.manage'), async (req, res) => {
+  if (req.auth.storeIds) throw new HttpError(403, 'Only head office can start a backup');
+  const b = await backupTenant(req.auth.tenantId);
+  await tx(req, (c) => audit(c, req, 'backup.requested', 'tenant_backup', b.id, { status: b.status, location: b.location }));
+  res.status(b.status === 'completed' ? 201 : 502).json(b.status === 'completed' ? b : { error: `Backup failed: ${b.error}`, ...b });
 });
 
 export default router;

@@ -1,3 +1,4 @@
+import { regionForSignup } from './regions.js';
 import bcrypt from 'bcryptjs';
 import { badRequest, conflict } from './http.js';
 
@@ -41,6 +42,8 @@ export async function provisionTenant(client, input) {
 
   const tzOk = (await client.query('SELECT 1 FROM pg_timezone_names WHERE name = $1', [timezone])).rowCount > 0;
   if (!tzOk) throw badRequest(`Unknown timezone ${timezone}`);
+  // US-1404: pinned to a data region from the start.
+  const regionCode = await regionForSignup(client, input.region);
   if ((await client.query('SELECT 1 FROM tenants WHERE slug = $1', [slug])).rowCount) {
     throw conflict('That business ID is already taken');
   }
@@ -63,11 +66,11 @@ export async function provisionTenant(client, input) {
 
   const tenant = (await client.query(
     `INSERT INTO tenants (slug, name, business_type, currency, timezone, address, phone, receipt_header, plan_code,
-                          subscription_status, trial_ends_at, setup_completed, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, now() + interval '14 days'), true, COALESCE($12, now()))
+                          subscription_status, trial_ends_at, setup_completed, created_at, region_code)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, now() + interval '14 days'), true, COALESCE($12, now()), $13)
      RETURNING *`,
     [slug, name, businessType, currency, timezone, input.address || '', input.phone || '', input.receipt_header || name,
-      input.plan_code || 'starter', input.subscription_status || 'trialing', input.trial_ends_at || null, input.created_at || null],
+      input.plan_code || 'starter', input.subscription_status || 'trialing', input.trial_ends_at || null, input.created_at || null, regionCode],
   )).rows[0];
 
   const member = (await client.query(

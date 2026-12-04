@@ -6,6 +6,7 @@ import { accountingTab } from './accounting.js';
 import { ecommerceTab } from './ecommerce.js';
 import { domainsTab } from './domains.js';
 import { ssoTab } from './ssoSettings.js';
+import { dataRegionTab } from './dataRegion.js';
 import { esc, money, fmtDate, fmtDateTime, modal, toast, errorToast, formValues, statusBadge, confirmDialog } from '../ui.js';
 
 export async function render(root) {
@@ -19,6 +20,7 @@ export async function render(root) {
     sections.push(['accounting', 'Accounting'], ['ecommerce', 'Online store']);
     if (state.me.features?.custom_domains) sections.push(['domains', 'Custom domain']);
     if (state.me.features?.sso && !state.me.user.store_ids) sections.push(['sso', 'Single sign-on']);
+    if (!state.me.user.store_ids) sections.push(['region', 'Data region']);
   }
   if (can('billing.manage')) sections.push(['billing', 'Plan & billing']);
   if (state.me.user.role === 'owner' && !state.me.impersonation) sections.push(['data', 'Your data & account']);
@@ -31,7 +33,7 @@ export async function render(root) {
     <div class="chips" style="margin-bottom:1rem">${sections.map(([k, l], i) => `<button class="chip ${i ? '' : 'active'}" data-tab="${k}">${l}</button>`).join('')}</div>
     <div data-body></div>`;
   const body = root.querySelector('[data-body]');
-  const tabs = { profile, stores, loyalty, apikeys, webhooks, accounting: accountingTab, ecommerce: ecommerceTab, domains: domainsTab, sso: ssoTab, billing, audit, device, data };
+  const tabs = { profile, stores, loyalty, apikeys, webhooks, accounting: accountingTab, ecommerce: ecommerceTab, domains: domainsTab, sso: ssoTab, region: dataRegionTab, billing, audit, device, data };
 
   async function show(name) {
     root.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));

@@ -44,6 +44,7 @@ import { runDomainJobs } from './domains.js';
 import helpRoutes from './routes/help.js';
 import headOfficeRoutes from './routes/headOffice.js';
 import storeCatalogRoutes from './routes/storeCatalog.js';
+import { listRegions, defaultRegion, runBackups } from './regions.js';
 import ssoRoutes, { publicRouter as ssoPublicRoutes } from './routes/sso.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
@@ -81,6 +82,8 @@ export function createApp() {
   app.post('/api/ecommerce-webhooks/:domain/orders', orderWebhook);
   // US-107: branding for the sign-in page on a custom domain.
   app.get('/api/public/branding', branding);
+  // US-1404: the data regions a new business can choose from.
+  app.get('/api/public/regions', async (_req, res) => res.json({ regions: await listRegions(), default: defaultRegion() }));
   // US-904: background heartbeat; accepted on a locked screen and not counted as activity.
   app.post('/api/registers/:id/heartbeat', authenticateBackground, requireTenant, heartbeat);
   // US-1001: the public REST API, by API key only, with each key's permissions
@@ -155,6 +158,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   app.listen(config.port, () => console.log(`[server] TillCloud POS listening on :${config.port}`));
   // US-503: catch lost mobile money webhooks and expire unanswered requests.
   setInterval(() => reconcilePending().catch((err) => console.error('[momo] reconciliation failed', err)), 30_000).unref();
+  // US-1404: daily backups of each business, to storage in its own region.
+  setInterval(() => runBackups().catch((err) => console.error('[backups] failed', err)), 3_600_000).unref();
   // US-904: alert managers about registers in use that stopped reporting in.
   setInterval(() => checkSilentRegisters().catch((err) => console.error('[registers] check failed', err)), 60_000).unref();
   // US-903: capture offline card payments once the gateway can be reached.

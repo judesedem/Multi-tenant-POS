@@ -12,6 +12,7 @@ import { provisionTenant } from './provision.js';
 import { encryptSecret } from './mfa.js';
 import { computeMetrics } from './metrics.js';
 import { postDay } from './accounting.js';
+import { runBackups } from './regions.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned } from '../public/shared/calc.js';
 
 export const DEMO_PASSWORD = 'password123';
@@ -142,7 +143,7 @@ const TENANTS = [
     ],
   },
   {
-    slug: 'bella-salon', business_name: 'Bella Hair Studio', business_type: 'salon', currency: 'USD', timezone: 'America/New_York',
+    slug: 'bella-salon', business_name: 'Bella Hair Studio', business_type: 'salon', currency: 'USD', timezone: 'America/New_York', region: 'us-east',
     address: '410 Atlantic Ave, Brooklyn, NY', phone: '+1 555 000 0004', tax_name: 'Sales tax', tax_rate: 8.875, tax_inclusive: false,
     plan_code: 'starter', subscription_status: 'past_due', created_days_ago: 60, suspended: true,
     owner: { name: 'Isabella Romero', email: 'bella@bella-salon.test', pin: '1111' },
@@ -1103,6 +1104,9 @@ export async function seed({ resetFirst = false } = {}) {
             'https://login.microsoftonline.com/healthplus-demo/discovery/v2.0/keys', '{healthplus.test}',
             '[{"group":"POS-Managers","role":"manager"},{"group":"POS-Cashiers","role":"cashier"},{"group":"Finance","role":"accountant"}]', NULL, false
        FROM tenants WHERE slug = 'healthplus'`, [encryptSecret('demo-client-secret')]);
+
+  // US-1404: first daily backup of every business, each to its own region's storage.
+  await runBackups();
 
   console.log(`
 Demo logins (password for every staff account: ${DEMO_PASSWORD})

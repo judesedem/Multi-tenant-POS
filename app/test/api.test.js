@@ -29,6 +29,7 @@ import { resolvePrice } from '../public/shared/calc.js';
 import { withinLimit } from '../src/routes/storeCatalog.js';
 import jwt from 'jsonwebtoken';
 import { roleFor } from '../src/sso.js';
+import { backupStore, backupTenant, runBackups } from '../src/regions.js';
 
 const run = crypto.randomBytes(3).toString('hex');
 const A = { slug: `test-a-${run}`, email: `owner-a-${run}@example.test` };
@@ -64,7 +65,7 @@ function emailedToken(to, kind) {
 async function signup(t) {
   const r = await call('/auth/signup', { method: 'POST', body: {
     business_name: `Test ${t.slug}`, slug: t.slug, email: t.email, password: 'password123', owner_name: 'Owner',
-    currency: 'USD', timezone: 'UTC', tax_name: 'VAT', tax_rate: 10, owner_pin: '9999',
+    currency: 'USD', timezone: 'UTC', tax_name: 'VAT', tax_rate: 10, owner_pin: '9999', ...(t.region ? { region: t.region } : {}),
   } });
   assert.equal(r.status, 201, JSON.stringify(r.data));
   assert.equal(r.data.verify_required, true);
@@ -91,8 +92,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -2872,3 +2873,85 @@ test('SSO: OpenID Connect sign-in with signed ID tokens, JIT provisioning, roles
   delete process.env.SSO_ALLOW_LOCAL_HTTP;
 });
 
+// ---------------------------------------------------------------- US-1404 data residency
+
+test('data regions: pinned at creation, other regions sent elsewhere, backups only in the region', async () => {
+  const pub = (await call('/public/regions')).data;
+  assert.deepEqual(pub.regions.map((r) => r.code), ['af-south', 'eu-central', 'us-east']);
+  assert.ok(pub.regions.every((r) => r.served_here));
+
+  const O = { slug: `test-o-${run}`, email: `owner-o-${run}@example.test`, region: 'eu-central' };
+  await signup(O);
+  const me = (await call('/auth/me', { token: O.token })).data;
+  assert.equal(me.tenant.region_code, 'eu-central');
+  assert.equal(me.tenant.region_location, 'Frankfurt, Germany');
+  const bad = await call('/auth/signup', { method: 'POST', body: { business_name: 'X', slug: `test-p-${run}`, email: `owner-p-${run}@example.test`,
+    password: 'password123', region: 'mars-north' } });
+  assert.equal(bad.status, 400);
+
+  // A region this deployment does not serve: sent to its address, nothing stored here.
+  process.env.SERVED_REGIONS = 'af-south,eu-central';
+  try {
+    const away = await call('/auth/signup', { method: 'POST', body: { business_name: 'US shop', slug: `test-p-${run}`, email: `owner-p-${run}@example.test`,
+      password: 'password123', region: 'us-east' } });
+    assert.equal(away.status, 421);
+    assert.equal(away.data.app_url, 'https://us.tillcloud.app');
+    assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM tenants WHERE slug = $1', [`test-p-${run}`])).rows[0].n, 0);
+    assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM users WHERE email = $1', [`owner-p-${run}@example.test`])).rows[0].n, 0);
+  } finally {
+    delete process.env.SERVED_REGIONS;
+  }
+
+  // Pinned: not even the platform's own connection can move it.
+  await assert.rejects(adminPool.query("UPDATE tenants SET region_code = 'us-east' WHERE id = $1", [O.id]), /fixed when it is created/);
+  await call('/tenant', { token: O.token, method: 'PUT', body: { name: 'Renamed', region_code: 'us-east' } });
+  assert.equal((await adminPool.query('SELECT region_code FROM tenants WHERE id = $1', [O.id])).rows[0].region_code, 'eu-central');
+
+  // Backups go to the region's own storage.
+  const api = (path, method = 'GET', body) => call(path, { token: O.token, method, body });
+  const b = await api('/data-region/backup', 'POST');
+  assert.equal(b.status, 201, JSON.stringify(b.data));
+  assert.equal(b.data.region_code, 'eu-central');
+  assert.equal(b.data.location, 's3://tillcloud-backups-eu-central-1');
+  assert.match(b.data.object_key, new RegExp(`^eu-central/${O.id}/`));
+  const stored = backupStore.objects.get(`${b.data.location}/${b.data.object_key}`);
+  assert.ok(stored, 'written to the EU bucket');
+  assert.equal(crypto.createHash('sha256').update(stored).digest('hex'), b.data.sha256);
+  const content = JSON.parse(zlib.gunzipSync(stored));
+  assert.equal(content.business[0].slug, O.slug);
+  assert.equal(content.products.length, 1);
+  assert.ok(![...backupStore.objects.keys()].some((k) => k.includes(O.id) && !k.startsWith('s3://tillcloud-backups-eu-central-1/')));
+  // Storage in another region refuses the write.
+  await assert.rejects(backupStore.put('eu-central', 's3://tillcloud-backups-us-east-1', 'x', Buffer.from('x')), /not backup storage in eu-central/);
+  // A failed upload is recorded and reported.
+  backupStore.failNext = 1;
+  const failed = await api('/data-region/backup', 'POST');
+  assert.equal(failed.status, 502);
+  assert.match(failed.data.error, /did not accept/);
+  const view = (await api('/data-region')).data;
+  assert.equal(view.region.code, 'eu-central');
+  assert.deepEqual(view.backups.map((x) => x.status), ['failed', 'completed']);
+
+  // The daily job skips businesses backed up today and expires old backups.
+  await adminPool.query("UPDATE tenant_backups SET expires_at = now() - interval '1 minute' WHERE id = $1", [b.data.id]);
+  await adminPool.query("UPDATE tenant_backups SET created_at = now() - interval '2 days' WHERE tenant_id = $1", [O.id]);
+  process.env.SERVED_REGIONS = 'eu-central';
+  try {
+    const r = await runBackups();
+    assert.ok(r.expired >= 1);
+    assert.equal(backupStore.objects.has(`${b.data.location}/${b.data.object_key}`), false, 'expired backups are deleted');
+    assert.equal((await adminPool.query("SELECT count(*)::int AS n FROM tenant_backups WHERE tenant_id = $1 AND status = 'completed'", [O.id])).rows[0].n, 1);
+    assert.equal((await adminPool.query("SELECT count(*)::int AS n FROM tenant_backups WHERE tenant_id = $1 AND status = 'completed' AND region_code <> 'eu-central'", [A.id])).rows[0].n, 0,
+      'businesses in regions not served here are left to their own region');
+    // A business in a region this deployment does not serve is never backed up from here.
+    const off = await backupTenant(A.id);
+    assert.equal(off.status, 'failed');
+    assert.match(off.error, /does not serve af-south/);
+  } finally {
+    delete process.env.SERVED_REGIONS;
+  }
+  // Platform admins see each business's region.
+  const adminEmail = `padmin-${run}@example.test`;
+  const admin = (await call('/auth/login', { method: 'POST', body: { email: adminEmail, password: 'admin-pass-1' } })).data.token;
+  if (admin) assert.equal((await call('/platform/tenants', { token: admin })).data.tenants.find((t) => t.slug === O.slug).region_code, 'eu-central');
+});

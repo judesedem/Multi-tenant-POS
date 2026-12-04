@@ -33,7 +33,10 @@ export function render(root) {
           ${[...new Set([data.currency, ...CURRENCIES])].map((c) => `<option ${c === data.currency ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
       </div>
       <label class="field"><span>Timezone</span><select name="timezone">
-        ${zones.map((z) => `<option ${z === data.timezone ? 'selected' : ''}>${esc(z)}</option>`).join('')}</select></label>`,
+        ${zones.map((z) => `<option ${z === data.timezone ? 'selected' : ''}>${esc(z)}</option>`).join('')}</select></label>
+      <label class="field"><span>Where your data is kept</span><select name="region" data-regions>
+        <option value="${esc(data.region || '')}">Loading regions…</option></select>
+        <span class="muted small">Your data and its backups stay in this region. It cannot be changed later.</span></label>`,
     () => `
       <h1>Tax and first store</h1>
       <div class="form-grid">
@@ -75,6 +78,14 @@ export function render(root) {
         </div>
       </div>`;
     const form = root.querySelector('[data-form]');
+    // US-1404: data regions.
+    const regionSelect = form.querySelector('[data-regions]');
+    if (regionSelect) {
+      api('/public/regions').then(({ regions, default: def }) => {
+        const chosen = data.region || def;
+        regionSelect.innerHTML = regions.map((r) => `<option value="${esc(r.code)}" ${r.code === chosen ? 'selected' : ''}>${esc(r.name)} (${esc(r.location)})</option>`).join('');
+      }).catch(() => {});
+    }
     const nameInput = form.querySelector('[name=business_name]');
     const slugInput = form.querySelector('[name=slug]');
     if (nameInput && slugInput) {
@@ -116,6 +127,8 @@ export function render(root) {
         }
         await signIn(res.token);
       } catch (err) {
+        // US-1404: a region run by another TillCloud deployment.
+        if (err.status === 421 && err.data?.app_url) return draw(`${err.message}. Open ${err.data.app_url}/#/signup to continue.`);
         draw(err.message);
       }
     });
