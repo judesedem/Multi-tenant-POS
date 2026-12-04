@@ -38,17 +38,18 @@ Every staff password is `password123`.
 - `admin@tillcloud.test` / `admin12345` opens the platform console, where tenants can be suspended and reactivated.
 - Till PINs (use **Switch user** and the manager-approval prompts): owner `1111`, manager `2222`, cashier `3333`.
 
-Each business has about 30 days of trading history: sales, split tenders, discounts, refunds, shifts with cash counts, paid-outs and audit entries. Today's shifts are left open so you can sell straight away. All demo data is fictional.
+Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yesterday, and a few items are deliberately low or out of stock so the alerts have something to show. The café and salon don't track stock (drinks are made to order and services aren't stock). Each business has about 30 days of trading history: sales, split tenders, discounts, refunds, shifts with cash counts, paid-outs and audit entries. Today's shifts are left open so you can sell straight away. All demo data is fictional.
 
 ## What the MVP covers
 
 | Area | Backlog stories |
 |---|---|
-| Self-serve sign-up wizard (resumable), business profile, 14-day trial | US-101, 102, 104, 1103 |
+| Self-serve sign-up wizard (resumable) with email confirmation before first login, business profile, 14-day trial, password reset by email | US-101, 102, 104, 1103 |
 | Tenant isolation with PostgreSQL RLS, plus automated cross-tenant tests | US-103 |
 | Roles (owner, manager, cashier, accountant, read-only), staff invites, till PIN with lockout, manager PIN approvals | US-201, 202, 204, 205 |
 | Stores, registers, products, variants, categories, tax rates (inclusive or exclusive), CSV import with dry run | US-301, 302, 303, 304, 307 |
 | Till: scan, tap or search; quantities; line and basket discounts; hold and recall; void; refunds against the receipt; printable receipts | US-401 to 407 |
+| Inventory: stock per store and variant, updated by every sale and refund; overselling refused unless the business allows it; adjustments with reasons and full history; reorder points with dashboard and email alerts; opening stock and CSV `stock` column | US-601, 602, 603 |
 | Cash, card and mobile money tenders, split payments, shifts, paid-outs and cash drops, drawer reconciliation | US-501, 504, 505, 506, 408 |
 | Offline selling: catalog cached on the device, sales queued and synced with idempotency keys | US-901, 902 |
 | Dashboard, sales by product, category, cashier, store, day or payment method, profit, tax report, CSV export | US-801, 802, 803, 804 |
@@ -60,6 +61,9 @@ Each business has about 30 days of trading history: sales, split tenders, discou
 - **Card and mobile-money payments** don't call a real provider. Entering the reference `DECLINE` simulates a declined payment.
 - **Subscription payments** are simulated too.
 - **Emailed receipts and staff invitations** are written to the audit log, and new staff get a one-time temporary password shown on screen.
+- **Sign-up confirmation emails** are printed in the app log too (look for `#/verify/...`). Demo accounts and staff added by an owner count as already confirmed.
+- **Low-stock alert emails** to owners and managers are printed in the app log as well.
+- **Password reset emails** ("Forgot password?" on the sign-in and sign-up pages) are printed in the app log instead of being sent. Run `./build.sh logs` and open the `#/reset/...` link shown there. Links work once, expire after 30 minutes, and resetting signs out every existing session.
 
 ## Architecture
 

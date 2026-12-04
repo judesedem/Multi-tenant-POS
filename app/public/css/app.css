@@ -68,6 +68,19 @@ input:focus, select:focus, textarea:focus, .btn:focus-visible { outline: 2px sol
 .checkbox { display: flex; gap: .5rem; align-items: center; font-weight: 500; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: .9rem; }
 .error-text { color: var(--danger); font-size: .9rem; }
+.stack > .field-hint { margin-top: .35rem; }
+.field-hint.right { text-align: right; }
+button.link { background: none; border: 0; padding: 0; font: inherit; color: var(--brand); text-decoration: underline; cursor: pointer; }
+button.link:disabled { opacity: .5; cursor: default; }
+.text-warn { color: var(--warn); }
+.nowrap { white-space: nowrap; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.text-danger { color: var(--danger); }
+.fieldset { border: 1px solid var(--line); border-radius: var(--radius); padding: .75rem 1rem 1rem; margin: 0; }
+.fieldset legend { font-weight: 600; font-size: .9rem; padding: 0 .3rem; }
+.stock-tag { display: block; font-size: .72rem; font-weight: 600; color: var(--muted); }
+.stock-tag.low { color: var(--warn); }
+.stock-tag.out { color: var(--danger); }
 
 /* ---------------------------------------------------------------- shell */
 .shell { display: grid; grid-template-rows: auto 1fr; height: 100vh; }

@@ -5,10 +5,15 @@ import { esc, pinPad, toast, errorToast } from './ui.js';
 const ROUTES = {
   login: { load: () => import('./views/login.js'), public: true },
   signup: { load: () => import('./views/signup.js'), public: true },
+  forgot: { load: () => import('./views/forgot.js'), public: true },
+  // Opened from an email, possibly in a browser that is already signed in.
+  reset: { load: () => import('./views/reset.js'), public: true, anyone: true },
+  verify: { load: () => import('./views/verify.js'), public: true, anyone: true },
   pos: { load: () => import('./views/pos.js'), label: 'Sell', perm: 'pos.sell', full: true },
   sales: { load: () => import('./views/sales.js'), label: 'Sales', perm: 'sales.view' },
   shift: { load: () => import('./views/shift.js'), label: 'Shift', perm: 'shift.operate' },
   products: { load: () => import('./views/products.js'), label: 'Products', perm: 'products.manage' },
+  inventory: { load: () => import('./views/inventory.js'), label: 'Inventory', perm: 'inventory.manage' },
   reports: { load: () => import('./views/reports.js'), label: 'Reports', perm: 'reports.view' },
   staff: { load: () => import('./views/staff.js'), label: 'Staff', perm: 'staff.manage' },
   settings: { load: () => import('./views/settings.js'), label: 'Settings', perm: null },
@@ -64,9 +69,9 @@ async function route() {
       return signOut();
     }
   }
-  if (state.me && (!def || def.public)) return go(defaultRoute());
+  if (state.me && (!def || (def.public && !def.anyone))) return go(defaultRoute());
   if (state.me && def.platform && !state.me.is_platform_admin) return go(defaultRoute());
-  if (state.me?.scope === 'platform' && !def.platform) return go('platform');
+  if (state.me?.scope === 'platform' && !def.platform && !def.anyone) return go('platform');
   if (def.perm && !can(def.perm)) return go(defaultRoute());
 
   currentView?.destroy?.();

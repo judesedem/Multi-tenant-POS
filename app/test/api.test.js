@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { createApp } from '../src/server.js';
 import { adminPool, withTenant, appPool, closePools } from '../src/db.js';
 import { migrate } from '../src/migrate.js';
+import { outbox } from '../src/mailer.js';
 
 const run = crypto.randomBytes(3).toString('hex');
 const A = { slug: `test-a-${run}`, email: `owner-a-${run}@example.test` };
@@ -23,17 +24,28 @@ async function call(path, { token, method = 'GET', body } = {}) {
   return { status: res.status, data };
 }
 
+function emailedToken(to, kind) {
+  const mail = outbox.findLast((m) => m.to === to && m.text.includes(`#/${kind}/`));
+  assert.ok(mail, `a ${kind} email was sent to ${to}`);
+  return mail.text.match(new RegExp(`#/${kind}/([a-f0-9]{64})`))[1];
+}
+
 async function signup(t) {
   const r = await call('/auth/signup', { method: 'POST', body: {
     business_name: `Test ${t.slug}`, slug: t.slug, email: t.email, password: 'password123', owner_name: 'Owner',
     currency: 'USD', timezone: 'UTC', tax_name: 'VAT', tax_rate: 10, owner_pin: '9999',
   } });
   assert.equal(r.status, 201, JSON.stringify(r.data));
-  t.token = r.data.token;
+  assert.equal(r.data.verify_required, true);
+  const v = await call('/auth/verify', { method: 'POST', body: { token: emailedToken(t.email, 'verify') } });
+  assert.equal(v.status, 200, JSON.stringify(v.data));
+  t.token = v.data.token;
   t.register = r.data.register_id;
   const me = await call('/auth/me', { token: t.token });
   t.id = me.data.tenant.id;
-  const p = await call('/products', { token: t.token, method: 'POST', body: { name: 'Widget', sku: 'W-1', price: '10.00', cost: '4' } });
+  t.store = me.data.stores[0].id;
+  const p = await call('/products', { token: t.token, method: 'POST', body: {
+    name: 'Widget', sku: 'W-1', price: '10.00', cost: '4', opening_stock: 100 } });
   assert.equal(p.status, 201, JSON.stringify(p.data));
   t.product = p.data.id;
 }
@@ -48,7 +60,7 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -159,13 +171,78 @@ test('cashier needs a manager PIN for a big discount and for refunds', async () 
   assert.equal(staff.status, 403);
 });
 
+// ---------------------------------------------------------------- EP-06 inventory
+
+test('inventory: sales and refunds move stock, overselling is refused, adjustments are recorded', async () => {
+  const stockOf = async (productId) => {
+    const r = await call(`/inventory?store_id=${A.store}`, { token: A.token });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    return r.data.rows.find((x) => x.id === productId)?.qty;
+  };
+  // Widget: opened with 100, sold 3 and 1, one refunded back to the shelf.
+  assert.equal(await stockOf(A.product), 97);
+
+  const g = await call('/products', { token: A.token, method: 'POST', body: {
+    name: 'Gadget', sku: 'G-1', price: '2.00', opening_stock: 5, reorder_point: 3, reorder_qty: 12 } });
+  assert.equal(g.status, 201, JSON.stringify(g.data));
+  const sell = (qty, extra = {}) => call('/sales', { token: A.token, method: 'POST', body: {
+    idempotency_key: crypto.randomUUID(), register_id: A.register, lines: [{ product_id: g.data.id, qty }],
+    payments: [{ method: 'cash', amount_cents: 10000 }], ...extra } });
+
+  const first = await sell(3);
+  assert.equal(first.status, 201, JSON.stringify(first.data));
+  assert.equal(await stockOf(g.data.id), 2);
+  const alert = outbox.findLast((m) => m.to === A.email && m.subject.startsWith('Low stock'));
+  assert.ok(alert, 'owner is emailed when an item reaches its reorder point');
+  assert.match(alert.text, /Gadget: 2 left \(reorder at 3, usual order 12\)/);
+
+  const oversell = await sell(3);
+  assert.equal(oversell.status, 409);
+  assert.match(oversell.data.error, /Only 2 of "Gadget" left/);
+  assert.equal(await stockOf(g.data.id), 2, 'a refused sale changes nothing');
+
+  // A sale rung up while the till was offline has already happened.
+  assert.equal((await sell(3, { offline: true })).status, 201);
+  assert.equal(await stockOf(g.data.id), -1);
+
+  const adjust = (body) => call('/inventory/adjustments', { token: A.token, method: 'POST',
+    body: { store_id: A.store, product_id: g.data.id, ...body } });
+  assert.equal((await adjust({ mode: 'count', qty: 10 })).data.after, 10);
+  assert.equal((await adjust({ reason: 'received', qty: 5, note: 'Invoice 42' })).data.after, 15);
+  assert.equal((await adjust({ reason: 'damaged', qty: 2 })).data.after, 13, 'damage always removes stock');
+  assert.equal((await adjust({ reason: 'other', qty: 1 })).status, 400, 'other needs a note');
+  assert.equal((await adjust({ reason: 'made-up', qty: 1 })).status, 400);
+
+  // Refund without restocking (damaged goods) leaves stock alone.
+  const line = first.data.lines[0];
+  const refund = await call(`/sales/${first.data.id}/refund`, { token: A.token, method: 'POST', body: {
+    register_id: A.register, method: 'cash', reason: 'Damaged item', restock: false, lines: [{ line_id: line.id, qty: 1 }] } });
+  assert.equal(refund.status, 201, JSON.stringify(refund.data));
+  assert.equal(await stockOf(g.data.id), 13);
+
+  const moves = await call(`/inventory/movements?product_id=${g.data.id}`, { token: A.token });
+  assert.deepEqual(moves.data.map((m) => m.reason), ['damaged', 'received', 'count', 'sale', 'sale', 'opening']);
+  assert.deepEqual(moves.data.map((m) => m.qty_after), [13, 15, 10, -1, 2, 5]);
+
+  const dash = await call('/reports/dashboard', { token: A.token });
+  assert.equal(dash.data.low_stock_count, 0, 'back above the reorder point');
+
+  // Access: cashiers cannot manage stock, other tenants cannot see it, history cannot be rewritten.
+  const cashier = (await call('/auth/pin', { token: A.token, method: 'POST', body: { pin: '4321' } })).data.token;
+  assert.equal((await call(`/inventory?store_id=${A.store}`, { token: cashier })).status, 403);
+  assert.equal((await call(`/inventory?store_id=${A.store}`, { token: B.token })).status, 404);
+  await assert.rejects(withTenant(A.id, (c) => c.query('UPDATE stock_movements SET change = 1')), /permission denied/);
+});
+
 test('shift close computes expected cash and variance', async () => {
   const cur = await call(`/shifts/current?register_id=${A.register}`, { token: A.token });
-  // float 100.00 + 33.00 + 10.00 (two cash sales, net of change) - 11.00 refund
-  assert.equal(cur.data.expected_cash_cents, 10000 + 3300 + 550 - 1100);
-  const closed = await call(`/shifts/${cur.data.id}/close`, { token: A.token, method: 'POST', body: { counted_cash_cents: 12700 } });
+  // float 100.00 + 33.00 + 5.50 (two widget sales, net of change) - 11.00 refund
+  // + 2 x 6.60 (gadget sales in the inventory test; the oversell was refused) - 2.20 gadget refund
+  const expected = 10000 + 3300 + 550 - 1100 + 2 * 660 - 220;
+  assert.equal(cur.data.expected_cash_cents, expected);
+  const closed = await call(`/shifts/${cur.data.id}/close`, { token: A.token, method: 'POST', body: { counted_cash_cents: 13800 } });
   assert.equal(closed.status, 200);
-  assert.equal(closed.data.variance_cents, 12700 - (10000 + 3300 + 550 - 1100));
+  assert.equal(closed.data.variance_cents, 13800 - expected);
 });
 
 test('audit log records the refund and cannot be altered by the app role', async () => {
@@ -180,4 +257,71 @@ test('platform admin can suspend a tenant, which blocks its users', async () => 
   assert.equal(r.status, 403);
   const login = await call('/auth/login', { method: 'POST', body: { email: B.email, password: 'password123' } });
   assert.equal(login.status, 403);
+});
+
+// ---------------------------------------------------------------- password reset
+
+test('forgot password: same reply for unknown emails, single-use link, old sessions revoked', async () => {
+  const unknown = await call('/auth/forgot', { method: 'POST', body: { email: `nobody-${run}@example.test` } });
+  const known = await call('/auth/forgot', { method: 'POST', body: { email: A.email } });
+  assert.equal(unknown.status, 200);
+  assert.deepEqual(unknown.data, known.data);
+
+  assert.ok(!outbox.some((m) => m.to === `nobody-${run}@example.test`));
+  const token = emailedToken(A.email, 'reset');
+  const stored = await adminPool.query(
+    'SELECT token_hash FROM password_resets r JOIN users u ON u.id = r.user_id WHERE u.email = $1', [A.email]);
+  assert.notEqual(stored.rows[0].token_hash, token, 'only a hash of the token is stored');
+
+  assert.equal((await call('/auth/reset', { method: 'POST', body: { token, password: 'short' } })).status, 400);
+  assert.equal((await call('/auth/reset', { method: 'POST', body: { token: 'a'.repeat(64), password: 'new-password-1' } })).status, 400);
+
+  // Make sure the old session was issued at least a second before the reset.
+  await new Promise((r) => setTimeout(r, 1100));
+  const ok = await call('/auth/reset', { method: 'POST', body: { token, password: 'new-password-1' } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  const reuse = await call('/auth/reset', { method: 'POST', body: { token, password: 'new-password-2' } });
+  assert.equal(reuse.status, 400, 'a link works only once');
+
+  assert.equal((await call('/products', { token: A.token })).status, 401, 'old session is signed out');
+  assert.equal((await call('/auth/login', { method: 'POST', body: { email: A.email, password: 'password123' } })).status, 401);
+  const login = await call('/auth/login', { method: 'POST', body: { email: A.email, password: 'new-password-1' } });
+  assert.equal(login.status, 200);
+  assert.equal((await call('/products', { token: login.data.token })).status, 200);
+
+  const audit = await withTenant(A.id, async (c) =>
+    (await c.query("SELECT 1 FROM audit_log WHERE action = 'auth.password_reset'")).rowCount);
+  assert.equal(audit, 1);
+});
+
+test('the app role cannot read password reset tokens', async () => {
+  await assert.rejects(appPool.query('SELECT * FROM password_resets'), /permission denied/);
+});
+
+// ---------------------------------------------------------------- US-101 email verification
+
+test('sign-up: no session until the email is confirmed; the link works once', async () => {
+  const email = `owner-c-${run}@example.test`;
+  const r = await call('/auth/signup', { method: 'POST', body: {
+    business_name: 'Test C', slug: `test-c-${run}`, email, password: 'password123', currency: 'USD', timezone: 'UTC' } });
+  assert.equal(r.status, 201);
+  assert.equal(r.data.token, undefined, 'no session before confirmation');
+
+  const login = await call('/auth/login', { method: 'POST', body: { email, password: 'password123' } });
+  assert.equal(login.status, 403);
+  assert.equal(login.data.verify_required, true);
+  const wrong = await call('/auth/login', { method: 'POST', body: { email, password: 'wrong-password' } });
+  assert.equal(wrong.status, 401, 'a wrong password does not reveal the account is unconfirmed');
+
+  const first = emailedToken(email, 'verify');
+  assert.equal((await call('/auth/verify/resend', { method: 'POST', body: { email } })).status, 200);
+  const second = emailedToken(email, 'verify');
+  assert.notEqual(first, second);
+  assert.equal((await call('/auth/verify', { method: 'POST', body: { token: first } })).status, 400, 'resending replaces the old link');
+
+  const v = await call('/auth/verify', { method: 'POST', body: { token: second } });
+  assert.equal(v.status, 200);
+  assert.equal((await call('/auth/me', { token: v.data.token })).data.tenant.slug, `test-c-${run}`);
+  assert.equal((await call('/auth/verify', { method: 'POST', body: { token: second } })).status, 400);
+  assert.equal((await call('/auth/login', { method: 'POST', body: { email, password: 'password123' } })).status, 200);
 });

@@ -88,14 +88,23 @@ function refund(sale, reload) {
         <label class="field"><span>Reason</span><select name="reason">
           <option>Damaged item</option><option>Customer changed mind</option><option>Wrong item</option><option>Expired</option><option>Other</option></select></label>
       </div>
+      <label class="checkbox"><input type="checkbox" name="restock" checked> Put the returned items back in stock</label>
       <p class="muted small">Refunds are taken from register ${esc(register.name)}. Cashiers need a manager PIN.</p></form>`,
     foot: '<button class="btn" data-close>Cancel</button><button class="btn danger solid" data-go>Refund</button>',
-    onOpen: (el, close) => el.querySelector('[data-go]').addEventListener('click', async () => {
+    onOpen: (el, close) => {
+      const form = el.querySelector('[data-f]');
+      // Damaged or expired goods cannot be sold again.
+      form.reason.addEventListener('change', () => {
+        form.restock.checked = !['Damaged item', 'Expired'].includes(form.reason.value);
+      });
+      form.restock.checked = !['Damaged item', 'Expired'].includes(form.reason.value);
+      el.querySelector('[data-go]').addEventListener('click', async () => {
       const f = el.querySelector('[data-f]');
       const lines = [...f.querySelectorAll('[data-line]')].map((i) => ({ line_id: i.dataset.line, qty: Number(i.value) || 0 }))
         .filter((l) => l.qty > 0);
       if (!lines.length) return toast('Enter a quantity to refund', 'error');
-      const body = { register_id: register.id, lines, method: f.method.value, reason: f.reason.value, idempotency_key: crypto.randomUUID() };
+      const body = { register_id: register.id, lines, method: f.method.value, reason: f.reason.value, restock: f.restock.checked,
+        idempotency_key: crypto.randomUUID() };
       try {
         const r = await withApproval((pin) => api(`/sales/${sale.id}/refund`, { method: 'POST', body: { ...body, approval_pin: pin } }), 'this refund');
         close();
@@ -109,6 +118,7 @@ function refund(sale, reload) {
       } catch (err) {
         if (err.message !== 'Approval cancelled') errorToast(err);
       }
-    }),
+    });
+    },
   });
 }

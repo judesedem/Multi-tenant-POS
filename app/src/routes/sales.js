@@ -4,6 +4,7 @@ import { requirePermission, resolveApproval } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, int, notFound, str, tx, uuid, date } from '../http.js';
 import { DISCOUNT_LIMIT_PCT, can } from '../permissions.js';
 import { computeBasket, settlePayments } from '../../public/shared/calc.js';
+import { moveStock, sendLowStockAlert, alertRecipients } from '../inventory.js';
 
 const router = Router();
 const METHODS = ['cash', 'card', 'mobile_money', 'other'];
@@ -130,6 +131,28 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
          VALUES (current_tenant_id(), $1, $2, $3, $4, $5)`,
         [sale.id, p.method, p.amount_cents, p.change_cents, authorizeExternalPayment(p)]);
     }
+    // US-601: take sold items out of this store's stock. A sale made while the
+    // till was offline has already happened, so it may take stock below zero.
+    const { allow_negative_stock: allowNegative } = (await client.query('SELECT allow_negative_stock FROM tenants')).rows[0];
+    const soldQty = new Map();
+    for (const l of basket.lines) soldQty.set(l.product_id, (soldQty.get(l.product_id) || 0) + l.qty);
+    const lowStock = [];
+    for (const [productId, qty] of soldQty) {
+      const p = products.get(productId);
+      if (!p.track_stock) continue;
+      const move = await moveStock(client, { storeId: register.store_id, product: p, change: -qty, reason: 'sale',
+        saleId: sale.id, memberId: req.auth.memberId, allowNegative: allowNegative || Boolean(b.offline) });
+      if (move.crossedReorderPoint) {
+        lowStock.push({ label: p.variant_name ? `${p.name} (${p.variant_name})` : p.name, qty: move.after,
+          reorder_point: p.reorder_point, reorder_qty: p.reorder_qty });
+      }
+    }
+    const alert = lowStock.length ? {
+      items: lowStock,
+      recipients: await alertRecipients(client),
+      store: (await client.query('SELECT name FROM stores WHERE id = $1', [register.store_id])).rows[0].name,
+    } : null;
+
     if (approvedBy && approvedBy !== req.auth.memberId) {
       await audit(client, req, 'sale.discount_approved', 'sale', sale.id, { approved_by: approvedBy, pct: basket.max_discount_pct });
     }
@@ -137,8 +160,9 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       // Stand-in for the email provider (US-407).
       await audit(client, req, 'receipt.emailed', 'sale', sale.id, { to: b.customer_email });
     }
-    return { id: sale.id, replayed: false };
+    return { id: sale.id, replayed: false, alert };
   });
+  if (result.alert) sendLowStockAlert(result.alert.recipients, result.alert.store, result.alert.items);
 
   const sale = await tx(req, (client) => loadSale(client, result.id));
   res.status(result.replayed ? 200 : 201).json({ ...sale, replayed: result.replayed });
@@ -209,6 +233,8 @@ router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
   const registerId = uuid(b.register_id, 'register_id');
   const method = METHODS.includes(b.method) ? b.method : 'cash';
   const reason = str(b.reason, { field: 'Reason', required: true, max: 200 });
+  // Returned items go back on the shelf unless they are damaged.
+  const restock = b.restock === undefined ? true : Boolean(b.restock);
   if (!Array.isArray(b.lines) || !b.lines.length) throw badRequest('Choose at least one item to refund');
 
   const refundId = await tx(req, async (client) => {
@@ -260,8 +286,20 @@ router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
     await client.query(
       `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, reference)
        VALUES (current_tenant_id(), $1, $2, $3, $4)`, [refund.id, method, total, `REFUND ${original.receipt_no}`]);
+    if (restock) {
+      const ids = [...new Set(refundLines.map((l) => l.product_id).filter(Boolean))];
+      const tracked = new Map((await client.query(
+        'SELECT * FROM products WHERE id = ANY($1::uuid[]) AND track_stock', [ids])).rows.map((p) => [p.id, p]));
+      for (const l of refundLines) {
+        const p = tracked.get(l.product_id);
+        if (p) {
+          await moveStock(client, { storeId: register.store_id, product: p, change: -l.qty, reason: 'refund',
+            saleId: refund.id, memberId: req.auth.memberId });
+        }
+      }
+    }
     await audit(client, req, 'sale.refunded', 'sale', id,
-      { refund_id: refund.id, receipt_no: receiptNo, total_cents: total, reason, approved_by: approvedBy });
+      { refund_id: refund.id, receipt_no: receiptNo, total_cents: total, reason, approved_by: approvedBy, restocked: restock });
     return refund.id;
   });
   res.status(201).json(await tx(req, (c) => loadSale(c, refundId)));

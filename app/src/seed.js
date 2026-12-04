@@ -161,7 +161,7 @@ const TENANTS = [
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -190,7 +190,7 @@ async function seedTenant(def, index) {
     const base = await provisionTenant(client, {
       ...def, owner_name: def.owner.name, email: def.owner.email, password: DEMO_PASSWORD, owner_pin: def.owner.pin,
       store_name: def.stores[0].name, register_name: def.stores[0].registers[0], categories: def.categories,
-      trial_ends_at: trialEnds, created_at: createdAt,
+      trial_ends_at: trialEnds, created_at: createdAt, email_verified: true,
     });
     const tid = base.tenant.id;
     const q = (sql, params) => client.query(sql, params);
@@ -442,7 +442,37 @@ async function seedTenant(def, index) {
         { reason: 'Customer left', total_cents: sellable[1].price_cents * 2 }, new Date(now.getTime() - 86_400_000)]);
     }
 
-    return { slug: def.slug, ...stats, products: sellable.length, registers: registers.length, staff: members.length };
+    // Inventory (US-601, US-603). Shops and pharmacies count stock; café drinks
+    // are made to order and salon services are not stock, so they are untracked.
+    // Quantities come from a stock take yesterday; a few items are deliberately
+    // low or out so the alerts have something to show.
+    const tracksStock = ['retail', 'pharmacy'].includes(def.business_type);
+    await q('UPDATE products SET track_stock = $2 WHERE tenant_id = $1', [tid, tracksStock]);
+    let stocked = 0;
+    if (tracksStock) {
+      const storeIds = [...new Set(registers.map((r) => r.storeId))];
+      const countedAt = new Date(now.getTime() - 86_400_000);
+      for (const [pi, p] of sellable.entries()) {
+        const reorderPoint = 5 + Math.floor(rand() * 10);
+        await q('UPDATE products SET reorder_point = $2, reorder_qty = $3 WHERE id = $1',
+          [p.id, reorderPoint, reorderPoint * 4]);
+        for (const [si, storeId] of storeIds.entries()) {
+          let qty = reorderPoint + 4 + Math.floor(rand() * 50);
+          if (si === 0 && pi % 7 === 3) qty = Math.max(1, reorderPoint - 2); // low
+          if (si === 0 && pi === 5) qty = 0; // out of stock
+          await q('INSERT INTO stock_levels (tenant_id, store_id, product_id, qty, updated_at) VALUES ($1, $2, $3, $4, $5)',
+            [tid, storeId, p.id, qty, countedAt]);
+          if (qty) {
+            await q(`INSERT INTO stock_movements (tenant_id, store_id, product_id, change, qty_after, reason, note, member_id, created_at)
+                     VALUES ($1, $2, $3, $4, $4, 'count', 'Stock take', $5, $6)`,
+            [tid, storeId, p.id, qty, manager.id, countedAt]);
+          }
+          stocked++;
+        }
+      }
+    }
+
+    return { slug: def.slug, ...stats, products: sellable.length, registers: registers.length, staff: members.length, stocked };
   });
 }
 
@@ -467,7 +497,7 @@ export async function seed({ resetFirst = false } = {}) {
     const started = Date.now();
     const r = await seedTenant(def, i);
     console.log(`[seed] ${r.slug}: ${r.sales} sales, ${r.refunds} refunds, ${r.products} products, ` +
-      `${r.registers} registers, ${r.staff} staff (${((Date.now() - started) / 1000).toFixed(1)}s)`);
+      `${r.registers} registers, ${r.staff} staff, ${r.stocked} stock levels (${((Date.now() - started) / 1000).toFixed(1)}s)`);
   }
 
   console.log(`

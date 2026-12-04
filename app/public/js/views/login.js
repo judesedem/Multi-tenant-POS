@@ -1,6 +1,8 @@
 import { api } from '../api.js';
 import { signIn } from '../app.js';
 import { esc, formValues } from '../ui.js';
+import { rememberEmail } from './forgot.js';
+import { checkEmailHtml, bindResend } from './verify.js';
 
 export function render(root) {
   root.innerHTML = `
@@ -11,6 +13,7 @@ export function render(root) {
           <h1>Sign in</h1>
           <label class="field"><span>Email</span><input type="email" name="email" autocomplete="username" required></label>
           <label class="field"><span>Password</span><input type="password" name="password" autocomplete="current-password" required></label>
+          <p class="small field-hint right"><a href="#/forgot" data-forgot>Forgot password?</a></p>
           <label class="field"><span>Business ID <span class="muted">(optional)</span></span>
             <input type="text" name="tenant_slug" placeholder="e.g. kofis-corner" autocapitalize="off"></label>
           <p class="error-text" data-error></p>
@@ -25,6 +28,7 @@ export function render(root) {
   const error = root.querySelector('[data-error]');
   const choose = root.querySelector('[data-choose]');
   let creds = null;
+  root.querySelector('[data-forgot]').addEventListener('click', () => rememberEmail(form.querySelector('[name=email]')));
 
   async function attempt(body, path = '/auth/login') {
     error.textContent = '';
@@ -34,6 +38,17 @@ export function render(root) {
       creds = body;
       showChoices(res);
     } catch (err) {
+      if (err.data?.verify_required) {
+        form.classList.add('hidden');
+        choose.classList.remove('hidden');
+        choose.innerHTML = `${checkEmailHtml(body.email)}<button class="btn ghost" data-back>← Back</button>`;
+        bindResend(choose, body.email);
+        choose.querySelector('[data-back]').addEventListener('click', () => {
+          choose.classList.add('hidden');
+          form.classList.remove('hidden');
+        });
+        return;
+      }
       error.textContent = err.message;
     }
   }

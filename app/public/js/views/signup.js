@@ -3,6 +3,8 @@
 import { api } from '../api.js';
 import { signIn } from '../app.js';
 import { esc, formValues } from '../ui.js';
+import { rememberEmail } from './forgot.js';
+import { checkEmailHtml, bindResend } from './verify.js';
 
 const KEY = 'pos.signup.draft';
 const TYPES = [['retail', 'Retail shop'], ['restaurant', 'Restaurant'], ['cafe', 'Café'], ['pharmacy', 'Pharmacy'],
@@ -48,6 +50,8 @@ export function render(root) {
       <h1>Create your owner account</h1>
       <label class="field"><span>Your name</span><input type="text" name="owner_name" required value="${esc(data.owner_name)}"></label>
       <label class="field"><span>Email</span><input type="email" name="email" required value="${esc(data.email)}"></label>
+      <p class="muted small field-hint">Already use TillCloud with this email? Enter that account's password to add this business to it.
+        <a href="#/forgot" data-forgot>Forgot password?</a></p>
       <label class="field"><span>Password (8+ characters)</span><input type="password" name="password" minlength="8" required autocomplete="new-password"></label>
       <label class="field"><span>Till PIN (4-6 digits, for quick sign-in at the till)</span>
         <input type="password" name="owner_pin" inputmode="numeric" pattern="\\d{4,6}" autocomplete="off"></label>
@@ -62,7 +66,7 @@ export function render(root) {
           <div class="steps">${steps.map((_, i) => `<span class="${i <= step ? 'done' : ''}"></span>`).join('')}</div>
           <form class="stack" data-form novalidate>
             ${steps[step]()}
-            <p class="error-text">${esc(error)}</p>
+            <p class="error-text">${esc(error)}${/already exists/.test(error) ? ' <a href="#/forgot" data-forgot>Forgot password?</a>' : ''}</p>
             <div class="row between">
               ${step > 0 ? '<button type="button" class="btn" data-back>Back</button>' : '<a href="#/login">I already have an account</a>'}
               <button class="btn primary lg" type="submit">${step < steps.length - 1 ? 'Continue' : 'Create my business'}</button>
@@ -80,6 +84,11 @@ export function render(root) {
         if (!edited) slugInput.value = nameInput.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
       });
     }
+    form.querySelectorAll('[data-forgot]').forEach((a) => a.addEventListener('click', () => {
+      save(form);
+      persist();
+      rememberEmail(form.querySelector('[name=email]'));
+    }));
     root.querySelector('[data-back]')?.addEventListener('click', () => { save(form); step--; persist(); draw(); });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -94,6 +103,12 @@ export function render(root) {
         const res = await api('/auth/signup', { method: 'POST', body: { ...data, password: values.password, owner_pin: values.owner_pin } });
         localStorage.removeItem(KEY);
         localStorage.setItem(`pos.pending-register`, res.register_id);
+        if (res.verify_required) {
+          root.querySelector('.card').innerHTML = `
+            <div class="brand"><span class="brand-mark">T</span><span>TillCloud POS</span></div>
+            ${checkEmailHtml(res.email)}`;
+          return bindResend(root, res.email);
+        }
         await signIn(res.token);
       } catch (err) {
         draw(err.message);

@@ -25,15 +25,20 @@ export async function authenticate(req, _res, next) {
     return next(new HttpError(401, 'Your session has expired, please sign in again'));
   }
 
+  // A password reset revokes every session issued before it.
+  const revoked = (changedAt) => changedAt && claims.iat * 1000 < new Date(changedAt).getTime() - 1000;
+
   if (claims.scope === 'platform') {
-    const { rows } = await adminPool.query('SELECT id, full_name, is_platform_admin FROM users WHERE id = $1', [claims.uid]);
+    const { rows } = await adminPool.query(
+      'SELECT id, full_name, is_platform_admin, password_changed_at FROM users WHERE id = $1', [claims.uid]);
     if (!rows[0]?.is_platform_admin) return next(new HttpError(401, 'Please sign in'));
+    if (revoked(rows[0].password_changed_at)) return next(new HttpError(401, 'Your password was changed, please sign in again'));
     req.auth = { scope: 'platform', userId: rows[0].id, name: rows[0].full_name, isPlatformAdmin: true, permissions: [] };
     return next();
   }
 
   const { rows } = await adminPool.query(
-    `SELECT m.id AS member_id, m.role, m.active, u.id AS user_id, u.full_name, u.is_platform_admin,
+    `SELECT m.id AS member_id, m.role, m.active, u.id AS user_id, u.full_name, u.is_platform_admin, u.password_changed_at,
             t.id AS tenant_id, t.status, t.subscription_status, t.trial_ends_at
        FROM memberships m
        JOIN users u ON u.id = m.user_id
@@ -43,6 +48,7 @@ export async function authenticate(req, _res, next) {
   );
   const m = rows[0];
   if (!m || !m.active) return next(new HttpError(401, 'Your account is no longer active in this business'));
+  if (revoked(m.password_changed_at)) return next(new HttpError(401, 'Your password was changed, please sign in again'));
   if (m.status === 'suspended') return next(new HttpError(403, 'This business account is suspended. Please contact support.'));
 
   req.auth = {

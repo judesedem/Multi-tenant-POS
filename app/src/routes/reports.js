@@ -76,7 +76,18 @@ router.get('/dashboard', async (req, res) => {
         WHERE ${LOCAL}::date = (now() AT TIME ZONE t.timezone)::date AND ($1::uuid IS NULL OR s.store_id = $1)
         GROUP BY p.method ORDER BY net_cents DESC`, [storeId])).rows;
 
-    return { today, yesterday, daily, hourly, top, tenders };
+    // US-603: items at or below their reorder point.
+    const lowStock = (await c.query(
+      `SELECT p.id, p.name, p.variant_name, p.reorder_point, p.reorder_qty, st.id AS store_id, st.name AS store_name,
+              coalesce(sl.qty, 0) AS qty
+         FROM products p CROSS JOIN stores st
+         LEFT JOIN stock_levels sl ON sl.product_id = p.id AND sl.store_id = st.id
+        WHERE p.active AND p.track_stock AND p.reorder_point IS NOT NULL AND st.active
+          AND coalesce(sl.qty, 0) <= p.reorder_point AND ($1::uuid IS NULL OR st.id = $1)
+          AND NOT EXISTS (SELECT 1 FROM products v WHERE v.parent_id = p.id)
+        ORDER BY coalesce(sl.qty, 0) - p.reorder_point, p.name`, [storeId])).rows;
+
+    return { today, yesterday, daily, hourly, top, tenders, low_stock: lowStock.slice(0, 8), low_stock_count: lowStock.length };
   });
   res.json(out);
 });

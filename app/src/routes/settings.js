@@ -41,6 +41,7 @@ router.put('/tenant', requirePermission('settings.manage'), async (req, res) => 
     receipt_footer: str(b.receipt_footer, { field: 'Receipt footer', max: 300 }),
     timezone: str(b.timezone, { field: 'Timezone', required: true }),
     currency: str(b.currency, { field: 'Currency', required: true }).toUpperCase(),
+    allow_negative_stock: Boolean(b.allow_negative_stock),
   };
   if (!/^[A-Z]{3}$/.test(fields.currency)) throw badRequest('Currency must be a 3-letter ISO code');
   const tenant = await tx(req, async (client) => {
@@ -53,7 +54,8 @@ router.put('/tenant', requirePermission('settings.manage'), async (req, res) => 
       throw badRequest(`Unknown timezone ${fields.timezone}`);
     }
     const row = (await client.query(
-      `UPDATE tenants SET name=$1, address=$2, phone=$3, receipt_header=$4, receipt_footer=$5, timezone=$6, currency=$7
+      `UPDATE tenants SET name=$1, address=$2, phone=$3, receipt_header=$4, receipt_footer=$5, timezone=$6, currency=$7,
+              allow_negative_stock=$8
        RETURNING id, name`, Object.values(fields))).rows[0];
     await audit(client, req, 'settings.updated', 'tenant', row.id, fields);
     return row;

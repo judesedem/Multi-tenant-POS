@@ -1,6 +1,6 @@
 // Dashboard and reports (US-801, US-802, US-803, US-804).
 import { api, download } from '../api.js';
-import { state } from '../state.js';
+import { state, can } from '../state.js';
 import { esc, money, localToday, errorToast, methodName } from '../ui.js';
 
 export async function render(root) {
@@ -63,7 +63,18 @@ export async function render(root) {
           ${d.tenders.length ? d.tenders.map((t) => `<div class="hbar"><span class="lbl">${methodName(t.method)}</span>
             <span class="track"><span class="fill" style="display:block;width:${(Math.max(0, t.net_cents) / maxTender) * 100}%"></span></span>
             <span class="num small">${money(t.net_cents)}</span></div>`).join('') : '<p class="muted">No payments yet today.</p>'}</div>
-      </div>`;
+      </div>
+      ${d.low_stock_count ? `<div class="card" style="margin-top:1rem">
+        <div class="row between"><h2><span aria-hidden="true">⚠</span> Low stock: ${d.low_stock_count} item${d.low_stock_count === 1 ? '' : 's'} at or below reorder point</h2>
+          ${can('inventory.manage') ? '<a class="btn sm" href="#/inventory/low">Open inventory</a>' : ''}</div>
+        <div class="table-wrap"><table><thead><tr><th>Product</th>${stores.length > 1 ? '<th>Store</th>' : ''}
+          <th class="num">On hand</th><th class="num">Reorder at</th><th class="num">Suggested order</th></tr></thead>
+        <tbody>${d.low_stock.map((r) => `<tr><td>${esc(r.name)}${r.variant_name ? ` <span class="badge">${esc(r.variant_name)}</span>` : ''}</td>
+          ${stores.length > 1 ? `<td>${esc(r.store_name)}</td>` : ''}
+          <td class="num">${r.qty <= 0 ? `<span class="badge danger">Out · ${r.qty}</span>` : `<span class="badge warn">Low · ${r.qty}</span>`}</td>
+          <td class="num muted">${r.reorder_point}</td><td class="num">${r.reorder_qty ?? '—'}</td></tr>`).join('')}</tbody></table></div>
+        ${d.low_stock_count > d.low_stock.length ? `<p class="muted small">Showing the ${d.low_stock.length} most urgent.</p>` : ''}
+      </div>` : ''}`;
     barChart($('[data-chart]'), d.daily);
     $('[data-chart-table]').innerHTML = `<div class="table-wrap"><table><thead><tr><th>Day</th><th class="num">Transactions</th><th class="num">Net sales</th></tr></thead>
       <tbody>${d.daily.map((r) => `<tr><td>${esc(r.day.slice(0, 10))}</td><td class="num">${r.transactions}</td><td class="num">${money(r.net_cents)}</td></tr>`).join('')}</tbody></table></div>`;
