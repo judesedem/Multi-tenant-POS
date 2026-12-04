@@ -1,3 +1,4 @@
+import { containsPan } from '../pci.js';
 import { Router } from 'express';
 import { requirePermission } from '../auth.js';
 import { audit, badRequest, conflict, int, notFound, str, tx, uuid } from '../http.js';
@@ -145,6 +146,11 @@ router.post('/import', requirePermission('products.manage'), async (req, res) =>
   if (rows.length < 2) throw badRequest('The file needs a header row and at least one product');
   if (rows.length > 20001) throw badRequest('Import at most 20,000 rows at a time');
   const header = rows[0].map((h) => h.trim().toLowerCase());
+  // US-1204: the request check skips the file (barcodes are long numbers); check every other column here.
+  const bc = header.indexOf('barcode');
+  if (rows.some((r) => r.some((cell, i) => i !== bc && containsPan(cell)))) {
+    throw badRequest('The file contains what looks like a card number. Card numbers cannot be stored in TillCloud.');
+  }
   for (const col of ['name', 'sku', 'price']) {
     if (!header.includes(col)) throw badRequest(`Missing required column "${col}"`);
   }

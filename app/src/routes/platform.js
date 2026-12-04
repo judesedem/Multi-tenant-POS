@@ -291,4 +291,34 @@ router.delete('/help/:slug', async (req, res) => {
   res.status(204).end();
 });
 
+// ---------------------------------------------------------------- compliance (US-1204, US-1203)
+
+// How often each must be done, in days.
+export const COMPLIANCE = {
+  pci_saq_a: { name: 'PCI DSS SAQ A self-assessment', every_days: 365 },
+  restore_test: { name: 'Backup restore test', every_days: 92 },
+  penetration_test: { name: 'Penetration test', every_days: 365 },
+};
+export async function complianceStatus() {
+  const rows = (await adminPool.query('SELECT * FROM compliance_attestations ORDER BY completed_at DESC, created_at DESC')).rows;
+  return Object.entries(COMPLIANCE).map(([kind, c]) => {
+    const last = rows.find((r) => r.kind === kind && r.result === 'passed') || null;
+    const age = last ? Math.floor((Date.now() - Date.parse(last.completed_at)) / 86_400_000) : null;
+    return { kind, ...c, last, overdue: age === null || age > c.every_days,
+      due_on: last ? new Date(Date.parse(last.completed_at) + c.every_days * 86_400_000).toISOString().slice(0, 10) : null,
+      history: rows.filter((r) => r.kind === kind).slice(0, 10) };
+  });
+}
+router.get('/compliance', async (_req, res) => res.json(await complianceStatus()));
+router.post('/compliance', async (req, res) => {
+  const b = req.body || {};
+  if (!COMPLIANCE[b.kind]) throw badRequest(`kind must be one of ${Object.keys(COMPLIANCE).join(', ')}`);
+  const when = b.completed_at ? String(b.completed_at) : new Date().toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(when) || Date.parse(when) > Date.now()) throw badRequest('completed_at must be a date, not in the future');
+  const row = (await adminPool.query(
+    `INSERT INTO compliance_attestations (kind, completed_at, completed_by, result, evidence_url, notes) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+    [b.kind, when, req.auth.name, b.result === 'failed' ? 'failed' : 'passed', String(b.evidence_url || '').slice(0, 500), String(b.notes || '').slice(0, 2000)])).rows[0];
+  res.status(201).json(row);
+});
+
 export default router;
