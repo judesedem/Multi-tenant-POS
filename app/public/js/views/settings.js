@@ -44,6 +44,8 @@ export async function render(root) {
       <label class="field"><span>Receipt header</span><input type="text" name="receipt_header" value="${esc(t.receipt_header)}"></label>
       <label class="field"><span>Receipt footer</span><input type="text" name="receipt_footer" value="${esc(t.receipt_footer)}"></label>
       <p class="muted small">The currency cannot change after the first sale.</p>
+      <label class="checkbox"><input type="checkbox" name="allow_negative_stock" ${t.allow_negative_stock ? 'checked' : ''}>
+        Allow selling items the system shows as out of stock (stock can go below zero)</label>
       <div class="row end"><button class="btn primary">Save</button></div></form>`;
     el.querySelector('form').addEventListener('submit', async (e) => {
       e.preventDefault();

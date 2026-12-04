@@ -1,5 +1,8 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
+import { config } from '../config.js';
+import { sendMail } from '../mailer.js';
+import { issueToken, consumeToken, throttled } from '../emailTokens.js';
 import { adminPool, withAdmin, withTenant } from '../db.js';
 import { authenticate, signToken, pinLockedUntil, recordPinFailure, clearPinFailures, requireTenant } from '../auth.js';
 import { HttpError, badRequest, audit } from '../http.js';
@@ -15,7 +18,17 @@ function tenantToken(m) {
 
 // US-101 / US-102: self-serve sign-up with setup details in one request.
 router.post('/signup', async (req, res) => {
-  const result = await withAdmin((client) => provisionTenant(client, req.body || {}));
+  const result = await withAdmin(async (client) => {
+    const r = await provisionTenant(client, req.body || {});
+    if (!r.emailVerified) {
+      const user = (await client.query('SELECT id, email, full_name FROM users WHERE id = $1', [r.userId])).rows[0];
+      await sendVerification(client, user);
+    }
+    return r;
+  });
+  if (!result.emailVerified) {
+    return res.status(201).json({ verify_required: true, email: String(req.body.email).trim().toLowerCase(), register_id: result.registerId });
+  }
   res.status(201).json({
     token: signToken({ scope: 'tenant', uid: result.userId, tid: result.tenant.id, mid: result.memberId }),
     register_id: result.registerId,
@@ -32,6 +45,7 @@ router.post('/login', async (req, res) => {
   // Compare against a dummy hash when the user is unknown to keep timing similar.
   const ok = await bcrypt.compare(password, user?.password_hash || DUMMY_HASH);
   if (!user || !ok) throw new HttpError(401, 'Email or password is incorrect');
+  if (!user.email_verified_at) throw unverified();
 
   const { rows } = await adminPool.query(
     `SELECT m.id AS member_id, m.tenant_id, m.user_id, m.role, t.slug, t.name, t.status
@@ -59,6 +73,104 @@ router.post('/login', async (req, res) => {
   });
 });
 
+// ---------------------------------------------------------------- password reset
+
+// Always gives the same answer, whether or not the email has an account, so
+// it cannot be used to find out who is a customer.
+router.post('/forgot', async (req, res) => {
+  const email = emailFrom(req);
+  if (throttled(`ip:${req.ip}`, 20)) throw new HttpError(429, 'Too many requests. Please try again in a few minutes.');
+  const reply = { ok: true, message: 'If an account exists for that email, we have sent a link to reset the password.' };
+  if (throttled(`forgot:${email}`, 3)) return res.json(reply);
+
+  const user = (await adminPool.query('SELECT id, full_name, email FROM users WHERE email = $1', [email])).rows[0];
+  if (user) {
+    const token = await withAdmin((client) => issueToken(client, 'reset', user.id, config.passwordResetMinutes));
+    await sendMail({
+      to: user.email,
+      subject: 'Reset your TillCloud password',
+      text: `Hi ${user.full_name},\n\nSomeone asked to reset the password for this email address.\n`
+        + `Open this link within ${config.passwordResetMinutes} minutes to choose a new password:\n\n`
+        + `${config.appUrl}/#/reset/${token}\n\n`
+        + 'If it was not you, ignore this email. Your password has not changed.',
+    });
+  }
+  res.json(reply);
+});
+
+router.post('/reset', async (req, res) => {
+  const password = String(req.body?.password || '');
+  if (password.length < 8) throw badRequest('Password must be at least 8 characters');
+  const passwordHash = await bcrypt.hash(password, 10);
+  await withAdmin(async (client) => {
+    const userId = await consumeToken(client, 'reset', req.body?.token);
+    if (!userId) throw new HttpError(400, 'This reset link is invalid or has expired. Please ask for a new one.');
+    // Opening the emailed link also proves the person owns the address.
+    const user = (await client.query(
+      `UPDATE users SET password_hash = $1, password_changed_at = now(), email_verified_at = coalesce(email_verified_at, now())
+        WHERE id = $2 RETURNING full_name`, [passwordHash, userId])).rows[0];
+    await auditForUser(client, userId, user.full_name, 'auth.password_reset');
+  });
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------- email verification (US-101)
+
+async function sendVerification(client, user) {
+  const token = await issueToken(client, 'verify', user.id, config.emailVerifyMinutes);
+  await sendMail({
+    to: user.email,
+    subject: 'Confirm your email for TillCloud',
+    text: `Hi ${user.full_name},\n\nWelcome to TillCloud. Please confirm your email address by opening this link `
+      + `within ${config.emailVerifyMinutes / 60} hours:\n\n${config.appUrl}/#/verify/${token}\n\n`
+      + 'If you did not sign up, ignore this email.',
+  });
+}
+
+router.post('/verify', async (req, res) => {
+  const out = await withAdmin(async (client) => {
+    const userId = await consumeToken(client, 'verify', req.body?.token);
+    if (!userId) throw new HttpError(400, 'This confirmation link is invalid or has expired. Sign in to get a new one.');
+    const user = (await client.query(
+      'UPDATE users SET email_verified_at = coalesce(email_verified_at, now()) WHERE id = $1 RETURNING full_name',
+      [userId])).rows[0];
+    await auditForUser(client, userId, user.full_name, 'auth.email_verified');
+    // Sign straight in to the business they most recently created or joined.
+    return (await client.query(
+      `SELECT m.id AS member_id, m.tenant_id, m.user_id FROM memberships m JOIN tenants t ON t.id = m.tenant_id
+        WHERE m.user_id = $1 AND m.active AND t.status = 'active' ORDER BY m.created_at DESC LIMIT 1`, [userId])).rows[0];
+  });
+  res.json(out ? { ok: true, token: tenantToken(out) } : { ok: true });
+});
+
+router.post('/verify/resend', async (req, res) => {
+  const email = emailFrom(req);
+  if (throttled(`ip:${req.ip}`, 20)) throw new HttpError(429, 'Too many requests. Please try again in a few minutes.');
+  const reply = { ok: true, message: 'If that email is waiting for confirmation, we have sent a new link.' };
+  if (throttled(`verify:${email}`, 3)) return res.json(reply);
+  const user = (await adminPool.query(
+    'SELECT id, full_name, email FROM users WHERE email = $1 AND email_verified_at IS NULL', [email])).rows[0];
+  if (user) await withAdmin((client) => sendVerification(client, user));
+  res.json(reply);
+});
+
+function emailFrom(req) {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw badRequest('Enter a valid email address');
+  return email;
+}
+
+/** Records an account event in the audit log of every business the person belongs to. */
+function auditForUser(client, userId, name, action) {
+  return client.query(
+    `INSERT INTO audit_log (tenant_id, member_id, actor_name, action, entity, entity_id)
+     SELECT m.tenant_id, m.id, $2, $3, 'user', $4 FROM memberships m WHERE m.user_id = $1`,
+    [userId, name, action, String(userId)]);
+}
+
+const unverified = () => new HttpError(403, 'Please confirm your email address first. Check your inbox for the link we sent.',
+  { verify_required: true });
+
 // Platform admin who also belongs to tenants can explicitly enter the console.
 router.post('/platform', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
@@ -66,6 +178,7 @@ router.post('/platform', async (req, res) => {
   if (!user || !user.is_platform_admin || !(await bcrypt.compare(String(req.body?.password || ''), user.password_hash))) {
     throw new HttpError(401, 'Email or password is incorrect');
   }
+  if (!user.email_verified_at) throw unverified();
   res.json({ token: signToken({ scope: 'platform', uid: user.id }) });
 });
 
@@ -108,7 +221,7 @@ router.get('/me', async (req, res) => {
   const data = await withTenant(req.auth.tenantId, async (client) => {
     const tenant = (await client.query(
       `SELECT t.id, t.slug, t.name, t.business_type, t.currency, t.timezone, t.address, t.phone, t.receipt_header,
-              t.receipt_footer, t.status, t.plan_code, t.subscription_status, t.trial_ends_at, p.name AS plan_name
+              t.receipt_footer, t.allow_negative_stock, t.status, t.plan_code, t.subscription_status, t.trial_ends_at, p.name AS plan_name
          FROM tenants t JOIN plans p ON p.code = t.plan_code`,
     )).rows[0];
     const stores = (await client.query('SELECT id, name, address FROM stores WHERE active ORDER BY created_at')).rows;

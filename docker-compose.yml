@@ -36,6 +36,7 @@ services:
       DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD:?Run ./build.sh to create .env}
       DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Run ./build.sh to create .env}
       JWT_SECRET: ${JWT_SECRET:?Run ./build.sh to create .env}
+      APP_URL: ${APP_URL:-http://localhost:${APP_PORT:-8080}}
     ports:
       - "${APP_PORT:-8080}:8080"
 

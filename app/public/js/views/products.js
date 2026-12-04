@@ -1,9 +1,13 @@
 // Catalog management (US-302, US-303, US-304, US-307).
 import { api } from '../api.js';
 import { esc, money, fromCents, modal, toast, errorToast, formValues, statusBadge } from '../ui.js';
+import { state, currentRegister } from '../state.js';
 
 export async function render(root) {
-  let [products, categories, taxes] = await Promise.all([api('/products?all=1'), api('/categories'), api('/tax-rates')]);
+  // Stock shown is for this device's store (or the first store).
+  const stockStore = currentRegister()?.store_id || state.me.stores[0]?.id;
+  const productsUrl = `/products?all=1${stockStore ? `&store_id=${stockStore}` : ''}`;
+  let [products, categories, taxes] = await Promise.all([api(productsUrl), api('/categories'), api('/tax-rates')]);
   let filter = '';
 
   root.innerHTML = `
@@ -18,7 +22,7 @@ export async function render(root) {
   const $ = (s) => root.querySelector(s);
 
   async function reload() {
-    [products, categories, taxes] = await Promise.all([api('/products?all=1'), api('/categories'), api('/tax-rates')]);
+    [products, categories, taxes] = await Promise.all([api(productsUrl), api('/categories'), api('/tax-rates')]);
     draw();
   }
 
@@ -28,7 +32,7 @@ export async function render(root) {
     const rows = products.filter((p) => !parents.has(p.id))
       .filter((p) => !q || `${p.name} ${p.variant_name} ${p.sku} ${p.barcode || ''}`.toLowerCase().includes(q));
     $('[data-table]').innerHTML = rows.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>Product</th><th>SKU</th><th>Barcode</th><th>Category</th><th>Tax</th><th class="num">Cost</th><th class="num">Price</th><th class="num">Margin</th><th></th></tr></thead>
+      <thead><tr><th>Product</th><th>SKU</th><th>Barcode</th><th>Category</th><th>Tax</th><th class="num">Cost</th><th class="num">Price</th><th class="num">Margin</th><th class="num" title="On hand at ${esc(state.me.stores.find((x) => x.id === stockStore)?.name || '')}">Stock</th><th></th></tr></thead>
       <tbody>${rows.map((p) => {
         const exTax = p.tax_inclusive ? Math.round(p.price_cents / (1 + Number(p.tax_rate || 0))) : p.price_cents;
         const margin = exTax ? Math.round(((exTax - p.cost_cents) / exTax) * 100) : 0;
@@ -38,6 +42,8 @@ export async function render(root) {
           <td>${esc(p.category_name || '')}</td><td class="muted small">${esc(p.tax_name || '')}</td>
           <td class="num">${money(p.cost_cents)}</td><td class="num"><b>${money(p.price_cents)}</b></td>
           <td class="num">${margin}%</td>
+          <td class="num">${p.stock_qty == null ? '<span class="muted small">not tracked</span>'
+            : p.reorder_point != null && p.stock_qty <= p.reorder_point ? `<b class="text-warn">${p.stock_qty}</b>` : p.stock_qty}</td>
           <td>${p.active ? '' : statusBadge('inactive', 'warn')}</td></tr>`;
       }).join('')}</tbody></table></div>` : '<div class="card empty">No products yet. Add one or import a CSV.</div>';
     $('[data-cats]').innerHTML = categories.map((c) => `<span class="badge" style="border-left:4px solid ${esc(c.color)};margin:.2rem">${esc(c.name)}</span>`).join('') || '<p class="muted">None</p>';
@@ -66,9 +72,27 @@ export async function render(root) {
             ${parentOptions.map((x) => `<option value="${x.id}" ${p?.parent_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
         </div>
         <label class="checkbox"><input type="checkbox" name="active" ${p?.active === false ? '' : 'checked'}> Available for sale</label>
+        <fieldset class="fieldset stack">
+          <legend>Stock</legend>
+          <label class="checkbox"><input type="checkbox" name="track_stock" ${p?.track_stock === false ? '' : 'checked'}>
+            Track stock for this product (turn off for services and made-to-order items)</label>
+          <div class="form-grid" data-stock-fields>
+            ${p ? '' : `<label class="field"><span>Opening stock</span><input type="number" name="opening_stock" min="0" step="1" placeholder="0"></label>
+            <label class="field"><span>Counted into store</span><select name="store_id">
+              ${state.me.stores.map((x) => `<option value="${x.id}" ${x.id === stockStore ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>`}
+            <label class="field"><span>Reorder point (alert at or below)</span><input type="number" name="reorder_point" min="0" step="1" value="${p?.reorder_point ?? ''}"></label>
+            <label class="field"><span>Usual reorder quantity</span><input type="number" name="reorder_qty" min="1" step="1" value="${p?.reorder_qty ?? ''}"></label>
+          </div>
+          ${p ? '<p class="muted small">To change the quantity on hand, use <a href="#/inventory">Inventory</a> so the change is recorded with a reason.</p>' : ''}
+        </fieldset>
         <p class="error-text" data-err></p></form>`,
       foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-save>Save</button>',
-      onOpen: (el, close) => el.querySelector('[data-save]').addEventListener('click', async () => {
+      onOpen: (el, close) => {
+        const track = el.querySelector('[name=track_stock]');
+        const toggle = () => el.querySelector('[data-stock-fields]').classList.toggle('hidden', !track.checked);
+        track.addEventListener('change', toggle);
+        toggle();
+        el.querySelector('[data-save]').addEventListener('click', async () => {
         const f = el.querySelector('[data-f]');
         if (!f.reportValidity()) return;
         try {
@@ -81,7 +105,8 @@ export async function render(root) {
         } catch (err) {
           el.querySelector('[data-err]').textContent = err.message;
         }
-      }),
+      });
+      },
     });
   }
 
@@ -90,8 +115,9 @@ export async function render(root) {
       title: 'Import products from CSV',
       wide: true,
       body: `<div class="stack">
-        <p class="muted small">Columns: <code>name, sku, price</code> (required) and <code>cost, barcode, category, variant</code> (optional).
-          Rows with an existing SKU update that product.</p>
+        <p class="muted small">Columns: <code>name, sku, price</code> (required) and <code>cost, barcode, category, variant, stock, reorder_point</code> (optional).
+          Rows with an existing SKU update that product. <code>stock</code> is the count on hand in your first store;
+          products without it are not stock-tracked.</p>
         <input type="file" accept=".csv,text/csv" data-file>
         <textarea data-csv placeholder="name,sku,price,cost,barcode,category&#10;Bottled Water 500ml,WAT-500,4.00,2.50,6001234567890,Drinks"></textarea>
         <div data-result></div></div>`,

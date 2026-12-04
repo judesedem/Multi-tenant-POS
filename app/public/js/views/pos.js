@@ -33,7 +33,7 @@ export async function render(root) {
   const catalogKey = tenantKey('catalog');
   let products = [];
   try {
-    products = await api('/products');
+    products = await api(`/products?store_id=${register.store_id}`);
     localStorage.setItem(catalogKey, JSON.stringify(products));
   } catch (err) {
     if (!err.network) throw err;
@@ -125,12 +125,20 @@ export async function render(root) {
         || (p.variant_name || '').toLowerCase().includes(q)));
   }
 
+  // US-601: quantity on hand in this store (as of the last catalog load).
+  function stockTag(p) {
+    if (p.stock_qty == null) return '';
+    if (p.stock_qty <= 0) return '<span class="stock-tag out">Out of stock</span>';
+    if (p.reorder_point != null && p.stock_qty <= p.reorder_point) return `<span class="stock-tag low">${p.stock_qty} left</span>`;
+    return `<span class="stock-tag">${p.stock_qty} in stock</span>`;
+  }
+
   function drawTiles() {
     const list = visibleProducts();
     $('[data-tiles]').innerHTML = list.length ? list.map((p) => `
       <button class="tile" data-pid="${p.id}" style="--tile:${esc(p.category_color || '#0b6e4f')}">
         <span><b>${esc(p.name)}</b>${p.variant_name ? `<div class="variant">${esc(p.variant_name)}</div>` : ''}</span>
-        <span class="price">${money(p.price_cents)}</span>
+        <span class="price">${money(p.price_cents)}${stockTag(p)}</span>
       </button>`).join('') : '<div class="empty">No products match.</div>';
   }
 
@@ -457,8 +465,15 @@ export async function render(root) {
       };
       toast('Offline: sale saved and will sync automatically', '');
     }
+    // Keep the tiles' stock counts roughly current until the catalog reloads.
+    for (const l of payload.lines) {
+      const p = byId.get(l.product_id);
+      if (p && p.stock_qty != null) p.stock_qty -= l.qty;
+    }
+    localStorage.setItem(catalogKey, JSON.stringify(products));
     basket = emptyBasket();
     drawBasket();
+    drawTiles();
     return sale;
   }
 

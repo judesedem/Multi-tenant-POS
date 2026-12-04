@@ -47,15 +47,17 @@ export async function provisionTenant(client, input) {
 
   // A person may already have a login from another business; reuse it only if
   // they prove it is theirs with the same password.
-  let user = (await client.query('SELECT id, password_hash FROM users WHERE email = $1', [email])).rows[0];
+  let user = (await client.query('SELECT id, password_hash, email_verified_at FROM users WHERE email = $1', [email])).rows[0];
   if (user) {
     if (!(await bcrypt.compare(password, user.password_hash))) {
       throw conflict('An account with that email already exists. Use its password to add another business.');
     }
   } else {
+    // Unverified unless the caller (the demo seed) vouches for the address.
     user = (await client.query(
-      'INSERT INTO users (email, password_hash, full_name) VALUES ($1, $2, $3) RETURNING id',
-      [email, await bcrypt.hash(password, 10), ownerName],
+      `INSERT INTO users (email, password_hash, full_name, email_verified_at)
+       VALUES ($1, $2, $3, CASE WHEN $4 THEN now() END) RETURNING id, email_verified_at`,
+      [email, await bcrypt.hash(password, 10), ownerName, Boolean(input.email_verified)],
     )).rows[0];
   }
 
@@ -98,5 +100,5 @@ export async function provisionTenant(client, input) {
     [tenant.id, member.id, ownerName, { slug, plan: tenant.plan_code }, input.created_at || null, String(tenant.id)],
   );
 
-  return { tenant, userId: user.id, memberId: member.id, storeId: store.id, registerId: register.id, taxRateId: tax.id };
+  return { tenant, userId: user.id, emailVerified: Boolean(user.email_verified_at), memberId: member.id, storeId: store.id, registerId: register.id, taxRateId: tax.id };
 }

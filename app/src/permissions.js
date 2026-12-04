@@ -8,6 +8,7 @@ export const PERMISSIONS = {
   'shift.operate': 'Open/close shifts and record cash movements',
   'approve': 'Approve refunds, large discounts and paid-outs',
   'products.manage': 'Create and edit products, categories and taxes',
+  'inventory.manage': 'View stock levels, adjust stock and set reorder points',
   'reports.view': 'View reports and dashboard',
   'staff.manage': 'Invite staff and change roles',
   'settings.manage': 'Change business settings, stores and registers',
@@ -18,7 +19,7 @@ export const PERMISSIONS = {
 export const ROLES = {
   owner: Object.keys(PERMISSIONS),
   manager: ['pos.sell', 'sales.view', 'sales.refund', 'shift.operate', 'approve', 'products.manage',
-    'reports.view', 'staff.manage', 'audit.view'],
+    'inventory.manage', 'reports.view', 'staff.manage', 'audit.view'],
   cashier: ['pos.sell', 'sales.view', 'shift.operate'],
   accountant: ['sales.view', 'reports.view', 'audit.view'],
   readonly: ['reports.view'],

@@ -17,4 +17,9 @@ export const config = {
   },
   jwtSecret: required('JWT_SECRET'),
   tokenTtl: process.env.TOKEN_TTL || '12h',
+  // Public address of the app, used in links inside emails. Deliberately not
+  // taken from the request's Host header, which a client can forge.
+  appUrl: (process.env.APP_URL || 'http://localhost:8080').replace(/\/+$/, ''),
+  passwordResetMinutes: 30,
+  emailVerifyMinutes: 48 * 60,
 };
