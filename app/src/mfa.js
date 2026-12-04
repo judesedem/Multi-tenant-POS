@@ -23,7 +23,7 @@ export function encryptSecret(secret) {
 
 export function decryptSecret(stored) {
   const [iv, tag, data] = stored.split('.').map((s) => Buffer.from(s, 'base64'));
-  const decipher = crypto.createDecipheriv('aes-256-gcm', KEY, iv);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', KEY, iv, { authTagLength: 16 });
   decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(data), decipher.final()]);
 }
