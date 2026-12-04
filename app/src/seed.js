@@ -176,7 +176,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -502,6 +502,34 @@ async function seedTenant(def, index) {
     await q('UPDATE tenants SET receipt_seq = $1 WHERE id = $2', [receiptSeq, tid]);
     for (const c of customers) {
       await q('UPDATE customers SET points_balance = $2 WHERE id = $1', [c.id, c.balance]);
+    }
+
+    // Mobile money (US-503): the last two weeks' mobile money payments went through
+    // the provider (request, approval, webhook); a few requests were declined
+    // or never answered, and one customer paid but the sale was not finished.
+    if (def.currency !== 'USD') {
+      const recent = (await q(
+        `SELECT p.id, p.amount_cents, s.id AS sale_id, s.store_id, s.register_id, s.cashier_id, s.sold_at
+           FROM payments p JOIN sales s ON s.id = p.sale_id
+          WHERE s.tenant_id = $1 AND p.method = 'mobile_money' AND s.kind = 'sale' AND s.sold_at > now() - interval '15 days'`, [tid])).rows;
+      const network = () => (def.currency === 'NGN' ? ['MTN', 'Airtel'] : ['MTN', 'Telecel', 'AirtelTigo'])[Math.floor(crand() * (def.currency === 'NGN' ? 2 : 3))];
+      const phone = () => `${PHONE_PREFIX[def.currency]}${String(4100000 + Math.floor(crand() * 5899999)).replace(/(\d{3})(\d{4})/, '$1 $2')}`;
+      const momo = async (r, status, saleId, reason = '') => (await q(
+        `INSERT INTO momo_requests (tenant_id, store_id, register_id, provider, network, provider_ref, phone, amount_cents, currency,
+                                    status, failure_reason, sale_id, created_by, created_at, confirmed_at, updated_at)
+         VALUES ($1, $2, $3, 'mock_momo', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $13) RETURNING id, provider_ref`,
+        [tid, r.store_id, r.register_id, network(), `MOMO-${crypto.randomBytes(6).toString('hex').toUpperCase()}`, phone(), r.amount_cents,
+          def.currency, status, reason, saleId, r.cashier_id, new Date(r.sold_at.getTime() - 40_000),
+          status === 'successful' ? new Date(r.sold_at.getTime() - 5_000) : null])).rows[0];
+      for (const r of recent) {
+        const m = await momo(r, 'successful', r.sale_id);
+        await q('UPDATE payments SET momo_request_id = $1, reference = $2 WHERE id = $3', [m.id, m.provider_ref, r.id]);
+      }
+      for (const [i, r] of recent.slice(0, 4).entries()) {
+        await momo({ ...r, sold_at: new Date(r.sold_at.getTime() - 120_000) }, i < 3 ? 'failed' : 'expired', null,
+          i < 3 ? 'The customer declined the payment' : 'The customer did not approve in time');
+      }
+      if (recent[5]) await momo({ ...recent[5], sold_at: new Date(recent[5].sold_at.getTime() + 3_600_000) }, 'successful', null);
     }
 
     // Price lists (US-306), set up after the trading history above: trade

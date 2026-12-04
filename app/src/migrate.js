@@ -61,7 +61,7 @@ export async function migrate() {
       GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${role};
       REVOKE ALL ON schema_migrations, password_resets, email_verifications, sessions, mfa_recovery_codes FROM ${role};
       REVOKE INSERT, UPDATE, DELETE ON plans, users FROM ${role};
-      REVOKE UPDATE, DELETE ON audit_log, stock_movements, loyalty_ledger, customer_consent_events FROM ${role};
+      REVOKE UPDATE, DELETE ON audit_log, stock_movements, loyalty_ledger, customer_consent_events, momo_webhook_events, settlement_batches FROM ${role};
       REVOKE INSERT, DELETE ON tenants FROM ${role};
     `);
     console.log('[migrate] up to date');

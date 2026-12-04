@@ -198,10 +198,22 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
           JSON.stringify(l.modifiers)]);
     }
     for (const p of settled.payments) {
+      // US-503: a mobile money payment confirmed by the provider is linked to
+      // its request, which can then never pay for another sale.
+      let momo = null;
+      if (p.method === 'mobile_money' && p.momo_request_id) {
+        momo = (await client.query('SELECT * FROM momo_requests WHERE id = $1 FOR UPDATE',
+          [uuid(p.momo_request_id, 'momo_request_id')])).rows[0];
+        if (!momo) throw badRequest('That mobile money payment was not found');
+        if (momo.status !== 'successful') throw new HttpError(402, 'That mobile money payment has not been confirmed');
+        if (momo.sale_id) throw conflict('That mobile money payment has already been used for another sale');
+        if (momo.amount_cents !== p.amount_cents) throw badRequest('The mobile money amount does not match the payment');
+        await client.query('UPDATE momo_requests SET sale_id = $2, updated_at = now() WHERE id = $1', [momo.id, sale.id]);
+      }
       await client.query(
-        `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, change_cents, reference)
-         VALUES (current_tenant_id(), $1, $2, $3, $4, $5)`,
-        [sale.id, p.method, p.amount_cents, p.change_cents, authorizeExternalPayment(p)]);
+        `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, change_cents, reference, momo_request_id)
+         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6)`,
+        [sale.id, p.method, p.amount_cents, p.change_cents, momo ? momo.provider_ref : authorizeExternalPayment(p), momo?.id || null]);
     }
     // US-601: take sold items out of this store's stock. A sale made while the
     // till was offline has already happened, so it may take stock below zero.
