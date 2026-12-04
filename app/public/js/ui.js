@@ -168,10 +168,12 @@ export function receiptHtml(sale) {
     <div class="r"><span>${isRefund ? 'REFUND' : 'Receipt'}</span><span>${esc(sale.receipt_no)}</span></div>
     <div class="r"><span>${esc(fmtDateTime(sale.sold_at))}</span><span>${esc(sale.register_name || '')}</span></div>
     <div>Served by ${esc(sale.cashier_name || '')}</div>
+    ${sale.customer_name ? `<div>Customer: ${esc(sale.customer_name)}</div>` : ''}
     ${sale.offline_pending ? '<div class="c"><b>OFFLINE: will sync when connected</b></div>' : ''}
     <hr>${lines}<hr>
     <div class="r"><span>Subtotal</span><span>${money(sale.subtotal_cents, cur)}</span></div>
-    ${sale.discount_cents ? `<div class="r"><span>Discounts</span><span>-${money(Math.abs(sale.discount_cents), cur)}</span></div>` : ''}
+    ${sale.loyalty_discount_cents ? `<div class="r"><span>Points redeemed (${sale.points_redeemed})</span><span>-${money(sale.loyalty_discount_cents, cur)}</span></div>` : ''}
+    ${Math.abs(sale.discount_cents) - (sale.loyalty_discount_cents || 0) ? `<div class="r"><span>Discounts</span><span>-${money(Math.abs(sale.discount_cents) - (sale.loyalty_discount_cents || 0), cur)}</span></div>` : ''}
     ${Object.entries(taxes).filter(([, v]) => v).map(([k, v]) => `<div class="r"><span>${esc(k)}</span><span>${money(v, cur)}</span></div>`).join('')}
     <div class="r big"><span>TOTAL</span><span>${money(sale.total_cents, cur)}</span></div>
     <hr>
@@ -179,6 +181,9 @@ export function receiptHtml(sale) {
       <div class="r"><span>${esc(methodName(p.method))}${p.reference && !p.reference.startsWith('REFUND') ? ` ${esc(p.reference)}` : ''}</span><span>${money(p.amount_cents, cur)}</span></div>
       ${p.change_cents ? `<div class="r"><span>Change</span><span>${money(p.change_cents, cur)}</span></div>` : ''}`).join('')}
     ${sale.note && isRefund ? `<div>Reason: ${esc(sale.note)}</div>` : ''}
+    ${sale.customer_name && (sale.points_earned || sale.customer_points != null) ? `<hr>
+      ${sale.points_earned ? `<div class="r"><span>Points earned</span><span>${sale.points_earned}</span></div>` : ''}
+      ${sale.customer_points != null ? `<div class="r"><span>Points balance</span><span>${sale.customer_points}</span></div>` : ''}` : ''}
     <hr>
     <div class="c">${esc(t.receipt_footer || '')}</div>
   </div>`;

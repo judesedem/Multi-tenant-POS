@@ -249,3 +249,7 @@ body.locked .shell { filter: blur(10px); pointer-events: none; user-select: none
 .codes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .4rem 1.5rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 1.05rem; padding: .75rem 1rem; background: var(--bg); border-radius: var(--radius); }
 .code-input { font-size: 1.5rem; letter-spacing: .3em; text-align: center; font-variant-numeric: tabular-nums; }
+
+/* Customer on the basket (US-701, US-703) */
+.cust-line { align-items: center; gap: .5rem; flex-wrap: wrap; }
+.linkish { background: none; border: 0; padding: 0; color: var(--brand, #0b6e4f); font: inherit; font-weight: 600; cursor: pointer; text-decoration: underline; }

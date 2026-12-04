@@ -2,7 +2,8 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { requirePermission, resolveApproval } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, int, notFound, str, tx, uuid, date } from '../http.js';
-import { computeBasket, settlePayments } from '../../public/shared/calc.js';
+import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned } from '../../public/shared/calc.js';
+import { movePoints } from './customers.js';
 import { moveStock, sendLowStockAlert, alertRecipients } from '../inventory.js';
 
 const router = Router();
@@ -88,7 +89,30 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       };
     });
 
-    const basket = computeBasket(lines, { basket_discount_pct: Number(b.basket_discount_pct) || 0 });
+    const tenant = (await client.query(
+      `SELECT allow_negative_stock, loyalty_enabled, loyalty_points_per_unit, loyalty_point_value_cents,
+              loyalty_min_redeem_points, loyalty_max_redeem_pct FROM tenants`)).rows[0];
+
+    // US-701 / US-703: the customer, and any points they are using.
+    let customer = null;
+    if (b.customer_id) {
+      customer = (await client.query('SELECT * FROM customers WHERE id = $1 FOR UPDATE', [uuid(b.customer_id, 'customer_id')])).rows[0];
+      if (!customer) throw badRequest('That customer no longer exists');
+    }
+    const basketPct = Number(b.basket_discount_pct) || 0;
+    const redeem = int(b.redeem_points || 0, { field: 'Points', min: 0, max: 100_000_000 });
+    let rewardCents = 0;
+    if (redeem) {
+      if (!customer) throw badRequest('Choose the customer whose points are being used');
+      const max = maxRedeemablePoints(rewardBase(lines, { basket_discount_pct: basketPct }), customer.points_balance, tenant);
+      if (redeem > max) {
+        throw badRequest(max ? `At most ${max} points can be used on this sale` : 'This customer cannot use points on this sale');
+      }
+      rewardCents = Math.round(redeem * Number(tenant.loyalty_point_value_cents));
+    }
+
+    const basket = computeBasket(lines, { basket_discount_pct: basketPct, reward_cents: rewardCents });
+    const earned = customer ? pointsEarned(basket.total_cents, tenant) : 0;
 
     // US-403 / US-205: discounts above the role's limit need a manager's PIN.
     let approvedBy = null;
@@ -108,13 +132,21 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     const sale = (await client.query(
       `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, kind, receipt_no,
                           idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, customer_email,
-                          note, offline, sold_at)
-       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'sale', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                          note, offline, sold_at, customer_id, points_earned, points_redeemed, loyalty_discount_cents)
+       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'sale', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
        RETURNING id`,
       [register.store_id, registerId, shift.id, req.auth.memberId, approvedBy, receiptNo, key, basket.subtotal_cents,
         basket.discount_cents, basket.tax_cents, basket.total_cents, str(b.customer_email, { field: 'Email', max: 200 }) || null,
-        str(b.note, { field: 'Note', max: 300 }), Boolean(b.offline), soldAt],
+        str(b.note, { field: 'Note', max: 300 }), Boolean(b.offline), soldAt, customer?.id || null, earned, redeem, basket.reward_cents],
     )).rows[0];
+    if (redeem) {
+      await movePoints(client, { customerId: customer.id, change: -redeem, reason: 'redeem', saleId: sale.id,
+        note: receiptNo, memberId: req.auth.memberId });
+    }
+    if (earned) {
+      await movePoints(client, { customerId: customer.id, change: earned, reason: 'earn', saleId: sale.id,
+        note: receiptNo, memberId: req.auth.memberId });
+    }
 
     for (const l of basket.lines) {
       await client.query(
@@ -132,7 +164,7 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     }
     // US-601: take sold items out of this store's stock. A sale made while the
     // till was offline has already happened, so it may take stock below zero.
-    const { allow_negative_stock: allowNegative } = (await client.query('SELECT allow_negative_stock FROM tenants')).rows[0];
+    const allowNegative = tenant.allow_negative_stock;
     const soldQty = new Map();
     for (const l of basket.lines) soldQty.set(l.product_id, (soldQty.get(l.product_id) || 0) + l.qty);
     const lowStock = [];
@@ -169,12 +201,14 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
 async function loadSale(client, id) {
   const sale = (await client.query(
-    `SELECT s.*, st.name AS store_name, r.name AS register_name, u.full_name AS cashier_name
+    `SELECT s.*, st.name AS store_name, r.name AS register_name, u.full_name AS cashier_name,
+            c.name AS customer_name, c.points_balance AS customer_points
        FROM sales s
        JOIN stores st ON st.id = s.store_id
        JOIN registers r ON r.id = s.register_id
        JOIN memberships m ON m.id = s.cashier_id
        JOIN users u ON u.id = m.user_id
+       LEFT JOIN customers c ON c.id = s.customer_id
       WHERE s.id = $1`, [id])).rows[0];
   if (!sale) throw notFound('Sale not found');
   sale.lines = (await client.query('SELECT * FROM sale_lines WHERE sale_id = $1 ORDER BY ctid', [id])).rows;
@@ -269,10 +303,33 @@ router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
     const receiptNo = await nextReceiptNo(client);
     const refund = (await client.query(
       `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, kind, original_sale_id,
-                          receipt_no, idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, note)
-       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'refund', $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
+                          receipt_no, idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, note, customer_id)
+       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'refund', $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id`,
       [register.store_id, registerId, shift.id, req.auth.memberId, approvedBy, id, receiptNo,
-        b.idempotency_key || crypto.randomUUID(), subtotal, discount, tax, total, reason])).rows[0];
+        b.idempotency_key || crypto.randomUUID(), subtotal, discount, tax, total, reason, original.customer_id])).rows[0];
+
+    // US-703: take back points earned on the refunded part, and give back
+    // points that paid for it, in proportion to the value refunded so far.
+    if (original.customer_id && (original.points_earned || original.points_redeemed)) {
+      const originalGross = original.lines.reduce((s, l) => s + l.qty * l.unit_price_cents, 0);
+      const refundedQty = new Map(original.lines.map((l) => [l.id, l.refunded_qty]));
+      for (const l of refundLines) refundedQty.set(l.original_line_id, refundedQty.get(l.original_line_id) - l.qty);
+      const refundedGross = original.lines.reduce((s, l) => s + refundedQty.get(l.id) * l.unit_price_cents, 0);
+      const share = originalGross ? refundedGross / originalGross : 1;
+      const takeBack = Math.round(original.points_earned * share) - original.points_earned_reversed;
+      const giveBack = Math.round(original.points_redeemed * share) - original.points_redeemed_returned;
+      if (giveBack) {
+        await movePoints(client, { customerId: original.customer_id, change: giveBack, reason: 'refund', saleId: refund.id,
+          note: `${receiptNo}: points used on ${original.receipt_no}`, memberId: req.auth.memberId });
+      }
+      if (takeBack) {
+        await movePoints(client, { customerId: original.customer_id, change: -takeBack, reason: 'refund', saleId: refund.id,
+          note: `${receiptNo}: points earned on ${original.receipt_no}`, memberId: req.auth.memberId });
+      }
+      await client.query(
+        `UPDATE sales SET points_earned_reversed = points_earned_reversed + $2,
+                          points_redeemed_returned = points_redeemed_returned + $3 WHERE id = $1`, [id, takeBack, giveBack]);
+    }
     for (const l of refundLines) {
       await client.query(
         `INSERT INTO sale_lines (tenant_id, sale_id, product_id, original_line_id, name, sku, category_name, qty,

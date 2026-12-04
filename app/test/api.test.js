@@ -29,7 +29,7 @@ async function call(path, { token, method = 'GET', body } = {}) {
 // A PIN switch ends the session it was made from, so each one starts from a
 // fresh owner sign-in and leaves the tenant's main token untouched.
 async function pinSwitch(t, pin) {
-  const owner = await call('/auth/login', { method: 'POST', body: { email: t.email, password: 'password123' } });
+  const owner = await call('/auth/login', { method: 'POST', body: { email: t.email, password: t.password || 'password123' } });
   assert.equal(owner.status, 200, JSON.stringify(owner.data));
   return call('/auth/pin', { token: owner.data.token, method: 'POST', body: { pin } });
 }
@@ -368,6 +368,9 @@ test('forgot password: same reply for unknown emails, single-use link, old sessi
   const login = await call('/auth/login', { method: 'POST', body: { email: A.email, password: 'new-password-1' } });
   assert.equal(login.status, 200);
   assert.equal((await call('/products', { token: login.data.token })).status, 200);
+  // Later tests carry on as this owner with the new password.
+  A.token = login.data.token;
+  A.password = 'new-password-1';
 
   const audit = await withTenant(A.id, async (c) =>
     (await c.query("SELECT 1 FROM audit_log WHERE action = 'auth.password_reset'")).rowCount);
@@ -563,4 +566,91 @@ test('two-factor sign-in: set up, codes work once, recovery codes, enforcement f
   // The owner cannot turn it off while the business requires it.
   const off = await call('/auth/mfa/disable', { token: owner, method: 'POST', body: { password: 'password123', code: totp(secret, step + 2) } });
   assert.equal(off.status, 409);
+});
+
+// ---------------------------------------------------------------- EP-07 customers & loyalty
+
+test('customers: duplicates are flagged, history and points follow sales and refunds, consent is honoured', async () => {
+  const owner = A.token;
+  const api = (path, method = 'GET', body, token = owner) => call(path, { token, method, body });
+
+  // US-701: phone numbers match however they are typed; the till can still go ahead.
+  const pat = await api('/customers', 'POST', { name: 'Pat Doe', phone: '024 412 3456', email: 'Pat@Example.com' });
+  assert.equal(pat.status, 201, JSON.stringify(pat.data));
+  assert.equal(pat.data.email, 'pat@example.com');
+  const dupe = await api('/customers', 'POST', { name: 'Patricia Doe', phone: '+233 24 412 3456' });
+  assert.equal(dupe.status, 409);
+  assert.equal(dupe.data.duplicates[0].id, pat.data.id);
+  assert.equal((await api('/customers', 'POST', { name: 'Patricia Doe', phone: '+233 24 412 3456', force: true })).status, 201);
+  assert.equal((await api('/customers', 'POST', { name: 'Nobody' })).status, 400, 'a phone or email is required');
+  assert.equal((await api('/customers?q=4123456')).data.length, 2);
+  const seen = await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM customers WHERE id = $1', [pat.data.id])).rows[0].n);
+  assert.equal(seen, 0, 'other businesses cannot see the customer');
+
+  // US-703: loyalty rules: 1 point per 1.00, 1 point = 0.01, at least 100 points, at most 50% of a sale.
+  const rules = await api('/tenant/loyalty', 'PUT', { loyalty_enabled: true, loyalty_points_per_unit: 1,
+    loyalty_point_value_cents: 1, loyalty_min_redeem_points: 100, loyalty_max_redeem_pct: 50 });
+  assert.equal(rules.status, 200, JSON.stringify(rules.data));
+  await api('/shifts/open', 'POST', { register_id: A.register, opening_float_cents: 0 }); // may already be open
+  const sell = (qty, extra = {}, token = owner) => api('/sales', 'POST', { idempotency_key: crypto.randomUUID(),
+    register_id: A.register, lines: [{ product_id: A.product, qty }], payments: [{ method: 'cash', amount_cents: 20000 }], ...extra }, token);
+
+  const s1 = await sell(10, { customer_id: pat.data.id });
+  assert.equal(s1.status, 201, JSON.stringify(s1.data));
+  assert.equal(s1.data.total_cents, 11000);
+  assert.equal(s1.data.points_earned, 110);
+  assert.equal(s1.data.customer_points, 110);
+  assert.equal((await sell(1, { redeem_points: 100 })).status, 400, 'points need a customer');
+
+  // A cashier redeems 110 points (11% off a 10.00 item) without approval:
+  // points are not a staff discount. 111 is more than the customer has.
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await sell(1, { customer_id: pat.data.id, redeem_points: 111 }, cashier)).status, 400);
+  const s2 = await sell(1, { customer_id: pat.data.id, redeem_points: 110 }, cashier);
+  assert.equal(s2.status, 201, JSON.stringify(s2.data));
+  assert.equal(s2.data.loyalty_discount_cents, 110);
+  assert.equal(s2.data.total_cents, 979); // (1000 - 110) + 10% tax
+  assert.equal(s2.data.points_earned, 9);
+  assert.equal(s2.data.customer_points, 9);
+  assert.equal(s2.data.approved_by, null);
+  // The cap: 50% of a 10.00 sale is 500 points, even with more in the balance.
+  await api(`/customers/${pat.data.id}/points`, 'POST', { change: 1000, note: 'Goodwill' });
+  assert.equal((await sell(1, { customer_id: pat.data.id, redeem_points: 501 })).status, 400);
+
+  // Refunding the sale gives back the points used and takes back those earned.
+  const refund = await api(`/sales/${s2.data.id}/refund`, 'POST', { register_id: A.register, method: 'cash',
+    reason: 'Changed mind', lines: [{ line_id: s2.data.lines[0].id, qty: 1 }] });
+  assert.equal(refund.status, 201, JSON.stringify(refund.data));
+  assert.equal(refund.data.total_cents, -979);
+
+  // US-702: the profile shows visits, spend net of refunds, and the points ledger.
+  const profile = (await api(`/customers/${pat.data.id}`)).data;
+  assert.equal(profile.points_balance, 9 + 1000 + 110 - 9);
+  assert.equal(profile.stats.visits, 2);
+  assert.equal(profile.stats.net_spent_cents, 11000);
+  assert.equal(profile.sales.length, 3);
+  assert.deepEqual(profile.points.map((p) => p.reason), ['refund', 'refund', 'adjust', 'earn', 'redeem', 'earn']);
+  assert.equal(profile.points[0].balance_after, profile.points_balance);
+  assert.equal(profile.top_products[0].qty, 10);
+
+  // Cashiers find and add customers but cannot open profiles or change points.
+  assert.equal((await api('/customers?q=pat', 'GET', undefined, cashier)).status, 200);
+  assert.equal((await api(`/customers/${pat.data.id}`, 'GET', undefined, cashier)).status, 403);
+  assert.equal((await api(`/customers/${pat.data.id}/points`, 'POST', { change: 50, note: 'x' }, cashier)).status, 403);
+  assert.equal((await api(`/customers/${pat.data.id}/points`, 'POST', { change: -5000, note: 'x' })).status, 409);
+
+  // US-704: only customers who currently agree are on the marketing list,
+  // and every change is kept.
+  const csv = async () => (await fetch(`${base}/api/customers/export/marketing.csv`, { headers: { Authorization: `Bearer ${owner}` } })).text();
+  assert.ok(!(await csv()).includes('pat@example.com'));
+  assert.equal((await api(`/customers/${pat.data.id}/consent`, 'POST', { consented: true, source: 'till' }, cashier)).data.changed, true);
+  assert.ok((await csv()).includes('pat@example.com'));
+  await api(`/customers/${pat.data.id}/consent`, 'POST', { consented: false, source: 'customer_request' });
+  assert.ok(!(await csv()).includes('pat@example.com'));
+  const history = (await api(`/customers/${pat.data.id}`)).data.consent_history;
+  assert.deepEqual(history.map((e) => [e.consented, e.source]), [[false, 'customer_request'], [true, 'till']]);
+
+  // The ledger and consent history are append-only for the app role.
+  await assert.rejects(withTenant(A.id, (c) => c.query('UPDATE loyalty_ledger SET change = 1')), /permission denied/);
+  await assert.rejects(withTenant(A.id, (c) => c.query('DELETE FROM customer_consent_events')), /permission denied/);
 });
