@@ -27,6 +27,8 @@ import zlib from 'node:zlib';
 import http from 'node:http';
 import { resolvePrice } from '../public/shared/calc.js';
 import { withinLimit } from '../src/routes/storeCatalog.js';
+import jwt from 'jsonwebtoken';
+import { roleFor } from '../src/sso.js';
 
 const run = crypto.randomBytes(3).toString('hex');
 const A = { slug: `test-a-${run}`, email: `owner-a-${run}@example.test` };
@@ -89,8 +91,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -2721,5 +2723,152 @@ test('franchise catalog: central catalog, store overrides within head office rul
   assert.equal((await as(`/store-catalog/${uptown}/reset`, 'POST', {})).data.reset, 1);
   assert.equal((await api(`/products?store_id=${uptown}&till=1`)).data.find((p) => p.id === M.product).store_price_cents, null);
   assert.equal((await api(`/store-catalog/history?store_id=${uptown}&product_id=${M.product}`)).data[0].action, 'reset');
+});
+
+// ---------------------------------------------------------------- US-1403 single sign-on
+
+test('SSO role mapping: first matching group, custom roles, default role or refusal', () => {
+  const conn = { role_mappings: [{ group: 'pos-managers', role: 'manager' }, { group: 'tills', role_id: 'r1' }], default_role: null };
+  assert.deepEqual(roleFor(conn, ['staff', 'tills', 'pos-managers']), { role: 'manager', role_id: null });
+  assert.deepEqual(roleFor(conn, 'tills'), { role: 'custom', role_id: 'r1' });
+  assert.equal(roleFor(conn, ['nobody']), null);
+  assert.deepEqual(roleFor({ ...conn, default_role: 'readonly' }, undefined), { role: 'readonly', role_id: null });
+});
+
+test('SSO: OpenID Connect sign-in with signed ID tokens, JIT provisioning, roles from groups, enforcement', async () => {
+  const N = { slug: `test-n-${run}`, email: `owner-n-${run}@example.test` };
+  await signup(N);
+  const api = (path, method = 'GET', body, token = N.token) => call(path, { token, method, body });
+  const domain = `n${run}.example.com`;
+  process.env.SSO_ALLOW_LOCAL_HTTP = '1';
+
+  // A small OpenID Connect provider.
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const other = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const codes = new Map();
+  let issuer;
+  const idp = http.createServer(async (req, res) => {
+    const url = new URL(req.url, issuer);
+    const json = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (url.pathname === '/.well-known/openid-configuration') {
+      return json(200, { issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token`, jwks_uri: `${issuer}/jwks` });
+    }
+    if (url.pathname === '/jwks') return json(200, { keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'k1', use: 'sig', alg: 'RS256' }] });
+    if (url.pathname === '/token') {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const p = new URLSearchParams(raw);
+      const grant = codes.get(p.get('code'));
+      codes.delete(p.get('code'));
+      if (!grant || p.get('client_secret') !== 'shh' || p.get('client_id') !== 'tillcloud') return json(400, { error: 'invalid_grant' });
+      const challenge = crypto.createHash('sha256').update(p.get('code_verifier')).digest('base64url');
+      if (challenge !== grant.challenge) return json(400, { error: 'invalid_grant', error_description: 'PKCE check failed' });
+      const id_token = jwt.sign({ nonce: grant.nonce, ...grant.claims }, grant.key || privateKey,
+        { algorithm: 'RS256', keyid: 'k1', issuer: grant.iss || issuer, audience: 'tillcloud', expiresIn: grant.exp || '5m' });
+      return json(200, { access_token: 'at', token_type: 'Bearer', id_token });
+    }
+    json(404, { error: 'not found' });
+  });
+  await new Promise((r) => idp.listen(0, '127.0.0.1', r));
+  issuer = `http://127.0.0.1:${idp.address().port}`;
+  idp.unref(); // a failing assertion must not keep the test run alive
+
+  /** Signs in through the provider as someone; returns { status, token, error }. */
+  const ssoSignIn = async (claims, extra = {}) => {
+    const start = await call('/sso/start', { method: 'POST', body: { email: claims.email } });
+    if (start.status !== 200) return { status: start.status, error: start.data.error };
+    const u = new URL(start.data.url);
+    assert.equal(u.searchParams.get('code_challenge_method'), 'S256');
+    const code = crypto.randomUUID();
+    codes.set(code, { claims, nonce: u.searchParams.get('nonce'), challenge: u.searchParams.get('code_challenge'), ...extra });
+    const cb = await fetch(`${base}/api/sso/callback?code=${code}&state=${u.searchParams.get('state')}`, { redirect: 'manual' });
+    const loc = decodeURIComponent(cb.headers.get('location'));
+    if (loc.startsWith('/#/sso/error/')) return { status: 'refused', error: loc.slice(13) };
+    const ex = await call('/sso/exchange', { method: 'POST', body: { code: loc.slice(7) } });
+    assert.equal((await call('/sso/exchange', { method: 'POST', body: { code: loc.slice(7) } })).status, 401, 'the code works once');
+    return { status: ex.status, token: ex.data.token };
+  };
+
+  // Enterprise only.
+  assert.equal((await api('/sso/connection')).status, 403);
+  await adminPool.query("UPDATE tenants SET plan_code = 'enterprise' WHERE id = $1", [N.id]);
+  invalidateFlags();
+  const roles = (await api('/roles', 'POST', { name: 'Shift lead', permissions: ['pos.sell', 'sales.view', 'shift.operate', 'approve'] }));
+  assert.equal(roles.status, 201, JSON.stringify(roles.data));
+  const disc = (await api('/sso/discover', 'POST', { issuer })).data;
+  assert.equal(disc.jwks_uri, `${issuer}/jwks`);
+  const conn = { ...disc, client_id: 'tillcloud', client_secret: 'shh', email_domains: `${domain}, @${domain}`,
+    role_mappings: [{ group: 'pos-managers', role: 'manager' }, { group: 'pos-leads', role_id: roles.data.id }, { group: 'pos-tills', role: 'cashier' }],
+    enabled: true };
+  assert.equal((await api('/sso/connection', 'PUT', { ...conn, email_domains: 'gmail.com' })).status, 400);
+  assert.equal((await api('/sso/connection', 'PUT', { ...conn, role_mappings: [{ group: 'x', role: 'owner' }] })).status, 400, 'never owners');
+  assert.equal((await api('/sso/connection', 'PUT', { ...conn, issuer: 'http://idp.example.com' })).status, 400, 'https only');
+  const saved = await api('/sso/connection', 'PUT', conn);
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  assert.deepEqual(saved.data.email_domains, [domain]);
+  assert.equal(saved.data.has_secret, true);
+  assert.equal(JSON.stringify(saved.data).includes('shh'), false, 'the secret is never sent back');
+
+  // JIT: a new manager from the pos-managers group.
+  const ana = { sub: 'idp-ana', email: `ana@${domain}`, email_verified: true, name: 'Ana Admin', groups: ['staff', 'pos-managers'] };
+  const first = await ssoSignIn(ana);
+  assert.equal(first.status, 200, JSON.stringify(first));
+  const me = (await call('/auth/me', { token: first.token })).data;
+  assert.equal(me.user.role, 'manager');
+  assert.equal(me.user.name, 'Ana Admin');
+  assert.equal(me.tenant.slug, N.slug);
+  assert.equal((await adminPool.query("SELECT method, mfa FROM sessions WHERE member_id = (SELECT id FROM memberships WHERE tenant_id = $1 AND sso_subject = 'idp-ana')", [N.id])).rows[0].method, 'sso');
+  // Same person again: no duplicate; moved to the tills group, the role follows and old sessions end.
+  const again = await ssoSignIn({ ...ana, groups: ['pos-tills'] });
+  assert.equal((await call('/auth/me', { token: again.token })).data.user.role, 'cashier');
+  assert.equal((await call('/auth/me', { token: first.token })).status, 401, 'sessions with the old role end');
+  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM memberships m JOIN users u ON u.id = m.user_id WHERE u.email = $1', [ana.email])).rows[0].n, 1);
+  // A custom role from a group.
+  const lee = await ssoSignIn({ sub: 'idp-lee', email: `lee@${domain}`, name: 'Lee Lead', groups: ['pos-leads'] });
+  assert.equal((await call('/auth/me', { token: lee.token })).data.user.role_id, roles.data.id);
+
+  // Refusals.
+  assert.match((await ssoSignIn({ sub: 'idp-zed', email: `zed@${domain}`, groups: ['finance'] })).error, /not in a group/);
+  assert.match((await ssoSignIn({ sub: 'idp-ana', email: `ana@${domain}`, groups: ['pos-tills'] }, { key: other.privateKey })).error, /refused|signed/i, 'wrong key');
+  assert.match((await ssoSignIn({ sub: 'idp-ana', email: `ana@${domain}`, groups: ['pos-tills'] }, { iss: 'https://evil.example' })).error, /refused/);
+  assert.match((await ssoSignIn({ sub: 'idp-ana', email: `ana@${domain}`, groups: ['pos-tills'] }, { exp: -120 })).error, /expired/);
+  assert.match((await ssoSignIn({ sub: 'someone-else', email: `ana@${domain}`, groups: ['pos-tills'] })).error, /different identity/);
+  assert.match((await ssoSignIn({ sub: 'idp-uv', email: `uv@${domain}`, email_verified: false, groups: ['pos-tills'] })).error, /not verified/);
+  assert.equal((await ssoSignIn({ sub: 'x', email: 'someone@elsewhere.example' })).status, 404);
+  const replay = await fetch(`${base}/api/sso/callback?code=x&state=nope`, { redirect: 'manual' });
+  assert.match(decodeURIComponent(replay.headers.get('location')), /expired or was already used/);
+  // Deactivated in TillCloud: refused even though the provider says yes.
+  const anaMember = (await api('/staff')).data.find((s) => s.email === ana.email);
+  await api(`/staff/${anaMember.id}`, 'PUT', { active: false });
+  assert.match((await ssoSignIn({ ...ana, groups: ['pos-tills'] })).error, /switched off/);
+  await api(`/staff/${anaMember.id}`, 'PUT', { active: true });
+
+  // Default role and JIT off.
+  await api('/sso/connection', 'PUT', { ...conn, client_secret: undefined, default_role: 'readonly' });
+  assert.equal((await call('/auth/me', { token: (await ssoSignIn({ sub: 'idp-zed', email: `zed@${domain}`, groups: [] })).token })).data.user.role, 'readonly');
+  await api('/sso/connection', 'PUT', { ...conn, client_secret: undefined, jit_enabled: false });
+  assert.match((await ssoSignIn({ sub: 'idp-new', email: `new@${domain}`, groups: ['pos-tills'] })).error, /do not have an account/);
+
+  // Enforcement: staff on the domain cannot use a password; the owner can.
+  const pw = await api('/staff', 'POST', { full_name: 'Pat Password', email: `pat@${domain}`, role: 'cashier' });
+  const patLogin = () => call('/auth/login', { method: 'POST', body: { email: `pat@${domain}`, password: pw.data.temp_password } });
+  assert.equal((await patLogin()).status, 200);
+  await api('/sso/connection', 'PUT', { ...conn, client_secret: undefined, enforce: true });
+  const blocked = await patLogin();
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.data.sso_required, true);
+  assert.equal((await call('/auth/login', { method: 'POST', body: { email: N.email, password: 'password123' } })).status, 200, 'owners keep their password');
+  // Another business cannot claim the domain.
+  assert.equal((await call('/sso/connection', { token: A.token, method: 'PUT', body: conn })).status, 403, 'not on enterprise');
+
+  // Everything is in the audit log.
+  const actions = (await adminPool.query('SELECT action FROM audit_log WHERE tenant_id = $1', [N.id])).rows.map((r) => r.action);
+  for (const a of ['sso.created', 'sso.updated', 'sso.user_provisioned', 'sso.role_changed', 'sso.login']) assert.ok(actions.includes(a), a);
+  // Switched off: SSO no longer starts and passwords work again.
+  await api('/sso/connection', 'PUT', { ...conn, client_secret: undefined, enabled: false, enforce: true });
+  assert.equal((await call('/sso/start', { method: 'POST', body: { email: ana.email } })).status, 404);
+  assert.equal((await patLogin()).status, 200);
+  idp.close();
+  delete process.env.SSO_ALLOW_LOCAL_HTTP;
 });
 

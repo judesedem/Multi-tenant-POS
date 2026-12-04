@@ -44,6 +44,7 @@ import { runDomainJobs } from './domains.js';
 import helpRoutes from './routes/help.js';
 import headOfficeRoutes from './routes/headOffice.js';
 import storeCatalogRoutes from './routes/storeCatalog.js';
+import ssoRoutes, { publicRouter as ssoPublicRoutes } from './routes/sso.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
 import { tx } from './http.js';
@@ -101,6 +102,7 @@ export function createApp() {
   app.use('/api/v1', v1);
 
   app.use('/api/auth', authRoutes);
+  app.use('/api/sso', ssoPublicRoutes, ssoRoutes);
   app.use('/api/platform', authenticate, platformRoutes);
   // US-1305: help is for everyone signed in, platform admins included.
   app.use('/api/help', authenticate, helpRoutes);

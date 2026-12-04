@@ -59,7 +59,7 @@ export async function migrate() {
       GRANT USAGE ON SCHEMA public TO ${role};
       GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${role};
       GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${role};
-      REVOKE ALL ON schema_migrations, password_resets, email_verifications, sessions, mfa_recovery_codes, gateway_charges, saas_metrics_daily, impersonations, impersonation_actions, deleted_accounts FROM ${role};
+      REVOKE ALL ON schema_migrations, sso_logins, password_resets, email_verifications, sessions, mfa_recovery_codes, gateway_charges, saas_metrics_daily, impersonations, impersonation_actions, deleted_accounts FROM ${role};
       REVOKE INSERT, UPDATE, DELETE ON plans, users, platform_settings, feature_flags, feature_flag_overrides, help_articles FROM ${role};
       REVOKE UPDATE, DELETE ON audit_log, store_override_events, stock_movements, loyalty_ledger, customer_consent_events, momo_webhook_events, settlement_batches FROM ${role};
       REVOKE INSERT, DELETE ON tenants FROM ${role};

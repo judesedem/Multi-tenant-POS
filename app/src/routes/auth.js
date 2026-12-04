@@ -13,6 +13,7 @@ import { decryptSecret, encryptSecret, hashRecoveryCode, newRecoveryCodes, newSe
   base32 } from '../mfa.js';
 import { HttpError, badRequest, audit, tx } from '../http.js';
 import { provisionTenant } from '../provision.js';
+import { ssoRequiredFor } from '../sso.js';
 import { SENSITIVE_BUILTIN_ROLES, SENSITIVE_PERMISSIONS } from '../permissions.js';
 
 const router = Router();
@@ -26,6 +27,10 @@ const tenantSession = (req, m, method, mfa = false) =>
  * short-lived challenge token instead of a session (US-206).
  */
 async function finishSignIn(req, user, m) {
+  // US-1403: staff of a business that requires single sign-on cannot use a password.
+  if (m && await ssoRequiredFor(m.tenant_id, user.email, m.base_role)) {
+    throw new HttpError(403, 'Your business signs in with single sign-on. Use "Sign in with SSO".', { sso_required: true });
+  }
   if (user.totp_enabled_at) {
     const challenge = m ? { scope: 'mfa', uid: user.id, tid: m.tenant_id, mid: m.member_id } : { scope: 'mfa', uid: user.id };
     return { mfa_required: true, mfa_token: jwt.sign(challenge, config.jwtSecret, { expiresIn: '5m' }) };
