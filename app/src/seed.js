@@ -853,6 +853,13 @@ export async function seed({ resetFirst = false } = {}) {
     SELECT 'scheduled_reports', id, true, 'Pilot customer for scheduled reports', $1 FROM tenants WHERE slug = 'ama-cafe'
     ON CONFLICT DO NOTHING`, [PLATFORM_ADMIN.name]);
 
+  // US-805: the café owner gets a weekly sales-by-day PDF on Monday mornings.
+  await adminPool.query(`INSERT INTO report_schedules (tenant_id, member_id, report, frequency, weekday, hour, format, unsubscribe_token,
+                                                       next_run_at, last_sent_at)
+    SELECT t.id, m.id, 'sales_by_day', 'weekly', 1, 7, 'pdf', encode(gen_random_bytes(24), 'hex'),
+           next_report_run('weekly', 1, NULL, 7, t.timezone, now()), next_report_run('weekly', 1, NULL, 7, t.timezone, now()) - interval '7 days'
+      FROM tenants t JOIN memberships m ON m.tenant_id = t.id AND m.role = 'owner' WHERE t.slug = 'ama-cafe' LIMIT 1`);
+
   // US-1302: a finished support session at the café, with its request log.
   await withAdmin(async (c) => {
     const who = (await c.query(

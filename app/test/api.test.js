@@ -15,6 +15,8 @@ import bcrypt from 'bcryptjs';
 import { computeMetrics, reconciliation } from '../src/metrics.js';
 import { dataRequestHousekeeping } from '../src/routes/dataRequests.js';
 import { purgeClosedAccounts } from '../src/routes/account.js';
+import { invalidateFlags } from '../src/flags.js';
+import { periodFor, runScheduledReports } from '../src/scheduledReports.js';
 import zlib from 'node:zlib';
 import http from 'node:http';
 
@@ -1753,4 +1755,80 @@ test('account: full export as JSON and CSV, closure with a 30-day recovery windo
   assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM users WHERE email = ANY($1)', [[D.email, `cashier-d-${run}@example.test`]])).rows[0].n, 0,
     'their logins are deleted too');
   await adminPool.query('DELETE FROM deleted_accounts WHERE slug = $1', [D.slug]);
+});
+
+test('scheduled report emails: local-time schedules, PDF or CSV attached, unsubscribe link, behind a flag', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const q1 = async (sql, params) => (await adminPool.query(sql, params)).rows[0];
+  // Next-run and period arithmetic, in the business's time zone.
+  assert.equal((await q1("SELECT next_report_run('monthly', NULL, 28, 7, 'Africa/Accra', '2026-02-28 08:00Z')::text AS t")).t, '2026-03-28 07:00:00+00');
+  assert.equal((await q1("SELECT next_report_run('daily', NULL, NULL, 7, 'America/New_York', '2026-07-01 12:00Z')::text AS t")).t, '2026-07-02 11:00:00+00');
+  assert.equal((await q1("SELECT extract(isodow FROM next_report_run('weekly', 3, NULL, 9, 'UTC', now()))::int AS d")).d, 3);
+  assert.deepEqual(await periodFor(adminPool, 'monthly', 'UTC', new Date('2026-03-05T10:00:00Z')), { from: '2026-02-01', to: '2026-02-28' });
+  assert.deepEqual(await periodFor(adminPool, 'weekly', 'UTC', new Date('2026-03-05T10:00:00Z')), { from: '2026-02-26', to: '2026-03-04' });
+  assert.deepEqual(await periodFor(adminPool, 'daily', 'Pacific/Auckland', new Date('2026-03-05T20:00:00Z')), { from: '2026-03-05', to: '2026-03-05' },
+    'already the 6th in Auckland');
+
+  const body = { report: 'sales_by_day', frequency: 'daily', hour: 7, format: 'pdf' };
+  assert.equal((await api('/report-schedules', 'POST', body)).status, 403, 'not rolled out to this business yet');
+  await adminPool.query(`INSERT INTO feature_flag_overrides (flag_key, tenant_id, enabled, note) VALUES ('scheduled_reports', $1, true, 'test')
+                         ON CONFLICT (flag_key, tenant_id) DO UPDATE SET enabled = true`, [A.id]);
+  invalidateFlags();
+  try {
+    const cashier = (await pinSwitch(A, '4321')).data.token;
+    assert.equal((await api('/report-schedules', 'GET', null, cashier)).status, 403);
+    const made = await api('/report-schedules', 'POST', body);
+    assert.equal(made.status, 201, JSON.stringify(made.data));
+    assert.equal(new Date(made.data.next_run_at).getUTCHours(), 7);
+    assert.ok(new Date(made.data.next_run_at) > new Date());
+    assert.equal((await api('/report-schedules', 'POST', { ...body, frequency: 'weekly', weekday: 9 })).status, 400);
+    const csv = (await api('/report-schedules', 'POST', { report: 'sales_by_product', frequency: 'weekly', weekday: 1, hour: 6, format: 'csv' })).data;
+
+    // Send now: the PDF is attached, with an unsubscribe link.
+    const n = outbox.length;
+    const sent = await api(`/report-schedules/${made.data.id}/send`, 'POST');
+    assert.equal(sent.status, 200, JSON.stringify(sent.data));
+    const mail = outbox.slice(n).find((m) => m.to === A.email);
+    assert.match(mail.subject, /Sales by day for/);
+    assert.equal(mail.attachments[0].contentType, 'application/pdf');
+    assert.equal(mail.attachments[0].content.subarray(0, 5).toString(), '%PDF-');
+    assert.match(mail.attachments[0].content.toString('latin1'), /%%EOF\n$/);
+    const link = mail.text.match(/(http\S+\/api\/report-unsubscribe\/(\S+))/);
+    assert.ok(link);
+    assert.match(mail.headers['List-Unsubscribe'], /report-unsubscribe/);
+    await api(`/report-schedules/${csv.id}/send`, 'POST');
+    const csvMail = outbox.findLast((m) => m.to === A.email);
+    assert.match(String(csvMail.attachments[0].content), /^label,qty,gross_cents/);
+
+    // The job sends what is due once, and moves it on.
+    await adminPool.query("UPDATE report_schedules SET next_run_at = now() - interval '1 minute' WHERE id = $1", [made.data.id]);
+    const before = outbox.length;
+    await runScheduledReports();
+    assert.equal(outbox.slice(before).filter((m) => m.to === A.email && /Sales by day/.test(m.subject)).length, 1);
+    let row = await q1('SELECT * FROM report_schedules WHERE id = $1', [made.data.id]);
+    assert.ok(row.last_sent_at && new Date(row.next_run_at) > new Date());
+    const again = outbox.length;
+    await runScheduledReports();
+    assert.equal(outbox.slice(again).filter((m) => m.to === A.email && /Sales by day/.test(m.subject)).length, 0);
+
+    // The link in the email stops it, without signing in.
+    const res = await fetch(`${base}/api/report-unsubscribe/${link[2]}`);
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /Unsubscribed/);
+    assert.equal((await q1('SELECT active FROM report_schedules WHERE id = $1', [made.data.id])).active, false);
+    assert.equal((await fetch(`${base}/api/report-unsubscribe/not-a-real-token-123456`)).status, 404);
+    assert.equal((await fetch(`${base}/api/report-unsubscribe/${link[2]}`, { method: 'POST' })).status, 200, 'one-click works too');
+
+    // If the feature is withdrawn, due emails are skipped with a reason.
+    await adminPool.query('DELETE FROM feature_flag_overrides WHERE tenant_id = $1', [A.id]);
+    invalidateFlags();
+    await adminPool.query("UPDATE report_schedules SET next_run_at = now() - interval '1 minute' WHERE id = $1", [csv.id]);
+    await runScheduledReports();
+    row = await q1('SELECT * FROM report_schedules WHERE id = $1', [csv.id]);
+    assert.match(row.last_error, /not available/);
+  } finally {
+    await adminPool.query('DELETE FROM feature_flag_overrides WHERE tenant_id = $1', [A.id]);
+    await adminPool.query('DELETE FROM report_schedules WHERE tenant_id = $1', [A.id]);
+    invalidateFlags();
+  }
 });
