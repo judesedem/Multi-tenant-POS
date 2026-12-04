@@ -19,6 +19,7 @@ import modifierRoutes from './routes/modifiers.js';
 import tableRoutes from './routes/tables.js';
 import momoRoutes, { momoWebhook } from './routes/momo.js';
 import { reconcilePending } from './momo.js';
+import { capturePending } from './acquirer.js';
 import platformRoutes from './routes/platform.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -78,4 +79,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   app.listen(config.port, () => console.log(`[server] TillCloud POS listening on :${config.port}`));
   // US-503: catch lost mobile money webhooks and expire unanswered requests.
   setInterval(() => reconcilePending().catch((err) => console.error('[momo] reconciliation failed', err)), 30_000).unref();
+  // US-903: capture offline card payments once the gateway can be reached.
+  setInterval(() => capturePending().catch((err) => console.error('[cards] capture failed', err)), 30_000).unref();
 }

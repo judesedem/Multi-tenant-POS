@@ -5,6 +5,7 @@ import { HttpError, audit, badRequest, conflict, int, notFound, str, tx, uuid, d
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '../../public/shared/calc.js';
 import { movePoints } from './customers.js';
 import { modifierGroupsSql } from './modifiers.js';
+import { capturePending } from '../acquirer.js';
 import { moveStock, sendLowStockAlert, alertRecipients } from '../inventory.js';
 
 const router = Router();
@@ -55,6 +56,7 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     if (t < Date.now() + 5 * 60_000 && t > Date.now() - 7 * 86_400_000) soldAt = t;
   }
 
+  let pendingCapture = false;
   const result = await tx(req, async (client) => {
     // US-902: replays of the same sale (offline sync retries) return the original.
     const existing = (await client.query('SELECT id FROM sales WHERE idempotency_key = $1', [key])).rows[0];
@@ -128,7 +130,7 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
     const tenant = (await client.query(
       `SELECT allow_negative_stock, loyalty_enabled, loyalty_points_per_unit, loyalty_point_value_cents,
-              loyalty_min_redeem_points, loyalty_max_redeem_pct FROM tenants`)).rows[0];
+              loyalty_min_redeem_points, loyalty_max_redeem_pct, offline_card_limit_cents FROM tenants`)).rows[0];
 
     // US-703: any points the customer is using.
     const basketPct = Number(b.basket_discount_pct) || 0;
@@ -210,6 +212,19 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
         if (momo.amount_cents !== p.amount_cents) throw badRequest('The mobile money amount does not match the payment');
         await client.query('UPDATE momo_requests SET sale_id = $2, updated_at = now() WHERE id = $1', [momo.id, sale.id]);
       }
+      // US-903: a card taken while offline is captured now that the gateway can
+      // be reached. Over the business's offline limit, it is flagged instead:
+      // the sale has already happened, so it is recorded either way.
+      if (p.method === 'card' && b.offline && p.offline_card) {
+        const over = p.amount_cents > tenant.offline_card_limit_cents;
+        await client.query(
+          `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, change_cents, reference, capture_status, capture_error)
+           VALUES (current_tenant_id(), $1, 'card', $2, 0, $3, $4, $5)`,
+          [sale.id, p.amount_cents, str(p.reference, { field: 'Reference', max: 100 }), over ? 'failed' : 'pending',
+            over ? 'Taken offline above the business\'s offline card limit' : '']);
+        pendingCapture = pendingCapture || !over;
+        continue;
+      }
       await client.query(
         `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, change_cents, reference, momo_request_id)
          VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6)`,
@@ -248,6 +263,9 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
   });
   if (result.alert) sendLowStockAlert(result.alert.recipients, result.alert.store, result.alert.items);
 
+  // US-903: try to capture offline card payments straight away; the
+  // background job retries any the gateway could not take yet.
+  if (pendingCapture) await capturePending({ saleId: result.id }).catch(() => {});
   const sale = await tx(req, (client) => loadSale(client, result.id));
   res.status(result.replayed ? 200 : 201).json({ ...sale, replayed: result.replayed });
 });
@@ -304,6 +322,29 @@ router.get('/', requirePermission('sales.view'), async (req, res) => {
       ORDER BY s.sold_at DESC LIMIT 500`,
     [from, to, q, ['sale', 'refund'].includes(req.query.kind) ? req.query.kind : null])).rows);
   res.json(rows);
+});
+
+// US-903: card payments taken offline that could not be captured, or are
+// still waiting for the gateway, until someone follows them up.
+router.get('/payment-issues', requirePermission('sales.view'), async (req, res) => {
+  res.json(await tx(req, async (c) => (await c.query(
+    `SELECT p.id, p.amount_cents, p.capture_status, p.capture_error, p.capture_attempts, p.reference,
+            s.id AS sale_id, s.receipt_no, s.sold_at, st.name AS store_name, u.full_name AS cashier_name
+       FROM payments p JOIN sales s ON s.id = p.sale_id JOIN stores st ON st.id = s.store_id
+       JOIN memberships m ON m.id = s.cashier_id JOIN users u ON u.id = m.user_id
+      WHERE p.capture_status <> 'captured' AND p.resolved_at IS NULL ORDER BY s.sold_at DESC`)).rows));
+});
+
+router.post('/payments/:id/resolve', requirePermission('sales.refund'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const note = str(req.body?.note, { field: 'What happened', required: true, max: 300 });
+  await tx(req, async (c) => {
+    const p = (await c.query("SELECT * FROM payments WHERE id = $1 AND capture_status = 'failed' AND resolved_at IS NULL", [id])).rows[0];
+    if (!p) throw conflict('Only a failed card payment that is not resolved yet can be resolved');
+    await c.query('UPDATE payments SET resolved_at = now(), resolved_by = $2, resolution_note = $3 WHERE id = $1', [id, req.auth.memberId, note]);
+    await audit(c, req, 'payment.issue_resolved', 'sale', p.sale_id, { payment_id: id, amount_cents: p.amount_cents, note });
+  });
+  res.status(204).end();
 });
 
 router.get('/:id', requirePermission('sales.view'), async (req, res) => {

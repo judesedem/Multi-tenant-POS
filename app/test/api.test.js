@@ -8,6 +8,7 @@ import { adminPool, withTenant, appPool, closePools } from '../src/db.js';
 import { migrate } from '../src/migrate.js';
 import { outbox } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
+import { acquirer, capturePending } from '../src/acquirer.js';
 
 const run = crypto.randomBytes(3).toString('hex');
 const A = { slug: `test-a-${run}`, email: `owner-a-${run}@example.test` };
@@ -979,4 +980,55 @@ test('gross profit: margin per product uses the cost at the time of sale', async
   assert.deepEqual([r.cost_cents, r.profit_cents, r.margin_pct], [1400, 600, 30]);
   const cat = (await api('/reports/sales?group=category')).data;
   assert.ok(cat.every((c) => 'margin_pct' in c));
+});
+
+// ---------------------------------------------------------------- US-903 offline cards
+
+test('offline cards: kept as pending, captured when the gateway answers, limited by policy', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const t = (await api('/auth/me')).data.tenant;
+  const policy = (limit) => api('/tenant', 'PUT', { name: t.name, timezone: t.timezone, currency: t.currency, offline_card_limit: limit });
+  const offline = async (reference = '') => {
+    const r = await api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register, offline: true,
+      sold_at: new Date().toISOString(), lines: [{ product_id: A.product, qty: 1 }],
+      payments: [{ method: 'card', amount_cents: 1100, reference, offline_card: true }] });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    return r.data;
+  };
+  const issues = async () => (await api('/sales/payment-issues')).data;
+
+  // Policy 0 (the default): an offline card sale still syncs, but is flagged as not charged.
+  assert.equal((await api('/auth/me')).data.tenant.offline_card_limit_cents, 0);
+  const over = await offline();
+  assert.equal(over.payments[0].capture_status, 'failed');
+  assert.match(over.payments[0].capture_error, /offline card limit/);
+
+  assert.equal((await policy('50.00')).status, 200);
+  assert.equal((await api('/auth/me')).data.tenant.offline_card_limit_cents, 5000);
+  const ok = await offline();
+  assert.equal(ok.payments[0].capture_status, 'captured', 'captured as soon as it synced');
+  assert.match(ok.payments[0].reference, /^MOCK-CARD-/);
+
+  // The gateway is down: the payment waits, then the retry job captures it.
+  acquirer.down = true;
+  const waiting = await offline();
+  acquirer.down = false;
+  assert.equal(waiting.payments[0].capture_status, 'pending');
+  assert.ok((await issues()).some((p) => p.sale_id === waiting.id && p.capture_status === 'pending'));
+  assert.ok((await capturePending()).captured >= 1);
+  assert.ok(!(await issues()).some((p) => p.sale_id === waiting.id));
+
+  // Declined on capture: a manager follows it up.
+  const declined = await offline('DECLINE');
+  assert.equal(declined.payments[0].capture_status, 'failed');
+  const issue = (await issues()).find((p) => p.sale_id === declined.id);
+  assert.match(issue.capture_error, /declined/);
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await api(`/sales/payments/${issue.id}/resolve`, 'POST', { note: 'x' }, cashier)).status, 403);
+  assert.equal((await api(`/sales/payments/${issue.id}/resolve`, 'POST', { note: 'Customer came back and paid cash' })).status, 204);
+  assert.equal((await api(`/sales/payments/${issue.id}/resolve`, 'POST', { note: 'again' })).status, 409);
+  assert.ok(!(await issues()).some((p) => p.id === issue.id));
+  const overIssue = (await issues()).find((p) => p.sale_id === over.id);
+  await api(`/sales/payments/${overIssue.id}/resolve`, 'POST', { note: 'Test tidy-up' });
+  await policy('0');
 });

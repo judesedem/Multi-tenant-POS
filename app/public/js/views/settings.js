@@ -46,6 +46,10 @@ export async function render(root) {
       <p class="muted small">The currency cannot change after the first sale.</p>
       <label class="checkbox"><input type="checkbox" name="allow_negative_stock" ${t.allow_negative_stock ? 'checked' : ''}>
         Allow selling items the system shows as out of stock (stock can go below zero)</label>
+      <label class="field"><span>Largest card sale to accept while offline (${esc(t.currency)})</span>
+        <input type="text" inputmode="decimal" name="offline_card_limit" value="${(t.offline_card_limit_cents / 100).toFixed(2)}" style="max-width:10rem"></label>
+      <p class="muted small">When the till has no connection, card payments up to this amount are kept and charged once it is back online.
+        If the charge fails, the sale appears under Sales → Payment issues. 0.00 means cards need a connection.</p>
       <div class="row end"><button class="btn primary">Save</button></div></form>`;
     el.querySelector('form').addEventListener('submit', async (e) => {
       e.preventDefault();

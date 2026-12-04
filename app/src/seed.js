@@ -532,6 +532,22 @@ async function seedTenant(def, index) {
       if (recent[5]) await momo({ ...recent[5], sold_at: new Date(recent[5].sold_at.getTime() + 3_600_000) }, 'successful', null);
     }
 
+    // Offline cards (US-903): the shop and the café accept cards offline up to
+    // a limit; one card taken offline yesterday was declined when charged.
+    if (['retail', 'cafe'].includes(def.business_type)) {
+      await q('UPDATE tenants SET offline_card_limit_cents = $2 WHERE id = $1', [tid, def.business_type === 'retail' ? 20_000 : 15_000]);
+      const p = (await q(
+        `SELECT p.id, p.sale_id FROM payments p JOIN sales s ON s.id = p.sale_id
+          WHERE s.tenant_id = $1 AND p.method = 'card' AND s.kind = 'sale' AND p.amount_cents < 15000
+            AND s.sold_at BETWEEN now() - interval '30 hours' AND now() - interval '20 hours'
+          ORDER BY s.sold_at LIMIT 1`, [tid])).rows[0];
+      if (p) {
+        await q('UPDATE sales SET offline = true WHERE id = $1', [p.sale_id]);
+        await q(`UPDATE payments SET capture_status = 'failed', capture_attempts = 1, reference = 'OFFLINE-CARD',
+                        capture_error = 'The card was declined when the payment was captured' WHERE id = $1`, [p.id]);
+      }
+    }
+
     // Price lists (US-306), set up after the trading history above: trade
     // prices at the corner shop for two regulars, and dearer airport prices
     // at the café's Airport City store.

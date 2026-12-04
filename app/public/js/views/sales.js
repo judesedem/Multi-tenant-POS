@@ -12,6 +12,7 @@ export async function render(root) {
     <div class="row between"><h1>Sales</h1></div>
     ${failed.length ? `<div class="banner warn" style="margin-bottom:1rem">${failed.length} offline sale(s) were rejected when syncing
       (${esc(failed[0].error)}). They are kept on this device for review.</div>` : ''}
+    <div data-issues></div>
     <form class="row" data-filter style="margin-bottom:1rem">
       <label class="field"><span>From</span><input type="date" name="from" value="${localToday(-6)}"></label>
       <label class="field"><span>To</span><input type="date" name="to" value="${localToday()}"></label>
@@ -20,6 +21,40 @@ export async function render(root) {
       <button class="btn primary" style="align-self:flex-end">Show</button>
     </form>
     <div data-list></div>`;
+
+  // US-903: offline card payments that were not charged (or not yet).
+  async function issues() {
+    const rows = await api('/sales/payment-issues');
+    const el = root.querySelector('[data-issues]');
+    el.innerHTML = rows.length ? `<div class="card stack" style="margin-bottom:1rem;border-color:var(--warn)">
+      <h2>Payment issues <span class="badge warn">${rows.length}</span></h2>
+      <p class="muted small">Card payments taken while offline. "Waiting" ones are charged automatically when the card gateway answers;
+        "Not charged" ones need following up with the customer.</p>
+      <div class="table-wrap"><table><thead><tr><th>Receipt</th><th>Time</th><th>Store</th><th>Cashier</th><th class="num">Amount</th><th>Status</th><th></th></tr></thead>
+      <tbody>${rows.map((p) => `<tr><td><b>${esc(p.receipt_no)}</b></td><td>${esc(fmtDateTime(p.sold_at))}</td><td>${esc(p.store_name)}</td>
+        <td>${esc(p.cashier_name)}</td><td class="num">${money(p.amount_cents)}</td>
+        <td>${p.capture_status === 'pending' ? statusBadge('Waiting for gateway', 'warn') : statusBadge('Not charged', 'danger')}
+          <div class="muted small">${esc(p.capture_error)}</div></td>
+        <td>${p.capture_status === 'failed' && can('sales.refund') ? `<button class="btn sm" data-resolve="${p.id}">Resolve</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div></div>` : '';
+    el.querySelectorAll('[data-resolve]').forEach((b) => b.addEventListener('click', () => modal({
+      title: 'Resolve payment issue',
+      body: `<form class="stack" data-f><label class="field"><span>What happened?</span>
+        <input name="note" required maxlength="300" placeholder="e.g. Customer came back and paid cash; written off"></label></form>`,
+      foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Resolve</button>',
+      onOpen: (m, close) => m.querySelector('[data-ok]').addEventListener('click', async () => {
+        const f = m.querySelector('[data-f]');
+        if (!f.reportValidity()) return;
+        try {
+          await api(`/sales/payments/${b.dataset.resolve}/resolve`, { method: 'POST', body: formValues(f) });
+          close();
+          toast('Resolved', 'ok');
+          issues().catch(errorToast);
+        } catch (err) { errorToast(err); }
+      }),
+    })));
+  }
+  issues().catch(errorToast);
 
   const form = root.querySelector('[data-filter]');
   async function load() {
