@@ -13,12 +13,12 @@ export async function render(root) {
       <div class="kpi"><div class="label">Monthly recurring revenue</div><div class="value">${money(totals.mrr_cents, 'USD')}</div></div>
     </div>
     <div class="table-wrap"><table>
-      <thead><tr><th>Business</th><th>Owner</th><th>Plan</th><th>Subscription</th><th class="num">Stores / regs / staff</th>
+      <thead><tr><th>Business</th><th>Owner</th><th>Region</th><th>Plan</th><th>Subscription</th><th class="num">Stores / regs / staff</th>
         <th class="num">Sales (30d)</th><th>Last sale</th><th>Status</th><th></th></tr></thead>
       <tbody>${tenants.map((t) => `<tr>
         <td><b>${esc(t.name)}</b><br><span class="muted small">${esc(t.slug)} · ${esc(t.business_type)} · ${esc(t.currency)} · since ${esc(fmtDate(t.created_at))}</span></td>
         <td class="small">${esc(t.owner_email || '')}</td>
-        <td>${esc(t.plan_code)}</td>
+        <td title="${t.last_backup_at ? `Last backup ${new Date(t.last_backup_at).toLocaleString()}` : 'No backup yet'}">${esc(t.region_code)}</td><td>${esc(t.plan_code)}</td>
         <td>${statusBadge(t.subscription_status.replace('_', ' '), t.subscription_status === 'active' ? 'ok' : t.subscription_status === 'trialing' ? 'brand' : 'danger')}
           ${t.subscription_status === 'trialing' ? `<br><span class="muted small">ends ${esc(fmtDate(t.trial_ends_at))}</span>` : ''}</td>
         <td class="num">${t.stores} / ${t.registers} / ${t.users}</td>

@@ -15,7 +15,8 @@ router.use(requirePlatformAdmin);
 router.get('/tenants', async (_req, res) => {
   const { rows } = await adminPool.query(`
     SELECT t.id, t.slug, t.name, t.business_type, t.currency, t.status, t.plan_code, t.subscription_status,
-           t.trial_ends_at, t.created_at, t.closed_at, t.deletion_due_at,
+           t.trial_ends_at, t.created_at, t.closed_at, t.deletion_due_at, t.region_code,
+           (SELECT max(b.created_at) FROM tenant_backups b WHERE b.tenant_id = t.id AND b.status = 'completed') AS last_backup_at,
            (SELECT count(*)::int FROM stores s WHERE s.tenant_id = t.id AND s.active) AS stores,
            (SELECT count(*)::int FROM registers r WHERE r.tenant_id = t.id AND r.active) AS registers,
            (SELECT count(*)::int FROM memberships m WHERE m.tenant_id = t.id AND m.active) AS users,
