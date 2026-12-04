@@ -744,3 +744,29 @@ test('modifiers: required and single-choice rules are enforced by the server, pr
   for (const g of [size.data, extras]) assert.equal((await api(`/modifiers/${g.id}`, 'DELETE')).status, 204);
   assert.equal((await api('/products')).data.find((p) => p.id === A.product).modifier_groups.length, 0);
 });
+
+// ---------------------------------------------------------------- US-408 split bills
+
+test('split bills: tenders must add up exactly, each split-by-item sale stands on its own', async () => {
+  const sell = (lines, payments) => call('/sales', { token: A.token, method: 'POST', body: {
+    idempotency_key: crypto.randomUUID(), register_id: A.register, lines, payments } });
+  // 3 widgets = 33.00, paid by three people three ways.
+  const three = await sell([{ product_id: A.product, qty: 3 }],
+    [{ method: 'cash', amount_cents: 1100 }, { method: 'card', amount_cents: 1100 }, { method: 'mobile_money', amount_cents: 1100 }]);
+  assert.equal(three.status, 201, JSON.stringify(three.data));
+  assert.equal(three.data.payments.length, 3);
+  assert.equal((await sell([{ product_id: A.product, qty: 3 }],
+    [{ method: 'cash', amount_cents: 1100 }, { method: 'card', amount_cents: 1100 }])).status, 400, 'short by one share');
+  assert.equal((await sell([{ product_id: A.product, qty: 3 }],
+    [{ method: 'card', amount_cents: 1100 }, { method: 'card', amount_cents: 2300 }])).status, 400, 'cards cannot overpay');
+  // Cash on top of a card gives change from the cash.
+  const mixed = await sell([{ product_id: A.product, qty: 3 }], [{ method: 'cash', amount_cents: 1100 }, { method: 'card', amount_cents: 2300 }]);
+  assert.equal(mixed.status, 201);
+  assert.equal(mixed.data.payments.find((x) => x.method === 'cash').change_cents, 100);
+  // By item: two receipts whose totals add up to the whole bill.
+  const a = await sell([{ product_id: A.product, qty: 1 }], [{ method: 'card', amount_cents: 1100 }]);
+  const b = await sell([{ product_id: A.product, qty: 2 }], [{ method: 'cash', amount_cents: 2500 }]);
+  assert.equal(a.data.total_cents + b.data.total_cents, three.data.total_cents);
+  assert.notEqual(a.data.receipt_no, b.data.receipt_no);
+  assert.equal(b.data.payments[0].change_cents, 300);
+});
