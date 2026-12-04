@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { adminPool, withAdmin, closePools } from './db.js';
 import { migrate } from './migrate.js';
 import { provisionTenant } from './provision.js';
-import { computeBasket, settlePayments } from '../public/shared/calc.js';
+import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned } from '../public/shared/calc.js';
 
 export const DEMO_PASSWORD = 'password123';
 const DAYS = 30;
@@ -158,10 +158,25 @@ const TENANTS = [
   },
 ];
 
+// EP-07: a few regulars per business (fictional names and numbers).
+const CUSTOMER_NAMES = {
+  GHS: ['Akosua Mensah', 'Kwabena Osei', 'Adwoa Badu', 'Kojo Antwi', 'Afia Sarpong', 'Kweku Appiah', 'Ama Serwaa',
+    'Yaw Darko', 'Esi Nyarko', 'Kofi Agyeman', 'Abenaa Frimpong', 'Nii Lamptey'],
+  NGN: ['Funke Adeyemi', 'Emeka Nwosu', 'Halima Bello', 'Segun Ogunleye', 'Chiamaka Obi', 'Ibrahim Sani', 'Bisi Alabi',
+    'Ifeanyi Okeke', 'Zainab Yusuf', 'Tolu Bankole'],
+  USD: ['Jordan Rivera', 'Priya Patel', 'Danielle Brooks', 'Marcus Lee', 'Sofia Alvarez', 'Hannah Kim', 'Andre Williams', 'Leah Cohen'],
+};
+const PHONE_PREFIX = { GHS: '+233 24 ', NGN: '+234 803 ', USD: '+1 718 ' };
+// Loyalty is switched on for the shop and the café; the others can turn it on in Settings.
+const LOYALTY = {
+  retail: { loyalty_enabled: true, loyalty_points_per_unit: 1, loyalty_point_value_cents: 1, loyalty_min_redeem_points: 100, loyalty_max_redeem_pct: 50 },
+  cafe: { loyalty_enabled: true, loyalty_points_per_unit: 2, loyalty_point_value_cents: 1, loyalty_min_redeem_points: 200, loyalty_max_redeem_pct: 100 },
+};
+
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -266,6 +281,53 @@ async function seedTenant(def, index) {
       }
     }
 
+    // Customers (US-701) and loyalty rules (US-703). They use their own random
+    // stream so the trading history is the same with or without them.
+    const crand = rng(5000 + index * 104729);
+    const rules = LOYALTY[def.business_type] || null;
+    if (rules) {
+      await q(`UPDATE tenants SET loyalty_enabled = $2, loyalty_points_per_unit = $3, loyalty_point_value_cents = $4,
+                                  loyalty_min_redeem_points = $5, loyalty_max_redeem_pct = $6 WHERE id = $1`,
+      [tid, ...Object.values(rules)]);
+    }
+    const customers = [];
+    for (const [ci, name] of (CUSTOMER_NAMES[def.currency] || []).entries()) {
+      const local = String(4100000 + Math.floor(crand() * 5899999));
+      const phone = `${PHONE_PREFIX[def.currency]}${local.slice(0, 3)} ${local.slice(3)}`;
+      const email = ci % 3 === 2 ? '' : `${name.toLowerCase().replace(/[^a-z]+/g, '.')}@example.com`;
+      const consent = crand() < 0.55;
+      const joined = new Date(createdAt.getTime() + crand() * 5 * 86_400_000);
+      const c = (await q(
+        `INSERT INTO customers (tenant_id, name, phone, phone_digits, email, marketing_consent, consent_updated_at, created_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) RETURNING id`,
+        [tid, name, phone, phone.replace(/\D/g, ''), email, consent, consent ? joined : null, members[0].id, joined])).rows[0];
+      if (consent) {
+        await q(`INSERT INTO customer_consent_events (tenant_id, customer_id, consented, source, member_id, created_at)
+                 VALUES ($1, $2, true, 'till', $3, $4)`, [tid, c.id, members[0].id, joined]);
+      }
+      // Earlier customers in the list are the regulars.
+      customers.push({ id: c.id, balance: 0, weight: 1 / (ci + 1) });
+    }
+    // One customer changed their mind about offers.
+    if (customers.length > 3) {
+      const c = customers[3];
+      const at = new Date(now.getTime() - 4 * 86_400_000);
+      await q(`UPDATE customers SET marketing_consent = false, consent_updated_at = $2 WHERE id = $1`, [c.id, at]);
+      await q(`INSERT INTO customer_consent_events (tenant_id, customer_id, consented, source, member_id, created_at)
+               VALUES ($1, $2, true, 'till', $3, $4), ($1, $2, false, 'customer_request', $3, $5)`,
+      [tid, c.id, members[0].id, createdAt, at]);
+    }
+    const pickCustomer = () => {
+      if (!customers.length || crand() > 0.3) return null;
+      return pickWeighted(crand, customers);
+    };
+    const points = async (cust, change, reason, saleId, note, at) => {
+      if (!change) return;
+      cust.balance += change;
+      await q(`INSERT INTO loyalty_ledger (tenant_id, customer_id, sale_id, change, balance_after, reason, note, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, [tid, cust.id, saleId, change, cust.balance, reason, note, at]);
+    };
+
     // Trading history: one shift per register per day; today's shifts stay open.
     let receiptSeq = 0;
     const stats = { sales: 0, refunds: 0 };
@@ -323,7 +385,14 @@ async function seedTenant(def, index) {
               tax_name: p.tax.name, tax_rate: Number(p.tax.rate), tax_inclusive: p.tax.inclusive,
             };
           });
-          const basket = computeBasket(lines, { basket_discount_pct: discountPct });
+          const cust = pickCustomer();
+          let redeem = 0;
+          if (cust && rules && crand() < 0.25) {
+            redeem = maxRedeemablePoints(rewardBase(lines, { basket_discount_pct: discountPct }), cust.balance, rules);
+          }
+          const basket = computeBasket(lines, { basket_discount_pct: discountPct,
+            reward_cents: Math.round(redeem * (rules?.loyalty_point_value_cents || 0)) });
+          const earned = cust ? pointsEarned(basket.total_cents, rules) : 0;
           const r = rand();
           const method = r < 0.5 ? 'cash' : r < 0.78 ? 'card' : def.currency === 'USD' ? 'card' : 'mobile_money';
           let tendered = basket.total_cents;
@@ -336,10 +405,16 @@ async function seedTenant(def, index) {
           const approvedBy = discountPct > 10 && seller.role === 'cashier' ? manager.id : null;
           const sale = (await q(
             `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, receipt_no,
-                                idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, sold_at, created_at)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13) RETURNING id`,
+                                idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, sold_at, created_at,
+                                customer_id, points_earned, points_redeemed, loyalty_discount_cents)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,$15,$16,$17) RETURNING id`,
             [tid, reg.storeId, reg.id, shift.id, seller.id, approvedBy, `R${String(receiptSeq).padStart(6, '0')}`,
-              crypto.randomUUID(), basket.subtotal_cents, basket.discount_cents, basket.tax_cents, basket.total_cents, soldAt])).rows[0];
+              crypto.randomUUID(), basket.subtotal_cents, basket.discount_cents, basket.tax_cents, basket.total_cents, soldAt,
+              cust?.id || null, earned, redeem, basket.reward_cents])).rows[0];
+          if (cust) {
+            await points(cust, -redeem, 'redeem', sale.id, '', soldAt);
+            await points(cust, earned, 'earn', sale.id, '', soldAt);
+          }
           const lineIds = [];
           for (const l of basket.lines) {
             lineIds.push((await q(
@@ -368,11 +443,21 @@ async function seedTenant(def, index) {
             const refund = (await q(
               `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, kind, original_sale_id,
                                   receipt_no, idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, note,
-                                  sold_at, created_at)
-               VALUES ($1,$2,$3,$4,$5,$6,'refund',$7,$8,$9,$10,$11,$12,$13,$14,$15,$15) RETURNING id`,
+                                  sold_at, created_at, customer_id)
+               VALUES ($1,$2,$3,$4,$5,$6,'refund',$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16) RETURNING id`,
               [tid, reg.storeId, reg.id, shift.id, seller.id, manager.id, sale.id, `R${String(receiptSeq).padStart(6, '0')}`,
                 crypto.randomUUID(), -l.unit_price_cents, share(l.discount_cents), share(l.tax_cents), share(l.total_cents),
-                ['Damaged item', 'Customer changed mind', 'Wrong item'][Math.floor(rand() * 3)], refundAt])).rows[0];
+                ['Damaged item', 'Customer changed mind', 'Wrong item'][Math.floor(rand() * 3)], refundAt, cust?.id || null])).rows[0];
+            // US-703: the same proportional reversal the till makes.
+            if (cust && (earned || redeem)) {
+              const share = l.unit_price_cents / basket.subtotal_cents;
+              const giveBack = Math.round(redeem * share);
+              const takeBack = Math.round(earned * share);
+              const no = `R${String(receiptSeq).padStart(6, '0')}`;
+              await points(cust, giveBack, 'refund', refund.id, `${no}: points used`, refundAt);
+              await points(cust, -takeBack, 'refund', refund.id, `${no}: points earned`, refundAt);
+              await q('UPDATE sales SET points_earned_reversed = $2, points_redeemed_returned = $3 WHERE id = $1', [sale.id, takeBack, giveBack]);
+            }
             await q(
               `INSERT INTO sale_lines (tenant_id, sale_id, product_id, original_line_id, name, sku, category_name, qty,
                                        unit_price_cents, unit_cost_cents, discount_cents, tax_name, tax_rate, tax_inclusive,
@@ -415,6 +500,31 @@ async function seedTenant(def, index) {
       }
     }
     await q('UPDATE tenants SET receipt_seq = $1 WHERE id = $2', [receiptSeq, tid]);
+    for (const c of customers) {
+      await q('UPDATE customers SET points_balance = $2 WHERE id = $1', [c.id, c.balance]);
+    }
+
+    // Price lists (US-306), set up after the trading history above: trade
+    // prices at the corner shop for two regulars, and dearer airport prices
+    // at the café's Airport City store.
+    const priceList = async (name, description, factor) => {
+      const list = (await q(`INSERT INTO price_lists (tenant_id, name, description) VALUES ($1, $2, $3) RETURNING id`,
+        [tid, name, description])).rows[0];
+      for (const p of sellable) {
+        const price = Math.round((p.price_cents * factor) / 10) * 10;
+        await q(`INSERT INTO price_list_items (tenant_id, price_list_id, product_id, price_cents) VALUES ($1, $2, $3, $4)`,
+          [tid, list.id, p.id, price]);
+      }
+      return list.id;
+    };
+    if (def.business_type === 'retail') {
+      const trade = await priceList('Trade', 'Shops and kiosks buying to resell', 0.9);
+      await q('UPDATE customers SET price_list_id = $1 WHERE id = ANY($2::uuid[])', [trade, customers.slice(-2).map((c) => c.id)]);
+    }
+    if (def.business_type === 'cafe') {
+      const airport = await priceList('Airport', 'Airport City store prices', 1.1);
+      await q(`UPDATE stores SET price_list_id = $1 WHERE tenant_id = $2 AND name = 'Airport City'`, [airport, tid]);
+    }
 
     if (def.subscription_status === 'active' || def.subscription_status === 'past_due') {
       const plan = (await q('SELECT * FROM plans WHERE code = $1', [def.plan_code])).rows[0];

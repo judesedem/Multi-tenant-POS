@@ -7,7 +7,7 @@ import { esc, money, fmtDate, fmtDateTime, modal, toast, errorToast, formValues,
 export async function render(root) {
   const t = state.me.tenant;
   const sections = [];
-  if (can('settings.manage')) sections.push(['profile', 'Business profile'], ['stores', 'Stores & registers']);
+  if (can('settings.manage')) sections.push(['profile', 'Business profile'], ['stores', 'Stores & registers'], ['loyalty', 'Loyalty']);
   if (can('billing.manage')) sections.push(['billing', 'Plan & billing']);
   if (can('audit.view')) sections.push(['audit', 'Audit log']);
   sections.push(['device', 'This device']);
@@ -16,7 +16,7 @@ export async function render(root) {
     <div class="chips" style="margin-bottom:1rem">${sections.map(([k, l], i) => `<button class="chip ${i ? '' : 'active'}" data-tab="${k}">${l}</button>`).join('')}</div>
     <div data-body></div>`;
   const body = root.querySelector('[data-body]');
-  const tabs = { profile, stores, billing, audit, device };
+  const tabs = { profile, stores, loyalty, billing, audit, device };
 
   async function show(name) {
     root.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
@@ -57,14 +57,67 @@ export async function render(root) {
     });
   }
 
+  // ---------------------------------------------------------------- loyalty rules (US-703)
+  async function loyalty(el) {
+    const l = state.me.tenant;
+    el.innerHTML = `<form class="card stack" data-f style="max-width:760px">
+      <label class="checkbox"><input type="checkbox" name="loyalty_enabled" ${l.loyalty_enabled ? 'checked' : ''}>
+        Customers earn points when they buy, and can use them on later purchases</label>
+      <div class="form-grid">
+        <label class="field"><span>Points earned per 1.00 ${esc(t.currency)} spent</span>
+          <input type="number" name="loyalty_points_per_unit" min="0" max="1000" step="0.01" required value="${l.loyalty_points_per_unit}"></label>
+        <label class="field"><span>Value of one point, in cents (1/100 ${esc(t.currency)})</span>
+          <input type="number" name="loyalty_point_value_cents" min="0.01" max="100000" step="0.01" required value="${l.loyalty_point_value_cents}"></label>
+        <label class="field"><span>Fewest points a customer can use at once</span>
+          <input type="number" name="loyalty_min_redeem_points" min="1" step="1" required value="${l.loyalty_min_redeem_points}"></label>
+        <label class="field"><span>Points can pay for at most this % of a sale</span>
+          <input type="number" name="loyalty_max_redeem_pct" min="1" max="100" step="1" required value="${l.loyalty_max_redeem_pct}"></label>
+      </div>
+      <p class="muted small" data-example></p>
+      <p class="muted small">Points are earned on what the customer pays after discounts and points. Refunds take back the
+        points earned and return points used, in proportion. Points never count towards a cashier's discount limit.</p>
+      <p class="error-text" data-err></p>
+      <div class="row end"><button class="btn primary">Save</button></div></form>`;
+    const f = el.querySelector('form');
+    const example = () => {
+      const v = formValues(f);
+      const spend = 10000;
+      const earn = Math.floor((spend / 100) * Number(v.loyalty_points_per_unit || 0));
+      el.querySelector('[data-example]').textContent = `Example: spending ${money(spend)} earns ${earn} points, worth `
+        + `${money(Math.round(earn * Number(v.loyalty_point_value_cents || 0)))} off a later purchase `
+        + `(${(earn && Number(v.loyalty_point_value_cents) ? ((earn * Number(v.loyalty_point_value_cents)) / spend) * 100 : 0).toFixed(1)}% back).`;
+    };
+    f.addEventListener('input', example);
+    example();
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('/tenant/loyalty', { method: 'PUT', body: formValues(f) });
+        await loadMe();
+        toast('Loyalty rules saved', 'ok');
+      } catch (err) { f.querySelector('[data-err]').textContent = err.message; }
+    });
+  }
+
   // ---------------------------------------------------------------- stores & registers (US-301)
   async function stores(el) {
-    const data = await api('/stores');
+    const [data, lists] = await Promise.all([api('/stores'), api('/price-lists')]);
     el.innerHTML = `<div class="row end" style="margin-bottom:1rem">
         <button class="btn" data-add-store>Add store</button><button class="btn primary" data-add-reg>Add register</button></div>
       <div class="grid-2">${data.stores.map((s) => `<div class="card"><h2>${esc(s.name)}</h2><p class="muted small">${esc(s.address)}</p>
+        <label class="field" style="margin-bottom:.75rem"><span>Prices</span><select data-store-list="${s.id}">
+          <option value="">Normal prices</option>${lists.map((l) => `<option value="${l.id}" ${l.id === s.price_list_id ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}
+        </select></label>
         <table><tbody>${data.registers.filter((r) => r.store_id === s.id).map((r) => `<tr><td>${esc(r.name)}</td>
           <td class="muted small">${r.id === currentRegister()?.id ? 'this device' : ''}</td></tr>`).join('') || '<tr><td class="muted">No registers</td></tr>'}</tbody></table></div>`).join('')}</div>`;
+    // US-306: which price list each store sells from.
+    el.querySelectorAll('[data-store-list]').forEach((sel) => sel.addEventListener('change', async () => {
+      try {
+        await api(`/stores/${sel.dataset.storeList}/price-list`, { method: 'PUT', body: { price_list_id: sel.value || null } });
+        await loadMe();
+        toast('Store prices updated', 'ok');
+      } catch (err) { errorToast(err); }
+    }));
     el.querySelector('[data-add-store]').addEventListener('click', () => simpleForm('Add store',
       `<label class="field"><span>Name</span><input type="text" name="name" required></label>
        <label class="field"><span>Address</span><input type="text" name="address"></label>`, '/stores', () => stores(el)));

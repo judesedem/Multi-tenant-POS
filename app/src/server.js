@@ -13,6 +13,8 @@ import shiftRoutes from './routes/shifts.js';
 import reportRoutes from './routes/reports.js';
 import inventoryRoutes from './routes/inventory.js';
 import purchasingRoutes from './routes/purchasing.js';
+import customerRoutes from './routes/customers.js';
+import priceListRoutes from './routes/priceLists.js';
 import platformRoutes from './routes/platform.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -45,6 +47,8 @@ export function createApp() {
   app.use('/api/reports', reportRoutes);
   app.use('/api/inventory', inventoryRoutes);
   app.use('/api/purchasing', purchasingRoutes);
+  app.use('/api/customers', customerRoutes);
+  app.use('/api/price-lists', priceListRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
   app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));

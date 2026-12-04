@@ -80,6 +80,34 @@ router.put('/tenant/security', requirePermission('settings.manage'), async (req,
   res.json(out);
 });
 
+// ---------------------------------------------------------------- loyalty rules (US-703)
+
+router.put('/tenant/loyalty', requirePermission('settings.manage'), async (req, res) => {
+  const b = req.body || {};
+  const num = (v, field, min, max) => {
+    const n = Number(v);
+    if (v === '' || v == null || !Number.isFinite(n) || n < min || n > max) throw badRequest(`${field} must be between ${min} and ${max}`);
+    return Math.round(n * 100) / 100;
+  };
+  const f = {
+    loyalty_enabled: Boolean(b.loyalty_enabled),
+    loyalty_points_per_unit: num(b.loyalty_points_per_unit, 'Points per unit spent', 0, 1000),
+    loyalty_point_value_cents: num(b.loyalty_point_value_cents, 'Value of one point', 0.01, 100000),
+    loyalty_min_redeem_points: int(b.loyalty_min_redeem_points, { field: 'Minimum points to redeem', min: 1, max: 10_000_000 }),
+    loyalty_max_redeem_pct: int(b.loyalty_max_redeem_pct, { field: 'Largest share of a sale', min: 1, max: 100 }),
+  };
+  const out = await tx(req, async (c) => {
+    const row = (await c.query(
+      `UPDATE tenants SET loyalty_enabled = $1, loyalty_points_per_unit = $2, loyalty_point_value_cents = $3,
+              loyalty_min_redeem_points = $4, loyalty_max_redeem_pct = $5
+       RETURNING loyalty_enabled, loyalty_points_per_unit, loyalty_point_value_cents, loyalty_min_redeem_points, loyalty_max_redeem_pct`,
+      Object.values(f))).rows[0];
+    await audit(c, req, 'settings.loyalty_updated', 'tenant', req.auth.tenantId, f);
+    return row;
+  });
+  res.json(out);
+});
+
 // ---------------------------------------------------------------- stores & registers (US-301)
 
 router.get('/stores', async (req, res) => {
@@ -100,6 +128,22 @@ router.post('/stores', requirePermission('settings.manage'), async (req, res) =>
     return row;
   });
   res.status(201).json(store);
+});
+
+// US-306: the price list a store sells from (null for normal prices).
+router.put('/stores/:id/price-list', requirePermission('settings.manage'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const listId = req.body?.price_list_id ? uuid(req.body.price_list_id, 'price_list_id') : null;
+  const row = await tx(req, async (client) => {
+    if (listId && !(await client.query('SELECT 1 FROM price_lists WHERE id = $1', [listId])).rowCount) {
+      throw badRequest('That price list does not exist');
+    }
+    const r = (await client.query('UPDATE stores SET price_list_id = $1 WHERE id = $2 RETURNING *', [listId, id])).rows[0];
+    if (!r) throw notFound('Store not found');
+    await audit(client, req, 'store.price_list_changed', 'store', id, { price_list_id: listId });
+    return r;
+  });
+  res.json(row);
 });
 
 router.post('/registers', requirePermission('settings.manage'), async (req, res) => {

@@ -1,6 +1,6 @@
 // The till (EP-04, EP-05, EP-09): scan / tap / search, basket, discounts,
 // hold & recall, void, split tenders, receipts, and offline selling.
-import { computeBasket, settlePayments } from '/shared/calc.js';
+import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice } from '/shared/calc.js';
 import { api, enqueueSale } from '../api.js';
 import { state, can, currentRegister, setRegister, tenantKey, storeName } from '../state.js';
 import {
@@ -60,20 +60,36 @@ export async function render(root) {
   let query = '';
 
   function emptyBasket() {
-    return { lines: [], basket_discount_pct: 0, customer_email: '' };
+    return { lines: [], basket_discount_pct: 0, customer_email: '', customer: null, redeem_points: 0 };
   }
+  // US-306: the store's price list, and the customer's if they have one.
+  const storeListId = state.me.stores.find((st) => st.id === register.store_id)?.price_list_id || null;
+  const priceOf = (p) => resolvePrice(p, { customerListId: basket.customer?.price_list_id, storeListId }).cents;
+  const loyalty = () => (state.me.tenant.loyalty_enabled ? state.me.tenant : null);
   function saveBasket() {
     localStorage.setItem(basketKey, JSON.stringify(basket));
   }
-  function priced() {
-    return computeBasket(basket.lines.map((l) => {
+  function pricedLines() {
+    return basket.lines.map((l) => {
       const p = byId.get(l.product_id);
       return {
         ...l, name: p.variant_name ? `${p.name} (${p.variant_name})` : p.name, sku: p.sku,
-        unit_price_cents: p.price_cents, unit_cost_cents: p.cost_cents, category_name: p.category_name || '',
+        unit_price_cents: priceOf(p), unit_cost_cents: p.cost_cents, category_name: p.category_name || '',
         tax_name: p.tax_name || '', tax_rate: Number(p.tax_rate) || 0, tax_inclusive: Boolean(p.tax_inclusive),
       };
-    }), { basket_discount_pct: basket.basket_discount_pct });
+    });
+  }
+  // US-703: the most points this customer may use on the basket right now.
+  function maxPoints() {
+    if (!basket.customer || !loyalty()) return 0;
+    return maxRedeemablePoints(rewardBase(pricedLines(), { basket_discount_pct: basket.basket_discount_pct }),
+      basket.customer.points_balance, loyalty());
+  }
+  function priced() {
+    // The basket can shrink after points are chosen; never use more than allowed.
+    if (basket.redeem_points && basket.redeem_points > maxPoints()) basket.redeem_points = 0;
+    const reward = Math.round((basket.redeem_points || 0) * Number(state.me.tenant.loyalty_point_value_cents || 0));
+    return computeBasket(pricedLines(), { basket_discount_pct: basket.basket_discount_pct, reward_cents: reward });
   }
 
   // ---------------------------------------------------------------- layout
@@ -138,7 +154,7 @@ export async function render(root) {
     $('[data-tiles]').innerHTML = list.length ? list.map((p) => `
       <button class="tile" data-pid="${p.id}" style="--tile:${esc(p.category_color || '#0b6e4f')}">
         <span><b>${esc(p.name)}</b>${p.variant_name ? `<div class="variant">${esc(p.variant_name)}</div>` : ''}</span>
-        <span class="price">${money(p.price_cents)}${stockTag(p)}</span>
+        <span class="price">${money(priceOf(p))}${stockTag(p)}</span>
       </button>`).join('') : '<div class="empty">No products match.</div>';
   }
 
@@ -161,13 +177,160 @@ export async function render(root) {
       </div>`).join('') : '<div class="empty">Scan or tap a product to start a sale.</div>';
     $('[data-totals]').innerHTML = `
       <div class="line"><span>Subtotal</span><span>${money(b.subtotal_cents)}</span></div>
-      ${b.discount_cents ? `<div class="line"><span>Discount${basket.basket_discount_pct ? ` (${basket.basket_discount_pct}% basket)` : ''}</span><span>−${money(b.discount_cents)}</span></div>` : ''}
+      ${b.discount_cents - b.reward_cents ? `<div class="line"><span>Discount${basket.basket_discount_pct ? ` (${basket.basket_discount_pct}% basket)` : ''}</span><span>−${money(b.discount_cents - b.reward_cents)}</span></div>` : ''}
+      ${b.reward_cents ? `<div class="line"><span>Points used (${basket.redeem_points})</span><span>−${money(b.reward_cents)}</span></div>` : ''}
       <div class="line"><span>Tax</span><span>${money(b.tax_cents)}</span></div>
+      ${customerLine(b)}
       ${basket.customer_email ? `<div class="line muted small"><span>Receipt to</span><span>${esc(basket.customer_email)}</span></div>` : ''}
       <div class="line grand"><span>Total</span><span>${money(b.total_cents)}</span></div>`;
+    $('[data-totals]').querySelector('[data-points]')?.addEventListener('click', togglePoints);
+    $('[data-totals]').querySelector('[data-cust-open]')?.addEventListener('click', openCustomer);
+    $('[data-customer]').textContent = basket.customer ? 'Change customer' : 'Customer';
     $('[data-pay]').textContent = b.lines.length ? `Pay ${money(b.total_cents)}` : 'Pay';
     $('[data-pay]').disabled = !b.lines.length || (shiftKnown && !shift);
     saveBasket();
+  }
+
+  // US-701 / US-703: who the sale is for, their points, and the option to use them.
+  function customerLine(b) {
+    const c = basket.customer;
+    if (!c) return '';
+    const l = loyalty();
+    const max = maxPoints();
+    const earn = l ? pointsEarned(b.total_cents, l) : 0;
+    return `<div class="line cust-line"><span><button class="linkish" data-cust-open>${esc(c.name)}</button>
+        ${c.price_list_name ? `<span class="badge">${esc(c.price_list_name)} prices</span>` : ''}
+        ${l ? `<span class="muted small">· ${c.points_balance} pts${earn ? ` · earns ${earn}` : ''}</span>` : ''}</span>
+      ${l && (max || basket.redeem_points) ? `<button class="btn sm ${basket.redeem_points ? 'active' : ''}" data-points>
+        ${basket.redeem_points ? 'Don\'t use points' : `Use ${max} pts (−${money(Math.round(max * Number(l.loyalty_point_value_cents)))})`}</button>` : ''}</div>`;
+  }
+  function togglePoints() {
+    basket.redeem_points = basket.redeem_points ? 0 : maxPoints();
+    drawBasket();
+  }
+
+  function setCustomer(c) {
+    const prevEmail = basket.customer?.email || '';
+    basket.customer = c ? { id: c.id, name: c.name, phone: c.phone, email: c.email, points_balance: c.points_balance,
+      marketing_consent: c.marketing_consent, price_list_id: c.price_list_id || null, price_list_name: c.price_list_name || '' } : null;
+    basket.redeem_points = 0;
+    // Default the e-receipt to the customer's email, without overwriting one typed by hand.
+    if (!basket.customer_email || basket.customer_email === prevEmail) basket.customer_email = c?.email || '';
+    drawBasket();
+    drawTiles(); // a customer's price list changes the prices shown
+  }
+
+  function openCustomer() {
+    const cur = basket.customer;
+    modal({
+      title: 'Customer',
+      body: `<div class="stack">
+        ${cur ? `<div class="card stack" style="padding:.75rem">
+          <div class="row between"><span><b>${esc(cur.name)}</b><br><span class="muted small">${esc([cur.phone, cur.email].filter(Boolean).join(' · '))}</span></span>
+            <button class="btn sm" data-detach>Remove from sale</button></div>
+          ${loyalty() ? `<div class="small">Points balance: <b>${cur.points_balance}</b></div>` : ''}
+          <label class="checkbox"><input type="checkbox" data-consent ${cur.marketing_consent ? 'checked' : ''}>
+            Agrees to receive offers and news</label></div>` : ''}
+        <input type="search" data-cq placeholder="Search by name, phone or email" autocomplete="off" aria-label="Find a customer">
+        <div class="choice-list" data-results></div>
+        <details data-new-wrap><summary>Add a new customer</summary>
+          <form class="stack" data-new style="margin-top:.5rem">
+            <label class="field"><span>Name</span><input name="name" required maxlength="120"></label>
+            <div class="form-grid">
+              <label class="field"><span>Phone</span><input name="phone" type="tel" maxlength="40"></label>
+              <label class="field"><span>Email</span><input name="email" type="email" maxlength="200"></label>
+            </div>
+            <label class="checkbox"><input type="checkbox" name="marketing_consent"> The customer agrees to receive offers and news</label>
+            <p class="muted small">Ask first; leave this unticked unless they say yes.</p>
+            <div data-dupes></div>
+            <p class="error-text" data-err></p>
+            <div class="row end"><button class="btn primary" data-create>Add and attach</button></div>
+          </form></details>
+        <label class="field"><span>Email the receipt to</span><input type="email" data-email value="${esc(basket.customer_email)}"></label>
+      </div>`,
+      foot: '<button class="btn" data-close>Close</button><button class="btn primary" data-ok>Done</button>',
+      onOpen: (el, close) => {
+        const q = el.querySelector('[data-cq]');
+        const results = el.querySelector('[data-results]');
+        const form = el.querySelector('[data-new]');
+        let timer;
+        let found = [];
+        const search = async () => {
+          const term = q.value.trim();
+          if (term.length < 2) { results.innerHTML = ''; return; }
+          try {
+            found = await api(`/customers?q=${encodeURIComponent(term)}`);
+            results.innerHTML = found.length ? found.map((c, i) => `<button class="btn" data-pick="${i}"><span><b>${esc(c.name)}</b><br>
+              <span class="muted small">${esc([c.phone, c.email].filter(Boolean).join(' · '))}${loyalty() ? ` · ${c.points_balance} pts` : ''}</span></span></button>`).join('')
+              : '<div class="muted small">No customers found. Add them below.</div>';
+            if (!found.length) {
+              el.querySelector('[data-new-wrap]').open = true;
+              if (/\d{6,}/.test(term.replace(/\D/g, '')) && !/[a-z]/i.test(term)) form.phone.value = term;
+              else if (term.includes('@')) form.email.value = term;
+              else form.name.value = term;
+            }
+          } catch (err) {
+            results.innerHTML = `<div class="error-text">${esc(err.network ? 'Customer search needs a connection.' : err.message)}</div>`;
+          }
+        };
+        q.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(search, 250); });
+        results.addEventListener('click', (e) => {
+          const b = e.target.closest('[data-pick]');
+          if (!b) return;
+          setCustomer(found[Number(b.dataset.pick)]);
+          basket.customer_email = el.querySelector('[data-email]').value.trim() || basket.customer_email;
+          close();
+          drawBasket();
+        });
+        el.querySelector('[data-detach]')?.addEventListener('click', () => { setCustomer(null); close(); });
+        el.querySelector('[data-consent]')?.addEventListener('change', async (e) => {
+          try {
+            await api(`/customers/${cur.id}/consent`, { method: 'POST', body: { consented: e.target.checked, source: 'till' } });
+            cur.marketing_consent = e.target.checked;
+            saveBasket();
+            toast(e.target.checked ? 'Consent recorded' : 'Consent withdrawn', 'ok');
+          } catch (err) { e.target.checked = !e.target.checked; errorToast(err); }
+        });
+        const create = async (force) => {
+          if (!form.reportValidity()) return;
+          const body = { name: form.name.value, phone: form.phone.value, email: form.email.value,
+            marketing_consent: form.marketing_consent.checked, source: 'till', force };
+          try {
+            const c = await api('/customers', { method: 'POST', body });
+            setCustomer(c);
+            close();
+            toast(`${c.name} added`, 'ok');
+          } catch (err) {
+            if (err.status === 409 && err.data?.duplicates) {
+              found = err.data.duplicates;
+              el.querySelector('[data-dupes]').innerHTML = `<div class="banner warn stack small" style="border-radius:var(--radius)">
+                <b>This might be someone you already have:</b>
+                ${found.map((c, i) => `<div class="row between"><span>${esc(c.name)} <span class="muted">${esc([c.phone, c.email].filter(Boolean).join(' · '))}</span></span>
+                  <button type="button" class="btn sm" data-use="${i}">Use this one</button></div>`).join('')}
+                <div><button type="button" class="btn sm" data-force>No, add a new customer</button></div></div>`;
+              el.querySelector('[data-force]').addEventListener('click', () => create(true));
+              el.querySelectorAll('[data-use]').forEach((b) => b.addEventListener('click', async () => {
+                try {
+                  // The duplicate list is short; fetch the full row (points, consent) through search.
+                  const rows = await api(`/customers?q=${encodeURIComponent(found[b.dataset.use].email || found[b.dataset.use].phone || found[b.dataset.use].name)}`);
+                  setCustomer(rows.find((r) => r.id === found[b.dataset.use].id) || found[b.dataset.use]);
+                  close();
+                } catch (e2) { errorToast(e2); }
+              }));
+            } else {
+              el.querySelector('[data-err]').textContent = err.network ? 'Adding a customer needs a connection.' : err.message;
+            }
+          }
+        };
+        form.addEventListener('submit', (e) => { e.preventDefault(); create(false); });
+        el.querySelector('[data-ok]').addEventListener('click', () => {
+          basket.customer_email = el.querySelector('[data-email]').value.trim();
+          close();
+          drawBasket();
+        });
+        setTimeout(() => q.focus(), 0);
+      },
+    });
   }
 
   function drawShiftGate() {
@@ -290,18 +453,7 @@ export async function render(root) {
     basket.lines.forEach((l) => { l.discount_pct = 0; });
     drawBasket();
   });
-  $('[data-customer]').addEventListener('click', () => {
-    modal({
-      title: 'Email receipt to customer',
-      body: `<label class="field"><span>Customer email</span><input type="email" data-email value="${esc(basket.customer_email)}"></label>`,
-      foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Save</button>',
-      onOpen: (el, close) => el.querySelector('[data-ok]').addEventListener('click', () => {
-        basket.customer_email = el.querySelector('[data-email]').value.trim();
-        close();
-        drawBasket();
-      }),
-    });
-  });
+  $('[data-customer]').addEventListener('click', openCustomer);
 
   // US-404: hold & recall
   $('[data-hold]').addEventListener('click', async () => {
@@ -448,6 +600,8 @@ export async function render(root) {
       basket_discount_pct: basket.basket_discount_pct || 0,
       payments,
       customer_email: basket.customer_email || undefined,
+      customer_id: basket.customer?.id,
+      redeem_points: basket.redeem_points || 0,
       sold_at: new Date().toISOString(),
     };
     let sale;
@@ -455,6 +609,8 @@ export async function render(root) {
       sale = await withApproval((pin) => api('/sales', { method: 'POST', body: { ...payload, approval_pin: pin } }), 'this discount');
     } catch (err) {
       if (!err.network) throw err;
+      // Points are checked against the live balance, so they need a connection.
+      if (payload.redeem_points) throw new Error('Using points needs a connection. Tap "Don\'t use points" to sell offline.');
       // US-901: no connection. Keep the sale on this device and sync it later.
       enqueueSale(payload);
       const settled = settlePayments(b.total_cents, payments);
@@ -462,6 +618,7 @@ export async function render(root) {
         ...b, kind: 'sale', receipt_no: `OFFLINE-${payload.idempotency_key.slice(0, 6).toUpperCase()}`,
         sold_at: payload.sold_at, register_name: register.name, cashier_name: state.me.user.name,
         payments: settled.payments, offline_pending: true,
+        customer_name: basket.customer?.name, loyalty_discount_cents: 0,
       };
       toast('Offline: sale saved and will sync automatically', '');
     }

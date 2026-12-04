@@ -7,19 +7,34 @@ const round = (n) => Math.round(n);
 /**
  * @param {Array<{qty:number, unit_price_cents:number, discount_pct?:number,
  *                tax_rate?:number, tax_inclusive?:boolean}>} lines
- * @param {{basket_discount_pct?:number}} options
+ * @param {{basket_discount_pct?:number, reward_cents?:number}} options
+ *   reward_cents: a fixed amount off (loyalty points, US-703), shared across
+ *   the lines in proportion to their value after other discounts and taken
+ *   before tax. It never counts towards max_discount_pct, which is about
+ *   discounts staff give.
  */
-export function computeBasket(lines, { basket_discount_pct = 0 } = {}) {
+export function computeBasket(lines, { basket_discount_pct = 0, reward_cents = 0 } = {}) {
   const basketPct = clampPct(basket_discount_pct);
-  const out = { lines: [], subtotal_cents: 0, discount_cents: 0, tax_cents: 0, total_cents: 0, max_discount_pct: 0 };
+  const out = { lines: [], subtotal_cents: 0, discount_cents: 0, reward_cents: 0, tax_cents: 0, total_cents: 0, max_discount_pct: 0 };
 
-  for (const line of lines) {
+  const prepared = lines.map((line) => {
     const qty = Number(line.qty) || 0;
     const gross = round(line.unit_price_cents * qty);
-    const linePct = clampPct(line.discount_pct || 0);
-    const lineDisc = round((gross * linePct) / 100);
+    const lineDisc = round((gross * clampPct(line.discount_pct || 0)) / 100);
     const basketDisc = round(((gross - lineDisc) * basketPct) / 100);
-    const discount = lineDisc + basketDisc;
+    return { line, gross, staffDiscount: lineDisc + basketDisc, net: gross - lineDisc - basketDisc };
+  });
+  const netTotal = prepared.reduce((s, p) => s + p.net, 0);
+  const reward = Math.min(Math.max(0, round(Number(reward_cents) || 0)), netTotal);
+  let rewardLeft = reward;
+  prepared.forEach((p, i) => {
+    const last = i === prepared.length - 1;
+    p.reward = last ? rewardLeft : Math.min(rewardLeft, round(netTotal ? (reward * p.net) / netTotal : 0));
+    rewardLeft -= p.reward;
+  });
+
+  for (const { line, gross, staffDiscount, reward: lineReward } of prepared) {
+    const discount = staffDiscount + lineReward;
     const net = gross - discount;
     const rate = Number(line.tax_rate) || 0;
     let tax;
@@ -31,15 +46,39 @@ export function computeBasket(lines, { basket_discount_pct = 0 } = {}) {
       tax = round(net * rate);
       total = net + tax;
     }
-    const effectivePct = gross > 0 ? (discount / gross) * 100 : 0;
-    out.lines.push({ ...line, gross_cents: gross, discount_cents: discount, tax_cents: tax, total_cents: total });
+    const effectivePct = gross > 0 ? (staffDiscount / gross) * 100 : 0;
+    out.lines.push({ ...line, gross_cents: gross, discount_cents: discount, reward_cents: lineReward, tax_cents: tax, total_cents: total });
     out.subtotal_cents += gross;
     out.discount_cents += discount;
+    out.reward_cents += lineReward;
     out.tax_cents += tax;
     out.total_cents += total;
     out.max_discount_pct = Math.max(out.max_discount_pct, effectivePct);
   }
   return out;
+}
+
+/** Net value after staff discounts and before tax: the base for the points cap. */
+export function rewardBase(lines, { basket_discount_pct = 0 } = {}) {
+  return computeBasket(lines, { basket_discount_pct }).lines.reduce((s, l) => s + l.gross_cents - l.discount_cents, 0);
+}
+
+/**
+ * US-703: the most points a customer may use on this basket under the
+ * business's rules (balance, minimum, and maximum share of the basket).
+ */
+export function maxRedeemablePoints(baseCents, balance, rules) {
+  if (!rules?.loyalty_enabled || balance < rules.loyalty_min_redeem_points) return 0;
+  const value = Number(rules.loyalty_point_value_cents);
+  const capCents = Math.floor((baseCents * rules.loyalty_max_redeem_pct) / 100);
+  const max = Math.min(balance, Math.floor(capCents / value));
+  return max >= rules.loyalty_min_redeem_points ? max : 0;
+}
+
+/** Points earned on what the customer paid (total after discounts). */
+export function pointsEarned(totalCents, rules) {
+  if (!rules?.loyalty_enabled || totalCents <= 0) return 0;
+  return Math.floor((totalCents / 100) * Number(rules.loyalty_points_per_unit));
 }
 
 /** Cash payments may exceed what is owed (change is given); other tenders may not. */
@@ -80,4 +119,17 @@ export function formatMoney(cents, currency = 'USD', locale = undefined) {
   } catch {
     return `${currency} ${((cents || 0) / 100).toFixed(2)}`;
   }
+}
+
+/**
+ * US-306: the price a product sells at. `list_prices` maps price list id to
+ * price; the customer's list wins over the store's, and a product missing
+ * from both sells at its normal price. Returns { cents, listId }.
+ */
+export function resolvePrice(product, { customerListId = null, storeListId = null } = {}) {
+  const lp = product.list_prices || {};
+  for (const id of [customerListId, storeListId]) {
+    if (id && lp[id] != null) return { cents: lp[id], listId: id };
+  }
+  return { cents: product.price_cents, listId: null };
 }
