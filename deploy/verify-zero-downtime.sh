@@ -3,10 +3,10 @@
 # the proxy while deploy.sh runs, then reports how many failed (must be 0).
 set -uo pipefail
 cd "$(dirname "$0")/.."
-url="http://localhost:${PROXY_PORT:-8090}/api/health"
+url="https://localhost:${PROXY_TLS_PORT:-8443}/api/health"
 log=deploy/.verify.log
 : > "$log"
-( while :; do curl -s -o /dev/null -w '%{http_code}\n' --max-time 5 "$url" >> "$log"; done ) &
+( while :; do curl -s --cacert deploy/tls/ca.crt -o /dev/null -w '%{http_code}\n' --max-time 5 "$url" >> "$log"; done ) &
 loop=$!
 sleep 1
 deploy/deploy.sh; result=$?

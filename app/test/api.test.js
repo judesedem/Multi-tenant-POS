@@ -29,7 +29,14 @@ import { resolvePrice } from '../public/shared/calc.js';
 import { withinLimit } from '../src/routes/storeCatalog.js';
 import jwt from 'jsonwebtoken';
 import { roleFor } from '../src/sso.js';
-import { backupStore, backupTenant, runBackups } from '../src/regions.js';
+import { backupStore, backupTenant, runBackups, readBackup } from '../src/regions.js';
+import { readSecret, weakSecret } from '../src/secrets.js';
+import { config, dbSsl } from '../src/config.js';
+import { encryptBackup, decryptBackup, masterKey } from '../src/backupCrypto.js';
+import pg from 'pg';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { luhn, findPans, maskPans } from '../src/pci.js';
 import { lifecycle, readiness, drain } from '../src/lifecycle.js';
 import { record as recordMetric, flushMetrics, captureError, fingerprint, percentile } from '../src/observability.js';
@@ -2921,7 +2928,7 @@ test('data regions: pinned at creation, other regions sent elsewhere, backups on
   const stored = backupStore.objects.get(`${b.data.location}/${b.data.object_key}`);
   assert.ok(stored, 'written to the EU bucket');
   assert.equal(crypto.createHash('sha256').update(stored).digest('hex'), b.data.sha256);
-  const content = JSON.parse(zlib.gunzipSync(stored));
+  const content = await readBackup(b.data.id);
   assert.equal(content.business[0].slug, O.slug);
   assert.equal(content.products.length, 1);
   assert.ok(![...backupStore.objects.keys()].some((k) => k.includes(O.id) && !k.startsWith('s3://tillcloud-backups-eu-central-1/')));
@@ -3235,4 +3242,89 @@ test('zero downtime: readiness gates traffic; a stopping instance finishes in-fl
     lifecycle.draining = false;
   }
   assert.equal((await fetch(`${base}/api/ready`)).status, 200);
+});
+
+// ---------------------------------------------------------------- US-1202 encryption in transit and at rest
+
+test('encryption: vault-mounted secrets, TLS to the database, HTTPS only, encrypted backups', async () => {
+  // Secrets come from files (the vault); production refuses plain environment variables.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'secrets-'));
+  fs.writeFileSync(path.join(dir, 'jwt'), 'from-the-vault-0123456789abcdef0123456789\n');
+  assert.equal(readSecret('JWT_SECRET', { env: { JWT_SECRET_FILE: path.join(dir, 'jwt') } }), 'from-the-vault-0123456789abcdef0123456789');
+  assert.equal(readSecret('JWT_SECRET', { env: { JWT_SECRET: 'dev-value' } }), 'dev-value');
+  assert.throws(() => readSecret('JWT_SECRET', { env: { JWT_SECRET: 'dev-value', SECRETS_REQUIRE_FILES: '1' } }), /requires JWT_SECRET_FILE/);
+  assert.throws(() => readSecret('JWT_SECRET', { env: { JWT_SECRET_FILE: path.join(dir, 'missing') } }), /Cannot read secret/);
+  assert.equal(readSecret('X', { required: false, env: {} }), null);
+  assert.match(weakSecret('JWT_SECRET', 'change-me-to-a-long-random-string'), /example value/);
+  assert.match(weakSecret('JWT_SECRET', 'short'), /32 characters/);
+  fs.rmSync(dir, { recursive: true });
+
+  // The database connection is TLS (1.2+) with the server's certificate verified; plain connections are refused.
+  assert.equal(dbSsl({}), false);
+  assert.throws(() => dbSsl({ DB_SSL: 'verify-full' }), /DB_SSL_CA/);
+  assert.equal(config.db.sslMode, 'verify-full');
+  const conn = (await adminPool.query('SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()')).rows[0];
+  assert.equal(conn.ssl, true);
+  assert.match(conn.version, /TLSv1\.[23]/);
+  const plain = new pg.Client({ host: config.db.host, port: config.db.port, database: config.db.database, user: config.db.ownerUser, password: config.db.ownerPassword, ssl: false });
+  await assert.rejects(plain.connect(), /no pg_hba.conf entry|SSL off/);
+  const wrongCa = new pg.Client({ host: config.db.host, port: config.db.port, database: config.db.database, user: config.db.ownerUser, password: config.db.ownerPassword,
+    ssl: { rejectUnauthorized: true } });
+  await assert.rejects(wrongCa.connect(), /certificate/, 'an unknown server certificate is rejected');
+
+  // HTTPS only behind the TLS proxy: plain HTTP is redirected, HTTPS gets HSTS, health checks stay reachable.
+  const saved = { trustProxy: config.trustProxy, forceHttps: config.forceHttps };
+  Object.assign(config, { trustProxy: true, forceHttps: true });
+  const srv = createApp().listen(0);
+  Object.assign(config, saved);
+  try {
+    await new Promise((r) => srv.once('listening', r));
+    const u = `http://127.0.0.1:${srv.address().port}`;
+    const redirect = await fetch(`${u}/api/products?x=1`, { redirect: 'manual' });
+    assert.equal(redirect.status, 308);
+    assert.equal(redirect.headers.get('location'), `${config.appUrl}/api/products?x=1`);
+    const secure = await fetch(`${u}/api/public/regions`, { headers: { 'X-Forwarded-Proto': 'https' } });
+    assert.equal(secure.status, 200);
+    assert.match(secure.headers.get('strict-transport-security'), /max-age=31536000/);
+    assert.equal((await fetch(`${u}/api/health`)).status, 200);
+    assert.equal((await fetch(`${u}/api/health`)).headers.get('strict-transport-security'), null);
+  } finally {
+    srv.close();
+  }
+
+  // Backups are encrypted before they reach storage (envelope encryption) and read back intact.
+  const sealed = encryptBackup(Buffer.from('hello'));
+  assert.equal(decryptBackup(sealed.bytes, sealed.wrappedKey).toString(), 'hello');
+  assert.throws(() => decryptBackup(sealed.bytes, sealed.wrappedKey, crypto.randomBytes(32)), 'another master key cannot open it');
+  const tampered = Buffer.from(sealed.bytes); tampered[tampered.length - 1] ^= 1;
+  assert.throws(() => decryptBackup(tampered, sealed.wrappedKey), 'tampering is detected');
+  assert.equal(masterKey('ab'.repeat(32)).length, 32);
+  assert.throws(() => masterKey('too-short'), /32 bytes/);
+
+  const backup = await backupTenant(A.id);
+  assert.equal(backup.status, 'completed', backup.error);
+  assert.equal(backup.encryption, 'aes-256-gcm');
+  const stored = backupStore.get(backup.location, backup.object_key);
+  assert.equal(stored.subarray(0, 4).toString(), 'TCB1');
+  assert.throws(() => zlib.gunzipSync(stored), 'storage holds ciphertext only');
+  assert.ok(!stored.includes(Buffer.from('"products"')));
+  const data = await readBackup(backup.id);
+  assert.ok(data.products.some((p) => p.id === A.product), 'the backup restores the business data');
+  stored[10] ^= 1;
+  await assert.rejects(readBackup(backup.id), /checksum/);
+  stored[10] ^= 1;
+  const viaApi = await call('/data-region/backup', { method: 'POST', token: A.token });
+  assert.equal(viaApi.status, 201);
+  assert.equal(viaApi.data.wrapped_key, undefined, 'the wrapped key never leaves the server');
+  assert.equal((await call('/data-region', { token: A.token })).data.backups[0].encryption, 'aes-256-gcm');
+
+  // The platform console reports what is encrypted.
+  const admin = (await call('/auth/login', { method: 'POST', body: { email: `padmin-${run}@example.test`, password: 'admin-pass-1' } })).data.token;
+  assert.equal((await call('/platform/security', { token: A.token })).status, 403);
+  const sec = (await call('/platform/security', { token: admin })).data;
+  assert.equal(sec.database.encrypted, true);
+  assert.equal(sec.database.ssl_mode, 'verify-full');
+  assert.ok(sec.backups.encrypted >= 1);
+  assert.equal(sec.secrets.JWT_SECRET, 'environment');
+  assert.ok(sec.warnings.some((w) => w.includes('JWT_SECRET')), 'secrets outside the vault are flagged');
 });

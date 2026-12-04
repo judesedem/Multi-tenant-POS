@@ -66,6 +66,19 @@ export function createApp() {
   app.use(trackInFlight);
   app.use((req, res, next) => { if (lifecycle.draining) res.set('Connection', 'close'); next(); });
   app.disable('x-powered-by');
+  // US-1202: TLS in transit. Behind the TLS-terminating proxy (TRUST_PROXY=1)
+  // req.secure reflects the client's connection; plain HTTP is redirected and
+  // browsers are told to use HTTPS for a year (HSTS). Health checks from the
+  // load balancer on the private network stay on HTTP.
+  if (config.trustProxy) app.set('trust proxy', 1);
+  const forceHttps = config.forceHttps;
+  app.use((req, res, next) => {
+    if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    else if (forceHttps && req.path !== '/api/health' && req.path !== '/api/ready') {
+      return res.redirect(308, `${config.appUrl}${req.originalUrl}`);
+    }
+    next();
+  });
   // rawBody lets webhooks check the sender's signature over the exact bytes sent.
   app.use(express.json({ limit: '5mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
   // US-1204: card numbers never get in.

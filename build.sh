@@ -45,6 +45,22 @@ ensure_env() {
   set -a; source .env; set +a
 }
 
+# US-1202: a private CA and a certificate for the database (name "db"), so the
+# app connects to PostgreSQL over TLS and verifies whom it is talking to.
+ensure_certs() {
+  [[ -f certs/ca.crt && -f certs/db.crt && -f certs/db.key ]] && return
+  info "Creating TLS certificates for the database (certs/)"
+  mkdir -p certs
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=TillCloud dev CA" \
+    -keyout certs/ca.key -out certs/ca.crt 2>/dev/null
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=db" -keyout certs/db.key -out certs/db.csr 2>/dev/null
+  printf 'subjectAltName=DNS:db,DNS:localhost\nextendedKeyUsage=serverAuth\n' > certs/db.ext
+  openssl x509 -req -in certs/db.csr -CA certs/ca.crt -CAkey certs/ca.key -CAcreateserial -days 825 \
+    -extfile certs/db.ext -out certs/db.crt 2>/dev/null
+  chmod 600 certs/ca.key certs/db.key
+  chmod 644 certs/ca.crt certs/db.crt
+}
+
 ensure_lockfile() {
   if [[ ! -f app/package-lock.json ]]; then
     info "Generating app/package-lock.json"
@@ -96,9 +112,9 @@ summary() {
 cmd="${1:-all}"
 shift || true
 case "$cmd" in
-  all)     check_prereqs; ensure_env; build; up; seed; summary ;;
+  all)     check_prereqs; ensure_env; ensure_certs; build; up; seed; summary ;;
   build)   check_prereqs; ensure_env; build ;;
-  up)      check_prereqs; ensure_env; up; summary ;;
+  up)      check_prereqs; ensure_env; ensure_certs; up; summary ;;
   seed)    check_prereqs; ensure_env; seed ;;
   reseed)  check_prereqs; ensure_env; seed --reset ;;
   test)    check_prereqs; ensure_env; info "Running tests"; docker compose exec -T app node --test --test-concurrency=1 ;;

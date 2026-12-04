@@ -4,6 +4,9 @@ import { Router } from 'express';
 import { adminPool } from '../db.js';
 import { requirePlatformAdmin } from '../auth.js';
 import { tenantHealth, tenantDetail } from '../observability.js';
+import { config } from '../config.js';
+import { secretSources } from '../secrets.js';
+import { keyId } from '../backupCrypto.js';
 import { HttpError, badRequest, notFound, str, uuid } from '../http.js';
 import { parseSchedule, retrySchedule, runDunning } from '../billing.js';
 import { computeMetrics, metricsSummary, reconciliation } from '../metrics.js';
@@ -321,6 +324,33 @@ router.post('/compliance', async (req, res) => {
     [b.kind, when, req.auth.name, b.result === 'failed' ? 'failed' : 'passed', String(b.evidence_url || '').slice(0, 500), String(b.notes || '').slice(0, 2000)])).rows[0];
   res.status(201).json(row);
 });
+
+// ---------------------------------------------------------------- encryption (US-1202)
+
+/** What is encrypted, and how: checked live, not taken from configuration alone. */
+export async function securityStatus() {
+  const db = (await adminPool.query('SELECT ssl, version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()')).rows[0] || {};
+  const b = (await adminPool.query(
+    `SELECT count(*) FILTER (WHERE status = 'completed' AND encryption IS NULL)::int AS unencrypted,
+            count(*) FILTER (WHERE status = 'completed' AND encryption IS NOT NULL)::int AS encrypted
+       FROM tenant_backups`)).rows[0];
+  const status = {
+    transport: { https_enforced: config.forceHttps, behind_tls_proxy: config.trustProxy, hsts: config.trustProxy, minimum_tls: 'TLSv1.2' },
+    database: { ssl_mode: config.db.sslMode, encrypted: Boolean(db.ssl), tls_version: db.version || null, cipher: db.cipher || null },
+    backups: { algorithm: 'aes-256-gcm (envelope)', master_key_id: keyId(), master_key_from_vault: Boolean(config.backupKey), ...b },
+    secrets: { ...secretSources },
+  };
+  const warnings = [];
+  if (!status.transport.https_enforced) warnings.push('HTTPS is not enforced (FORCE_HTTPS)');
+  if (!status.database.encrypted) warnings.push('The database connection is not encrypted (DB_SSL)');
+  else if (config.db.sslMode !== 'verify-full') warnings.push("The database server's certificate is not verified (DB_SSL=verify-full)");
+  if (!status.backups.master_key_from_vault) warnings.push('The backup key is derived, not held in the vault (BACKUP_ENCRYPTION_KEY_FILE)');
+  if (b.unencrypted) warnings.push(`${b.unencrypted} backup(s) taken before encryption are still kept`);
+  const fromEnv = Object.entries(secretSources).filter(([, v]) => v !== 'file').map(([k]) => k);
+  if (fromEnv.length) warnings.push(`Secrets from environment variables, not the vault: ${fromEnv.join(', ')}`);
+  return { ...status, warnings };
+}
+router.get('/security', async (_req, res) => res.json(await securityStatus()));
 
 // ---------------------------------------------------------------- health (US-1303)
 

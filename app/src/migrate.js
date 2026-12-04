@@ -12,7 +12,7 @@ async function connectWithRetry() {
   for (let attempt = 1; ; attempt++) {
     const client = new pg.Client({
       host: config.db.host, port: config.db.port, database: config.db.database,
-      user: config.db.ownerUser, password: config.db.ownerPassword,
+      user: config.db.ownerUser, password: config.db.ownerPassword, ssl: config.db.ssl,
     });
     try {
       await client.connect();

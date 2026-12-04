@@ -4,13 +4,25 @@ import { api } from '../api.js';
 import { esc, toast, errorToast, fmtDate, formValues } from '../ui.js';
 
 export async function render(root) {
-  const items = await api('/platform/compliance');
+  const [items, sec] = await Promise.all([api('/platform/compliance'), api('/platform/security')]);
+  const yes = (ok, text) => `<span class="badge ${ok ? 'ok' : 'danger'}">${ok ? 'Yes' : 'No'}</span> ${text ? `<span class="small muted">${esc(text)}</span>` : ''}`;
   root.innerHTML = `<h1>Compliance</h1>
     <p class="muted">TillCloud keeps card data out of scope: cards are read only by the gateway's terminals, only tokens, brand and last four digits are stored,
       requests containing card numbers are refused and logs mask them. See <code>docs/compliance/pci-saq-a.md</code>.</p>
     <div class="kpis">${items.map((i) => `<div class="kpi"><div class="label">${esc(i.name)}</div>
       <div class="value ${i.overdue ? 'text-danger' : ''}">${i.last ? fmtDate(i.last.completed_at) : 'Never'}</div>
       <div class="small ${i.overdue ? 'text-danger' : 'muted'}">${i.overdue ? 'Overdue' : `Next due ${fmtDate(i.due_on)}`} · every ${i.every_days} days</div></div>`).join('')}</div>
+    <section class="card stack" style="max-width:720px;margin-top:1rem">
+      <h2>Encryption</h2>
+      ${sec.warnings.length ? `<div class="stack">${sec.warnings.map((w) => `<div class="badge warn" style="align-self:flex-start">${esc(w)}</div>`).join('')}</div>` : '<p><span class="badge ok">No warnings</span></p>'}
+      <div class="table-wrap"><table><tbody>
+        <tr><td>HTTPS enforced, HSTS</td><td>${yes(sec.transport.https_enforced, `TLS ${sec.transport.minimum_tls}+ at the proxy`)}</td></tr>
+        <tr><td>Database connection encrypted</td><td>${yes(sec.database.encrypted, [sec.database.tls_version, sec.database.cipher, `mode ${sec.database.ssl_mode}`].filter(Boolean).join(' · '))}</td></tr>
+        <tr><td>Backups encrypted</td><td>${yes(!sec.backups.unencrypted, `${sec.backups.algorithm} · key ${sec.backups.master_key_id} · ${sec.backups.encrypted} encrypted, ${sec.backups.unencrypted} not`)}</td></tr>
+        <tr><td>Backup key from the vault</td><td>${yes(sec.backups.master_key_from_vault)}</td></tr>
+        ${Object.entries(sec.secrets).map(([k, v]) => `<tr><td><code>${esc(k)}</code></td><td>${yes(v === 'file', v === 'file' ? 'vault-mounted file' : 'environment variable')}</td></tr>`).join('')}
+      </tbody></table></div>
+    </section>
     <section class="card stack" style="max-width:720px;margin-top:1rem">
       <h2>Record a completed assessment</h2>
       <form class="stack" data-f>
