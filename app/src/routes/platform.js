@@ -238,4 +238,56 @@ router.delete('/flags/:key/tenants/:tenantId', async (req, res) => {
 router.post('/tenants/:id/suspend', (req, res) => setStatus(req, res, 'suspended'));
 router.post('/tenants/:id/reactivate', (req, res) => setStatus(req, res, 'active'));
 
+// ---------------------------------------------------------------- US-1305 help centre articles
+
+const HELP_CONTEXTS = ['pos', 'shift', 'sales', 'products', 'inventory', 'stock-counts', 'stock-transfers', 'purchasing', 'customers', 'campaigns',
+  'reports', 'analytics', 'staff', 'settings', 'tables', 'kitchen', 'registers'];
+
+function helpFields(b) {
+  const slug = String(b.slug || '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{1,80}$/.test(slug)) throw badRequest('Slug: lower-case letters, digits and dashes');
+  const contexts = (Array.isArray(b.contexts) ? b.contexts : []).filter((c) => HELP_CONTEXTS.includes(c));
+  return { slug, title: str(b.title, { field: 'Title', required: true, max: 120 }), summary: str(b.summary, { field: 'Summary', max: 240 }),
+    body: str(b.body, { field: 'Article', required: true, max: 20000 }), contexts, published: b.published !== false };
+}
+
+router.get('/help', async (_req, res) => {
+  res.json({ contexts: HELP_CONTEXTS, articles: (await adminPool.query(
+    `SELECT slug, title, summary, body, contexts, published, views, helpful_yes, helpful_no, updated_at, updated_by
+       FROM help_articles ORDER BY title`)).rows });
+});
+
+router.post('/help', async (req, res) => {
+  const f = helpFields(req.body || {});
+  try {
+    const r = (await adminPool.query(
+      `INSERT INTO help_articles (slug, title, summary, body, contexts, published, updated_by) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING slug`,
+      [f.slug, f.title, f.summary, f.body, f.contexts, f.published, req.auth.name])).rows[0];
+    res.status(201).json(r);
+  } catch (err) {
+    if (err.code === '23505') throw new HttpError(409, 'An article with that slug exists');
+    throw err;
+  }
+});
+
+router.put('/help/:slug', async (req, res) => {
+  const f = helpFields({ ...req.body, slug: req.body?.slug || req.params.slug });
+  try {
+    const r = await adminPool.query(
+      `UPDATE help_articles SET slug = $2, title = $3, summary = $4, body = $5, contexts = $6, published = $7, updated_by = $8, updated_at = now()
+        WHERE slug = $1`, [req.params.slug, f.slug, f.title, f.summary, f.body, f.contexts, f.published, req.auth.name]);
+    if (!r.rowCount) throw notFound('Article not found');
+  } catch (err) {
+    if (err.code === '23505') throw new HttpError(409, 'An article with that slug exists');
+    throw err;
+  }
+  res.json({ slug: f.slug });
+});
+
+router.delete('/help/:slug', async (req, res) => {
+  const r = await adminPool.query('DELETE FROM help_articles WHERE slug = $1', [req.params.slug]);
+  if (!r.rowCount) throw notFound('Article not found');
+  res.status(204).end();
+});
+
 export default router;

@@ -3,6 +3,7 @@
 import { api, download } from '../api.js';
 import { state } from '../state.js';
 import { esc, money, errorToast, localToday } from '../ui.js';
+import { helpLink } from '../help.js';
 
 const METRICS = [
   ['net_cents', 'Net sales', 'm'], ['transactions', 'Sales', 'n'], ['avg_basket_cents', 'Avg basket', 'm'],
@@ -24,7 +25,7 @@ export async function render(root) {
   let to = localToday();
   let storeId = stores.length > 1 ? '' : stores[0]?.id || '';
   root.innerHTML = `
-    <div class="row between"><div><a href="#/reports" class="muted small">← Reports</a><h1>Stores &amp; forecast</h1></div></div>
+    <div class="row between"><div><a href="#/reports" class="muted small">← Reports</a><h1>Stores &amp; forecast ${helpLink('forecast', 'How the forecast works')}</h1></div></div>
     <section class="card" data-compare-card>
       <div class="row between"><h2>Compare stores</h2>
         <form class="row" data-range>

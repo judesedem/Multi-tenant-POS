@@ -2,12 +2,13 @@
 import { api, download } from '../api.js';
 import { state, can } from '../state.js';
 import { esc, money, localToday, errorToast, methodName, toast, fmtDateTime, statusBadge, confirmDialog } from '../ui.js';
+import { helpLink } from '../help.js';
 
 export async function render(root) {
   const stores = state.me.stores;
   root.innerHTML = `
     <div class="row between">
-      <h1>Reports</h1>
+      <h1>Reports ${helpLink('reports-overview', 'Reading reports')}</h1>
       <div class="row"><a class="btn" href="#/analytics">Stores &amp; forecast</a><a class="btn" href="#/registers">Register status</a></div>
       ${stores.length > 1 ? `<label class="row small">Store <select data-store style="width:auto"><option value="">All stores</option>
         ${stores.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label>` : ''}

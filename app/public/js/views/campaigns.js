@@ -4,6 +4,7 @@
 import { api } from '../api.js';
 import { state } from '../state.js';
 import { esc, money, toCents, fromCents, toast, errorToast, fmtDateTime, confirmDialog, modal } from '../ui.js';
+import { helpLink } from '../help.js';
 
 const STATUS = { draft: ['Draft', ''], scheduled: ['Scheduled', 'warn'], sending: ['Sending', 'warn'], sent: ['Sent', 'ok'], cancelled: ['Stopped', ''] };
 const MSG = { queued: ['Queued', ''], sent: ['Sending', 'warn'], delivered: ['Delivered', 'ok'], failed: ['Failed', 'danger'],
@@ -13,7 +14,7 @@ export async function render(root, [id] = []) {
   if (id === 'new') return editor(root, null);
   if (id) return detail(root, id);
   root.innerHTML = `
-    <div class="row between"><div><a href="#/customers" class="muted small">← Customers</a><h1>Campaigns</h1></div>
+    <div class="row between"><div><a href="#/customers" class="muted small">← Customers</a><h1>Campaigns ${helpLink('campaigns', 'Campaign help')}</h1></div>
       <a class="btn primary" href="#/campaigns/new">New campaign</a></div>
     <div data-list><div class="empty">Loading…</div></div>`;
   try {

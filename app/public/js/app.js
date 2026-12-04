@@ -1,6 +1,7 @@
 import { api, flushQueue, queuedSales, ping } from './api.js';
 import { state, setToken, can, currentRegister, restorePlatformToken } from './state.js';
 import { esc, pinPad, toast, errorToast } from './ui.js';
+import { openHelp } from './help.js';
 
 const ROUTES = {
   login: { load: () => import('./views/login.js'), public: true },
@@ -32,6 +33,7 @@ const ROUTES = {
   settings: { load: () => import('./views/settings.js'), label: 'Settings', perm: null },
   platform: { load: () => import('./views/platform.js'), label: 'Platform', platform: true },
   metrics: { load: () => import('./views/metrics.js'), label: 'Metrics', platform: true },
+  'help-admin': { load: () => import('./views/helpAdmin.js'), label: 'Help centre', platform: true },
   flags: { load: () => import('./views/flags.js'), label: 'Flags', platform: true },
   // My account: two-factor sign-in and sessions. Reached from the name in the top bar.
   account: { load: () => import('./views/account.js'), both: true },
@@ -159,6 +161,7 @@ function renderShell(root, active) {
             ${!platform && reg ? `<span class="badge" title="This device">${esc(reg.name)}</span>` : ''}
             <a class="who" href="#/account" title="My account: two-factor sign-in and devices"><b>${esc(me.user.name)}</b><span>${platform ? 'platform admin' : esc(me.user.role_name || me.user.role)}</span></a>
             ${!platform && !me.impersonation ? '<button class="btn sm" data-switch title="Switch user with a PIN">Switch user</button>' : ''}
+            <button class="btn sm ghost" data-help-panel title="Help for this screen">Help</button>
             <button class="btn sm ghost" data-signout>Sign out</button>
           </div>
         </header>
@@ -168,6 +171,7 @@ function renderShell(root, active) {
     </div>`;
   updateNet();
   root.querySelector('[data-signout]').addEventListener('click', signOut);
+  root.querySelector('[data-help-panel]').addEventListener('click', () => openHelp({ context: active }));
   root.querySelector('[data-switch]')?.addEventListener('click', switchUser);
   root.querySelector('[data-end-support]')?.addEventListener('click', async () => {
     await api('/auth/impersonation/end', { method: 'POST' }).catch(() => {});
@@ -260,6 +264,13 @@ setTimeout(registerHeartbeat, 5_000);
 window.addEventListener('pos:locked', lock);
 window.addEventListener('pos:mfa-setup', () => { if (!location.hash.startsWith('#/account')) loadMe().then(() => go('account')).catch(() => {}); });
 window.addEventListener('hashchange', route);
+// US-1305: context links to help articles, anywhere in the app.
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('[data-help]');
+  if (!a) return;
+  e.preventDefault();
+  openHelp({ slug: a.dataset.help });
+});
 window.addEventListener('pos:signed-out', () => { state.me = null; go('login'); toast('Please sign in again'); });
 window.addEventListener('pos:network', updateNet);
 window.addEventListener('pos:queue', updateNet);
