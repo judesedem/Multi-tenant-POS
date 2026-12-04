@@ -14,6 +14,7 @@ import { deliverCampaigns } from '../src/campaigns.js';
 import { smsOutbox } from '../src/sms.js';
 import { forecastDays, backtest, trendFactor, staffingGuide, stockCover } from '../src/forecast.js';
 import { ledger, difference, autoPost } from '../src/accounting.js';
+import { shop, signWebhook } from '../src/ecommerce.js';
 import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gateway } from '../src/billing.js';
 import bcrypt from 'bcryptjs';
 import { computeMetrics, reconciliation } from '../src/metrics.js';
@@ -85,8 +86,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -2284,4 +2285,79 @@ test('accounting: balanced daily journal mapped to the chart of accounts, idempo
   assert.equal((await api('/staff', 'POST', { email: `cashier-i-${run}@example.test`, full_name: 'Ivy Cashier', role: 'cashier', pin: '9191' })).status, 201);
   assert.equal((await call('/accounting', { token: (await pinSwitch(I, '9191')).data.token })).status, 403);
   assert.equal((await call(`/accounting/journal?store_id=${I.store}&date=${yesterday}`, { token: A.token })).status, 404);
+});
+
+// ---------------------------------------------------------------- US-1004 e-commerce sync
+
+test('online store: two-way product sync, POS wins conflicts and stock, signed idempotent order webhook', async () => {
+  const J = { slug: `test-j-${run}`, email: `owner-j-${run}@example.test` };
+  await signup(J);
+  const api = (path, method = 'GET', body, token = J.token) => call(path, { token, method, body });
+  const tea = (await api('/products', 'POST', { name: 'Tea', sku: 'T-1', price: '3', cost: '1', opening_stock: 20 })).data.id;
+  const domain = `test-j-${run}.myshopify.com`;
+  const onlineBySku = (sku) => shop.list(domain).find((p) => p.sku === sku);
+  const posQty = async (id) => (await api(`/inventory?store_id=${J.store}`)).data.rows.find((r) => r.id === id)?.qty;
+
+  assert.equal((await api('/ecommerce/connect', 'POST', { shop_domain: 'not a shop', store_id: J.store })).status, 400);
+  const conn = await api('/ecommerce/connect', 'POST', { shop_domain: domain, store_id: J.store });
+  assert.equal(conn.status, 201, JSON.stringify(conn.data));
+  assert.equal(conn.data.first_sync.listed, 2);
+  assert.deepEqual([onlineBySku('W-1').inventory, onlineBySku('T-1').price_cents], [100, 300]);
+  assert.equal((await api('/ecommerce/connect', 'POST', { shop_domain: domain, store_id: J.store })).status, 409);
+
+  // Created online: imported with its stock. Edited online only: copied to the POS.
+  assert.equal((await api('/ecommerce/simulator/products', 'PUT', { sku: 'ONL-1', title: 'Gift box', price_cents: 1500, inventory: 7 })).status, 201);
+  await api('/ecommerce/simulator/products', 'PUT', { id: onlineBySku('W-1').id, price_cents: 1200 });
+  let r = (await api('/ecommerce/sync', 'POST')).data;
+  assert.deepEqual([r.imported, r.pulled, r.conflicts], [1, 1, 0], JSON.stringify(r));
+  const products = (await api('/products')).data;
+  const box = products.find((p) => p.sku === 'ONL-1');
+  assert.equal(box.name, 'Gift box');
+  assert.equal(await posQty(box.id), 7);
+  assert.equal(products.find((p) => p.sku === 'W-1').price_cents, 1200);
+
+  // Changed in both places: the POS wins, and the conflict is logged.
+  assert.equal((await api(`/products/${tea}`, 'PUT', { name: 'Tea', sku: 'T-1', price: '4', cost: '1' })).status, 200);
+  await api('/ecommerce/simulator/products', 'PUT', { id: onlineBySku('T-1').id, price_cents: 350, title: 'Green tea' });
+  r = (await api('/ecommerce/sync', 'POST')).data;
+  assert.equal(r.conflicts, 1);
+  assert.deepEqual([onlineBySku('T-1').price_cents, onlineBySku('T-1').title], [400, 'Tea']);
+
+  // Stock edited online is overwritten by the POS quantity.
+  await api('/ecommerce/simulator/products', 'PUT', { id: onlineBySku('W-1').id, inventory: 999 });
+  r = (await api('/ecommerce/sync', 'POST')).data;
+  assert.equal(r.stock_overwritten, 1);
+  assert.equal(onlineBySku('W-1').inventory, 100);
+
+  // An order online, through the public webhook: verified, applied once, then stock pushed back.
+  const order = shop.order(domain, [{ sku: 'W-1', qty: 3 }, { sku: 'NOPE', qty: 1, title: 'Unknown thing', price_cents: 100 }]);
+  const raw = JSON.stringify(order);
+  const hook = (sig) => fetch(`${base}/api/ecommerce-webhooks/${domain}/orders`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Shopify-Hmac-Sha256': sig }, body: raw });
+  assert.equal((await hook('bad')).status, 401);
+  const ok = await hook(signWebhook(conn.data.webhook_secret, raw));
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { received: true, duplicate: false });
+  assert.equal(await posQty(J.product), 97);
+  assert.equal(onlineBySku('W-1').inventory, 97);
+  const again = await hook(signWebhook(conn.data.webhook_secret, raw));
+  assert.equal((await again.json()).duplicate, true);
+  assert.equal(await posQty(J.product), 97, 'an order is taken off stock once');
+  const moves = (await api(`/inventory/movements?product_id=${J.product}`)).data;
+  assert.equal(moves[0].reason, 'online_order');
+
+  // A sale at the till: the next sync sends the new quantity online.
+  assert.equal((await api('/shifts/open', 'POST', { register_id: J.register, opening_float_cents: 0 })).status, 201);
+  assert.equal((await api('/sales', 'POST', { register_id: J.register, idempotency_key: crypto.randomUUID(),
+    lines: [{ product_id: J.product, qty: 2 }], payments: [{ method: 'cash', amount_cents: 5000 }] })).status, 201);
+  await api('/ecommerce/sync', 'POST');
+  assert.equal(onlineBySku('W-1').inventory, 95);
+
+  const status = (await api('/ecommerce')).data;
+  assert.equal(status.linked, 3);
+  assert.equal(status.orders[0].unmatched.length, 1);
+  assert.ok(status.log.some((l) => l.kind === 'conflict'));
+  assert.equal((await api('/staff', 'POST', { email: `cashier-j-${run}@example.test`, full_name: 'Jo Cashier', role: 'cashier', pin: '9292' })).status, 201);
+  assert.equal((await call('/ecommerce', { token: (await pinSwitch(J, '9292')).data.token })).status, 403);
+  assert.equal((await call('/ecommerce', { token: A.token })).data.connection, null, 'other businesses see nothing');
 });
