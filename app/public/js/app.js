@@ -122,7 +122,12 @@ function renderShell(root, active) {
     ? Math.ceil((new Date(me.tenant.trial_ends_at) - Date.now()) / 86_400_000) : null;
   let banner = '';
   if (!platform && !me.subscription_ok) {
-    banner = `<div class="banner danger">Your free trial has ended. Selling is paused until you <a href="#/settings">choose a plan</a>.</div>`;
+    banner = me.tenant.subscription_status === 'canceled'
+      ? `<div class="banner danger">Your subscription has ended. Selling is paused until you <a href="#/settings">choose a plan</a>.</div>`
+      : `<div class="banner danger">Your free trial has ended. Selling is paused until you <a href="#/settings">choose a plan</a>.</div>`;
+  } else if (!platform && me.tenant.subscription_status === 'past_due') {
+    banner = `<div class="banner danger">Your last subscription payment failed. We will retry it, but to avoid the account being suspended
+      <a href="#/settings">update your card or pay now</a>.</div>`;
   } else if (trial !== null && trial <= 7) {
     banner = `<div class="banner warn">${trial} day${trial === 1 ? '' : 's'} left in your free trial. <a href="#/settings">Choose a plan</a></div>`;
   }

@@ -141,7 +141,10 @@ async function authenticateWith(req, _res, next, allowLocked, background = false
     mfaEnabled: Boolean(m.totp_enabled_at),
     mfaSetupRequired,
     permissions,
-    subscriptionOk: m.subscription_status === 'active' || (m.subscription_status === 'trialing' && new Date(m.trial_ends_at) > new Date()),
+    // US-1105: a past-due business keeps selling while dunning retries the charge.
+    subscriptionOk: ['active', 'past_due'].includes(m.subscription_status)
+      || (m.subscription_status === 'trialing' && new Date(m.trial_ends_at) > new Date()),
+    subscriptionStatus: m.subscription_status,
   };
   next();
 }

@@ -7,6 +7,9 @@
 import crypto from 'node:crypto';
 import { withAdmin } from './db.js';
 import { HttpError, badRequest } from './http.js';
+import { config } from './config.js';
+import { sendMail } from './mailer.js';
+import { sqlHasPermission, sqlHasPermissionParams } from './permissions.js';
 
 const DAY = 86_400_000;
 
@@ -73,13 +76,14 @@ export const gateway = {
   },
 };
 
-async function invoice(client, { tenant, plan, kind, lines, subtotal, credit, start, end, charge }) {
+async function invoice(client, { tenant, plan, kind, lines, subtotal, credit, start, end, charge, retryAt = null }) {
   return (await client.query(
     `INSERT INTO subscription_invoices (tenant_id, plan_code, kind, lines, subtotal_cents, credit_applied_cents, amount_cents,
-                                       status, period_start, period_end, reference)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz::date, $10::timestamptz::date, $11) RETURNING *`,
+                                       status, period_start, period_end, reference, last_error, next_retry_at, paid_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz::date, $10::timestamptz::date, $11, $12, $13,
+             CASE WHEN $8::text = 'paid' THEN now() END) RETURNING *`,
     [tenant.id, plan.code, kind, JSON.stringify(lines), subtotal, credit, Math.max(0, subtotal - credit), charge.ok ? 'paid' : 'failed',
-      start, end, charge.reference || charge.error || 'No charge'])).rows[0];
+      start, end, charge.reference || 'No charge', charge.ok ? '' : charge.error, retryAt])).rows[0];
 }
 
 /**
@@ -91,6 +95,7 @@ export function previewChange(tenant, plans, code, used, now = new Date()) {
   if (!plan) throw badRequest('Unknown plan');
   const current = plans.find((p) => p.code === tenant.plan_code);
   const blocked = overLimits(plan, used);
+  if (tenant.subscription_status === 'past_due') blocked.unshift('Pay your unpaid invoice (Plan & billing → Invoices) before changing plan.');
   const inPeriod = tenant.subscription_status === 'active' && tenant.current_period_end && new Date(tenant.current_period_end) > now;
   if (inPeriod && code === tenant.plan_code) return { kind: 'same', plan, blocked: [] };
   if (!inPeriod) {
@@ -131,18 +136,21 @@ export async function changePlan(client, code, now = new Date()) {
 /**
  * Renews subscriptions whose period has ended (all businesses), or ends
  * those cancelled at period end. Returns counts. A declined renewal makes the
- * subscription past due (dunning takes it from there).
+ * subscription past due and starts dunning; the business keeps working while
+ * the charge is retried.
  */
 export async function renewSubscriptions(now = new Date()) {
-  return withAdmin(async (client) => {
+  const schedule = await retrySchedule();
+  const reminders = [];
+  const out = await withAdmin(async (client) => {
     const due = (await client.query(
       `SELECT t.*, p.price_cents, p.name AS plan_name FROM tenants t JOIN plans p ON p.code = t.plan_code
         WHERE t.subscription_status = 'active' AND t.current_period_end <= $1 FOR UPDATE OF t SKIP LOCKED`, [now])).rows;
-    const out = { renewed: 0, canceled: 0, failed: 0 };
+    const counts = { renewed: 0, canceled: 0, failed: 0 };
     for (const t of due) {
       if (t.cancel_at_period_end) {
         await client.query("UPDATE tenants SET subscription_status = 'canceled', canceled_at = $2 WHERE id = $1", [t.id, now]);
-        out.canceled++;
+        counts.canceled++;
         continue;
       }
       // Normally back to back; after a long gap, the new period starts today.
@@ -150,19 +158,155 @@ export async function renewSubscriptions(now = new Date()) {
       const end = addMonth(start);
       const credit = Math.min(t.account_credit_cents, t.price_cents);
       const charge = await gateway.charge(t.price_cents - credit);
-      await invoice(client, { tenant: t, plan: { code: t.plan_code }, kind: 'renewal', subtotal: t.price_cents,
-        credit: charge.ok ? credit : 0, start, end, charge,
+      const retryAt = charge.ok ? null : new Date(now.getTime() + schedule[0] * DAY);
+      const inv = await invoice(client, { tenant: t, plan: { code: t.plan_code }, kind: 'renewal', subtotal: t.price_cents,
+        credit, start, end, charge, retryAt,
         lines: [{ description: `${t.plan_name} plan, one month`, amount_cents: t.price_cents }] });
-      if (charge.ok) {
-        await client.query(
-          `UPDATE tenants SET current_period_start = $2, current_period_end = $3, account_credit_cents = account_credit_cents - $4 WHERE id = $1`,
-          [t.id, start, end, credit]);
-        out.renewed++;
-      } else {
-        await client.query("UPDATE tenants SET subscription_status = 'past_due' WHERE id = $1", [t.id]);
-        out.failed++;
+      // The new period starts either way: the business keeps trading while
+      // a failed charge is retried.
+      await client.query(
+        `UPDATE tenants SET current_period_start = $2, current_period_end = $3, account_credit_cents = account_credit_cents - $4,
+                subscription_status = $5, past_due_since = CASE WHEN $5 = 'past_due' THEN $6 ELSE past_due_since END WHERE id = $1`,
+        [t.id, start, end, credit, charge.ok ? 'active' : 'past_due', now]);
+      if (charge.ok) counts.renewed++;
+      else {
+        counts.failed++;
+        await systemAudit(client, t.id, 'billing.payment_failed', inv.id, { amount_cents: inv.amount_cents, error: charge.error, attempt: 1 });
+        reminders.push({ tenantId: t.id, inv, retryAt, finalAt: dunningEnd(now, schedule) });
       }
     }
-    return out;
+    return counts;
   });
+  for (const r of reminders) await remind(r).catch((err) => console.error('[billing] reminder failed', err));
+  return out;
+}
+
+// ---------------------------------------------------------------- dunning (US-1105)
+
+export const MAX_RETRIES = 6;
+export async function retrySchedule() {
+  return (await withAdmin((c) => c.query('SELECT dunning_retry_days FROM platform_settings'))).rows[0]?.dunning_retry_days || [1, 3, 7];
+}
+/** Checks a schedule typed in by the platform team: increasing days after the first failure. */
+export function parseSchedule(raw) {
+  const days = (Array.isArray(raw) ? raw : String(raw ?? '').split(/[\s,]+/)).filter((d) => d !== '').map(Number);
+  if (!days.length || days.length > MAX_RETRIES) throw badRequest(`Give between 1 and ${MAX_RETRIES} retry days`);
+  if (days.some((d) => !Number.isInteger(d) || d < 1 || d > 60)) throw badRequest('Retry days must be whole numbers from 1 to 60');
+  if (days.some((d, i) => i && d <= days[i - 1])) throw badRequest('Retry days must go up, e.g. 1, 3, 7');
+  return days;
+}
+const dunningEnd = (firstFailure, schedule) => new Date(new Date(firstFailure).getTime() + schedule.at(-1) * DAY);
+
+async function systemAudit(client, tenantId, action, entityId, details) {
+  await client.query(
+    `INSERT INTO audit_log (tenant_id, actor_name, action, entity, entity_id, details) VALUES ($1, 'System', $2, 'subscription_invoice', $3, $4)`,
+    [tenantId, action, String(entityId), details]);
+}
+
+async function billingContacts(tenantId) {
+  return withAdmin(async (c) => (await c.query(
+    `SELECT u.email, u.full_name, t.name AS business FROM memberships m JOIN users u ON u.id = m.user_id JOIN tenants t ON t.id = m.tenant_id
+      WHERE m.tenant_id = $3 AND m.active AND ${sqlHasPermission('m', 1)}`,
+    [...sqlHasPermissionParams('billing.manage'), tenantId])).rows);
+}
+
+const usd = (c) => `$${(c / 100).toFixed(2)}`;
+const day = (d) => new Date(d).toISOString().slice(0, 10);
+
+async function remind({ tenantId, inv, retryAt, finalAt, suspended = false, recovered = false }) {
+  for (const to of await billingContacts(tenantId)) {
+    const subject = recovered ? `Payment received: ${to.business} is paid up`
+      : suspended ? `${to.business} has been suspended for non-payment`
+        : `Payment of ${usd(inv.amount_cents)} for ${to.business} failed`;
+    const text = recovered
+      ? `Hi ${to.full_name},\n\nThanks, we have received ${usd(inv.amount_cents)}. Your TillCloud subscription is active again.\n`
+      : suspended
+        ? `Hi ${to.full_name},\n\nWe tried several times but could not collect ${usd(inv.amount_cents)} for your TillCloud subscription, `
+          + `so ${to.business} has been suspended. Your data is kept. Contact support to pay and reactivate the account.\n`
+        : `Hi ${to.full_name},\n\nWe could not take ${usd(inv.amount_cents)} for your TillCloud subscription (${inv.last_error || 'declined'}). `
+          + `We will try again on ${day(retryAt)}. To avoid interruption, update your card or pay now in ${config.appUrl}/#/settings `
+          + `(Settings → Plan & billing).\n\nIf it is still unpaid on ${day(finalAt)}, the account will be suspended and the tills will stop selling.\n`;
+    await sendMail({ to: to.email, subject, text });
+  }
+}
+
+/** Marks a failed invoice paid and the subscription active again. */
+async function recovered(client, inv, reference, actor = 'System') {
+  await client.query(`UPDATE subscription_invoices SET status = 'paid', reference = $2, paid_at = now(), next_retry_at = NULL,
+                             attempts = attempts + 1, last_error = '' WHERE id = $1`, [inv.id, reference]);
+  // Only lifts past_due; a suspended business stays suspended until the platform team reactivates it.
+  await client.query(`UPDATE tenants SET subscription_status = 'active', past_due_since = NULL
+                       WHERE id = $1 AND subscription_status = 'past_due'
+                         AND NOT EXISTS (SELECT 1 FROM subscription_invoices i WHERE i.tenant_id = $1 AND i.status = 'failed' AND i.id <> $2)`,
+  [inv.tenant_id, inv.id]);
+  await client.query(
+    `INSERT INTO audit_log (tenant_id, actor_name, action, entity, entity_id, details) VALUES ($1, $2, 'billing.payment_recovered', 'subscription_invoice', $3, $4)`,
+    [inv.tenant_id, actor, String(inv.id), { amount_cents: inv.amount_cents, reference, attempt: inv.attempts + 1 }]);
+}
+
+/**
+ * Retries failed subscription charges that are due (all businesses). After
+ * the last retry fails the invoice is written off and the business suspended.
+ */
+export async function runDunning(now = new Date(), { invoiceId = null } = {}) {
+  const schedule = await retrySchedule();
+  const mails = [];
+  const out = await withAdmin(async (client) => {
+    const due = (await client.query(
+      `SELECT i.*, t.past_due_since FROM subscription_invoices i JOIN tenants t ON t.id = i.tenant_id
+        WHERE i.status = 'failed' AND t.status = 'active'
+          AND ($2::uuid IS NULL AND i.next_retry_at <= $1 OR i.id = $2)
+        ORDER BY i.next_retry_at FOR UPDATE OF i SKIP LOCKED`, [now, invoiceId])).rows;
+    const counts = { recovered: 0, retrying: 0, suspended: 0 };
+    for (const inv of due) {
+      const charge = await gateway.charge(inv.amount_cents);
+      if (charge.ok) {
+        await recovered(client, inv, charge.reference);
+        mails.push({ tenantId: inv.tenant_id, inv, recovered: true });
+        counts.recovered++;
+        continue;
+      }
+      const attempts = inv.attempts + 1;
+      const firstFailure = inv.past_due_since || inv.created_at;
+      // Retry n (1-based) happens schedule[n-1] days after the first failure.
+      const nextDay = schedule[attempts - 1];
+      if (nextDay != null) {
+        const retryAt = new Date(new Date(firstFailure).getTime() + nextDay * DAY);
+        await client.query('UPDATE subscription_invoices SET attempts = $2, last_error = $3, next_retry_at = $4 WHERE id = $1',
+          [inv.id, attempts, charge.error, retryAt < now ? now : retryAt]);
+        await systemAudit(client, inv.tenant_id, 'billing.payment_failed', inv.id, { amount_cents: inv.amount_cents, error: charge.error, attempt: attempts });
+        mails.push({ tenantId: inv.tenant_id, inv: { ...inv, last_error: charge.error }, retryAt, finalAt: dunningEnd(firstFailure, schedule) });
+        counts.retrying++;
+      } else {
+        await client.query(`UPDATE subscription_invoices SET status = 'uncollectible', attempts = $2, last_error = $3, next_retry_at = NULL
+                             WHERE id = $1`, [inv.id, attempts, charge.error]);
+        await client.query("UPDATE tenants SET status = 'suspended' WHERE id = $1", [inv.tenant_id]);
+        await client.query(
+          `INSERT INTO audit_log (tenant_id, actor_name, action, entity, entity_id, details) VALUES ($1, 'System', 'tenant.suspended', 'tenant', $3, $2)`,
+          [inv.tenant_id, { reason: 'Subscription unpaid after dunning', invoice_id: inv.id, attempts }, String(inv.tenant_id)]);
+        mails.push({ tenantId: inv.tenant_id, inv, suspended: true });
+        counts.suspended++;
+      }
+    }
+    return counts;
+  });
+  for (const m of mails) await remind(m).catch((err) => console.error('[billing] reminder failed', err));
+  return out;
+}
+
+/** Thanks the business for a payment that ended dunning (after commit). */
+export const sendRecoveredMail = (inv) => remind({ tenantId: inv.tenant_id, inv, recovered: true })
+  .catch((err) => console.error('[billing] receipt failed', err));
+
+/** The business pays a failed invoice now (Settings → Plan & billing). */
+export async function payInvoice(client, id, actor) {
+  const inv = (await client.query("SELECT * FROM subscription_invoices WHERE id = $1 FOR UPDATE", [id])).rows[0];
+  if (!inv || inv.status !== 'failed') throw badRequest('There is no unpaid invoice with that id');
+  const charge = await gateway.charge(inv.amount_cents);
+  if (!charge.ok) {
+    await client.query('UPDATE subscription_invoices SET last_error = $2 WHERE id = $1', [id, charge.error]);
+    throw new HttpError(402, `Payment failed: ${charge.error}. Try another card.`);
+  }
+  await recovered(client, inv, charge.reference, actor);
+  return (await client.query('SELECT * FROM subscription_invoices WHERE id = $1', [id])).rows[0];
 }

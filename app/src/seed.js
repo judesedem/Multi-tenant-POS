@@ -672,9 +672,23 @@ async function seedTenant(def, index) {
         const failed = def.subscription_status === 'past_due' && m === 0;
         await q(`INSERT INTO subscription_invoices (tenant_id, plan_code, amount_cents, subtotal_cents, status, period_start, period_end, reference, created_at, kind, lines)
                  VALUES ($1, $2, $3, $3, $4, $5::date, $5::date + interval '1 month', $6, $5, $7, $8)`,
-        [tid, plan.code, plan.price_cents, failed ? 'failed' : 'paid', start, `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+        [tid, plan.code, plan.price_cents, failed ? 'uncollectible' : 'paid', start, failed ? 'No charge' : `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
           m === Math.floor(def.created_days_ago / 30) ? 'new' : 'renewal',
           JSON.stringify([{ description: `${plan.name} plan, one month`, amount_cents: plan.price_cents }])]);
+      }
+      await q(`UPDATE subscription_invoices SET paid_at = created_at WHERE tenant_id = $1 AND status = 'paid'`, [tid]);
+      if (def.subscription_status === 'past_due') {
+        // US-1105: dunning ran its course (3 retries) before the suspension below.
+        await q(`UPDATE subscription_invoices SET attempts = 4, last_error = 'Card declined: insufficient funds'
+                  WHERE tenant_id = $1 AND status = 'uncollectible'`, [tid]);
+        await q("UPDATE tenants SET past_due_since = now() - interval '9 days' WHERE id = $1", [tid]);
+      }
+      if (def.slug === 'healthplus') {
+        // US-1105: this month's charge failed yesterday and is being retried.
+        await q(`UPDATE subscription_invoices SET status = 'failed', attempts = 1, paid_at = NULL, reference = 'No charge',
+                        last_error = 'Card expired', next_retry_at = now() + interval '2 days'
+                  WHERE id = (SELECT id FROM subscription_invoices WHERE tenant_id = $1 ORDER BY period_start DESC LIMIT 1)`, [tid]);
+        await q("UPDATE tenants SET subscription_status = 'past_due', past_due_since = now() - interval '1 day' WHERE id = $1", [tid]);
       }
       // US-1104: the current billing period is the latest invoice's.
       await q(`UPDATE tenants t SET current_period_start = i.period_start, current_period_end = i.period_end

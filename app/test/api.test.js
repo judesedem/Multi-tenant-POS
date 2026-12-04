@@ -10,7 +10,8 @@ import { outbox } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
 import { acquirer, capturePending } from '../src/acquirer.js';
 import { deliverDue, checkUrl } from '../src/webhooks.js';
-import { addMonth, prorate, renewSubscriptions, gateway } from '../src/billing.js';
+import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gateway } from '../src/billing.js';
+import bcrypt from 'bcryptjs';
 import http from 'node:http';
 
 const run = crypto.randomBytes(3).toString('hex');
@@ -1317,5 +1318,88 @@ test('billing: upgrade, downgrade with credit, blocked downgrade, cancel at peri
     gateway.decline = false;
     await adminPool.query(`UPDATE tenants SET subscription_status = 'trialing', trial_ends_at = now() + interval '14 days',
                                               cancel_at_period_end = false WHERE id = $1`, [A.id]);
+  }
+});
+
+test('dunning: failed renewal is retried on schedule, reminded, recovered or ends in suspension', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const DAY = 86_400_000;
+  const adminEmail = `padmin-${run}@example.test`;
+  await adminPool.query(`INSERT INTO users (email, password_hash, full_name, is_platform_admin, email_verified_at)
+                         VALUES ($1, $2, 'Test Admin', true, now())`, [adminEmail, await bcrypt.hash('admin-pass-1', 4)]);
+  const admin = (await call('/auth/login', { method: 'POST', body: { email: adminEmail, password: 'admin-pass-1' } })).data.token;
+  assert.ok(admin, 'platform admin signed in');
+  const lapse = () => adminPool.query(`UPDATE tenants SET status = 'active', subscription_status = 'active', cancel_at_period_end = false,
+      current_period_start = now() - interval '1 month', current_period_end = now() - interval '1 minute', account_credit_cents = 0 WHERE id = $1`, [A.id]);
+  const latest = async () => (await adminPool.query('SELECT * FROM subscription_invoices WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 1', [A.id])).rows[0];
+  const mailsTo = () => outbox.filter((m) => m.to === A.email).length;
+  const original = await (await call('/platform/dunning', { token: admin })).data.retry_days;
+  try {
+    // The schedule is the platform team's to set, and checked.
+    assert.throws(() => parseSchedule('3, 1'), /go up/);
+    assert.throws(() => parseSchedule(''), /between 1 and/);
+    assert.deepEqual(parseSchedule('1, 3 7'), [1, 3, 7]);
+    assert.equal((await api('/platform/dunning', 'PUT', { retry_days: [1, 3] })).status, 403, 'tenants cannot');
+    assert.equal((await call('/platform/dunning', { token: admin, method: 'PUT', body: { retry_days: '1, 3, 7' } })).status, 200);
+
+    await lapse();
+    gateway.decline = true;
+    const t0 = Date.now();
+    const mails = mailsTo();
+    await renewSubscriptions();
+    let inv = await latest();
+    assert.equal(inv.status, 'failed');
+    assert.equal(inv.attempts, 1);
+    assert.ok(Math.abs(new Date(inv.next_retry_at) - (t0 + DAY)) < 60_000, 'first retry a day later');
+    assert.ok(mailsTo() > mails, 'the owner is told');
+    assert.match(outbox.findLast((m) => m.to === A.email).subject, /failed/);
+    const me = (await api('/auth/me')).data;
+    assert.equal(me.tenant.subscription_status, 'past_due');
+    assert.equal(me.subscription_ok, true, 'selling continues while retries run');
+    assert.ok((await api('/billing/preview?plan_code=enterprise')).data.blocked[0].includes('unpaid invoice'));
+
+    // Retry 1 fails: the next one is 3 days after the first failure.
+    await runDunning(new Date(t0 + DAY + 60_000), { invoiceId: inv.id });
+    inv = await latest();
+    assert.equal(inv.attempts, 2);
+    const firstFailure = (await adminPool.query('SELECT past_due_since FROM tenants WHERE id = $1', [A.id])).rows[0].past_due_since;
+    assert.equal(new Date(inv.next_retry_at).getTime(), new Date(firstFailure).getTime() + 3 * DAY);
+    const listed = (await call('/platform/dunning', { token: admin })).data.invoices.find((i) => i.id === inv.id);
+    assert.equal(listed.attempts, 2);
+
+    // The owner pays from Settings: declined, then paid.
+    assert.equal((await api(`/billing/invoices/${inv.id}/pay`, 'POST')).status, 402);
+    gateway.decline = false;
+    const paid = await api(`/billing/invoices/${inv.id}/pay`, 'POST');
+    assert.equal(paid.status, 200, JSON.stringify(paid.data));
+    assert.equal(paid.data.status, 'paid');
+    assert.equal((await api('/auth/me')).data.tenant.subscription_status, 'active');
+    assert.match(outbox.findLast((m) => m.to === A.email).subject, /Payment received/);
+    assert.equal((await api(`/billing/invoices/${inv.id}/pay`, 'POST')).status, 400, 'cannot pay twice');
+
+    // This time nothing works: after the last retry, the business is suspended.
+    await lapse();
+    gateway.decline = true;
+    await renewSubscriptions();
+    inv = await latest();
+    for (const d of [1, 3]) {
+      await runDunning(new Date(Date.now() + d * DAY + 60_000), { invoiceId: inv.id });
+      assert.equal((await latest()).status, 'failed');
+    }
+    const last = await call(`/platform/invoices/${inv.id}/retry`, { token: admin, method: 'POST' });
+    assert.equal(last.data.suspended, 1);
+    inv = await latest();
+    assert.equal(inv.status, 'uncollectible');
+    assert.equal(inv.attempts, 4);
+    assert.equal((await adminPool.query('SELECT status FROM tenants WHERE id = $1', [A.id])).rows[0].status, 'suspended');
+    assert.equal((await api('/products')).status, 403, 'suspended businesses are locked out');
+    assert.match(outbox.findLast((m) => m.to === A.email).subject, /suspended/);
+    const audit = (await adminPool.query("SELECT details FROM audit_log WHERE tenant_id = $1 AND action = 'tenant.suspended' ORDER BY id DESC LIMIT 1", [A.id])).rows[0];
+    assert.equal(audit.details.reason, 'Subscription unpaid after dunning');
+  } finally {
+    gateway.decline = false;
+    await adminPool.query('UPDATE platform_settings SET dunning_retry_days = $1', [original]);
+    await adminPool.query(`UPDATE tenants SET status = 'active', subscription_status = 'trialing', trial_ends_at = now() + interval '14 days',
+                                              past_due_since = NULL WHERE id = $1`, [A.id]);
   }
 });

@@ -4,6 +4,7 @@ import { Router } from 'express';
 import { adminPool } from '../db.js';
 import { requirePlatformAdmin } from '../auth.js';
 import { notFound, str, uuid } from '../http.js';
+import { parseSchedule, retrySchedule, runDunning } from '../billing.js';
 
 const router = Router();
 router.use(requirePlatformAdmin);
@@ -50,6 +51,35 @@ async function setStatus(req, res, status) {
     client.release();
   }
 }
+
+// ---------------------------------------------------------------- dunning (US-1105)
+
+router.get('/dunning', async (_req, res) => {
+  const invoices = (await adminPool.query(`
+    SELECT i.id, i.amount_cents, i.status, i.attempts, i.next_retry_at, i.last_error, i.created_at, i.plan_code,
+           t.id AS tenant_id, t.name AS tenant_name, t.slug, t.status AS tenant_status, t.past_due_since
+      FROM subscription_invoices i JOIN tenants t ON t.id = i.tenant_id
+     WHERE i.status = 'failed' OR (i.status = 'uncollectible' AND i.created_at > now() - interval '90 days')
+     ORDER BY i.status, i.next_retry_at NULLS LAST`)).rows;
+  const recovered = (await adminPool.query(`
+    SELECT count(*)::int AS n, coalesce(sum(amount_cents), 0)::int AS cents FROM subscription_invoices
+     WHERE status = 'paid' AND attempts > 1 AND paid_at > now() - interval '30 days'`)).rows[0];
+  res.json({ retry_days: await retrySchedule(), invoices, recovered_30d: recovered });
+});
+
+router.put('/dunning', async (req, res) => {
+  const days = parseSchedule(req.body?.retry_days);
+  await adminPool.query('UPDATE platform_settings SET dunning_retry_days = $1, updated_at = now(), updated_by = $2', [days, req.auth.name]);
+  res.json({ retry_days: days });
+});
+
+// Retries one failed charge now.
+router.post('/invoices/:id/retry', async (req, res) => {
+  const id = uuid(req.params.id);
+  const r = await runDunning(new Date(), { invoiceId: id });
+  if (!r.recovered && !r.retrying && !r.suspended) throw notFound('No failed invoice for an active business with that id');
+  res.json(r);
+});
 
 router.post('/tenants/:id/suspend', (req, res) => setStatus(req, res, 'suspended'));
 router.post('/tenants/:id/reactivate', (req, res) => setStatus(req, res, 'active'));

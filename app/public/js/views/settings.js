@@ -327,6 +327,7 @@ export async function render(root) {
         <p class="muted">${status === 'trialing' ? `Free trial ends ${esc(fmtDate(t.trial_ends_at))}`
           : paying && t.cancel_at_period_end ? `Cancelled: your plan stays active until ${esc(fmtDate(t.current_period_end))}, then ends`
           : paying ? `Renews ${esc(fmtDate(t.current_period_end))} for ${usd(current.price_cents)}`
+          : status === 'past_due' ? 'Your last payment failed. Pay the unpaid invoice below to avoid suspension.'
           : `Status: ${esc(status.replace('_', ' '))}`}</p></div>
         ${statusBadge(t.cancel_at_period_end ? 'ending' : status.replace('_', ' '), status === 'active' && !t.cancel_at_period_end ? 'ok' : status === 'trialing' ? 'brand' : status === 'active' ? 'warn' : 'danger')}</div>
         <p class="small">Using ${b.usage.stores} store(s), ${b.usage.registers} register(s), ${b.usage.users} staff.
@@ -352,7 +353,9 @@ export async function render(root) {
               ${i.credit_applied_cents ? `<br>Credit used: −${usd(i.credit_applied_cents)}` : ''}</div>` : ''}</td>
           <td class="nowrap">${esc(i.period_start)} – ${esc(i.period_end)}</td>
           <td class="muted small">${esc(i.reference)}</td><td class="num">${usd(i.amount_cents)}</td>
-          <td>${statusBadge(i.status, i.status === 'paid' ? 'ok' : 'danger')}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No invoices yet.</p>'}`;
+          <td>${statusBadge(i.status === 'failed' ? 'unpaid' : i.status, i.status === 'paid' ? 'ok' : 'danger')}
+            ${i.status === 'failed' ? `<div class="muted small">${esc(i.last_error)}${i.next_retry_at ? ` · retry ${esc(fmtDate(i.next_retry_at))}` : ''}</div>
+              <button class="btn sm primary" data-pay="${i.id}" style="margin-top:.25rem">Pay ${usd(i.amount_cents)} now</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No invoices yet.</p>'}`;
 
     el.querySelectorAll('[data-plan]').forEach((btn) => btn.addEventListener('click', async () => {
       let pv;
@@ -380,6 +383,15 @@ export async function render(root) {
           } catch (err) { errorToast(err); }
         }),
       });
+    }));
+    el.querySelectorAll('[data-pay]').forEach((btn) => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await api(`/billing/invoices/${btn.dataset.pay}/pay`, { method: 'POST' });
+        await loadMe();
+        toast('Payment received. Thank you!', 'ok');
+        location.reload();
+      } catch (err) { errorToast(err); btn.disabled = false; }
     }));
     el.querySelector('[data-cancel]')?.addEventListener('click', async () => {
       if (!(await confirmDialog('Cancel your subscription?', `You keep ${current.name} until ${fmtDate(t.current_period_end)} and are not charged again. You can change your mind until then.`,

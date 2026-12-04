@@ -46,7 +46,9 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
   if (b.lines.length > 500) throw badRequest('Too many lines in one sale');
   if (!Array.isArray(b.payments) || b.payments.length === 0) throw badRequest('Add a payment');
   if (!req.auth.subscriptionOk) {
-    throw new HttpError(402, 'Your free trial has ended. Choose a plan in Settings to keep selling.');
+    throw new HttpError(402, req.auth.subscriptionStatus === 'canceled'
+      ? 'Your subscription has ended. Choose a plan in Settings to keep selling.'
+      : 'Your free trial has ended. Choose a plan in Settings to keep selling.');
   }
 
   // Offline sales carry the time they were rung up on the till.

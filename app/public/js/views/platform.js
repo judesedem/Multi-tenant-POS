@@ -27,7 +27,10 @@ export async function render(root) {
         <td>${t.status === 'active'
           ? `<button class="btn sm danger" data-suspend="${t.id}" data-name="${esc(t.name)}">Suspend</button>`
           : `<button class="btn sm" data-reactivate="${t.id}" data-name="${esc(t.name)}">Reactivate</button>`}</td></tr>`).join('')}
-      </tbody></table></div>`;
+      </tbody></table></div>
+    <h2 style="margin-top:1.5rem">Failed payments (dunning)</h2>
+    <div data-dunning><div class="empty">Loading…</div></div>`;
+  dunning(root.querySelector('[data-dunning]')).catch(errorToast);
 
   root.querySelector('tbody').addEventListener('click', async (e) => {
     const s = e.target.closest('[data-suspend]');
@@ -45,4 +48,46 @@ export async function render(root) {
       render(root);
     } catch (err) { errorToast(err); }
   });
+}
+
+// US-1105: failed subscription charges, their retries, and the schedule.
+async function dunning(el) {
+  const d = await api('/platform/dunning');
+  const STATUS = { failed: ['retrying', 'warn'], uncollectible: ['written off', 'danger'] };
+  el.innerHTML = `
+    <form class="row card" data-schedule style="align-items:flex-end;margin-bottom:1rem">
+      <label class="field"><span>Retry a failed charge this many days after the first failure</span>
+        <input name="days" value="${esc(d.retry_days.join(', '))}" style="max-width:12rem" placeholder="1, 3, 7"></label>
+      <button class="btn">Save schedule</button>
+      <p class="muted small" style="flex-basis:100%;margin:0">After the last retry fails the business is suspended. The business is emailed after every failure.
+        Recovered in the last 30 days: <b>${d.recovered_30d.n}</b> payments, <b>${money(d.recovered_30d.cents, 'USD')}</b>.</p>
+    </form>
+    ${d.invoices.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>Business</th><th class="num">Amount</th><th>Status</th><th class="num">Tries</th><th>Last error</th><th>Next retry</th><th></th></tr></thead>
+      <tbody>${d.invoices.map((i) => `<tr>
+        <td><b>${esc(i.tenant_name)}</b><div class="muted small">${esc(i.slug)} · past due since ${esc(fmtDate(i.past_due_since || i.created_at))}
+          ${i.tenant_status === 'suspended' ? ' · suspended' : ''}</div></td>
+        <td class="num">${money(i.amount_cents, 'USD')}</td>
+        <td>${statusBadge(...STATUS[i.status])}</td>
+        <td class="num">${i.attempts}</td>
+        <td class="small">${esc(i.last_error)}</td>
+        <td class="nowrap">${i.next_retry_at ? esc(fmtDateTime(i.next_retry_at)) : '<span class="muted">—</span>'}</td>
+        <td>${i.status === 'failed' && i.tenant_status === 'active' ? `<button class="btn sm" data-retry="${i.id}">Retry now</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div>` : '<div class="empty">No failed payments.</div>'}`;
+  el.querySelector('[data-schedule]').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/platform/dunning', { method: 'PUT', body: { retry_days: e.target.days.value } });
+      toast('Retry schedule saved', 'ok');
+      dunning(el).catch(errorToast);
+    } catch (err) { errorToast(err); }
+  });
+  el.querySelectorAll('[data-retry]').forEach((b) => b.addEventListener('click', async () => {
+    b.disabled = true;
+    try {
+      const r = await api(`/platform/invoices/${b.dataset.retry}/retry`, { method: 'POST' });
+      toast(r.recovered ? 'Payment collected' : r.suspended ? 'Failed again: business suspended' : 'Failed again; next retry scheduled', r.recovered ? 'ok' : 'error');
+      dunning(el).catch(errorToast);
+    } catch (err) { errorToast(err); b.disabled = false; }
+  }));
 }

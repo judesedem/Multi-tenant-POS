@@ -5,7 +5,7 @@ import { adminPool, withAdmin } from '../db.js';
 import { requirePermission, revokeSessions } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, notFound, str, tx, uuid, int } from '../http.js';
 import { DISCOUNT_LIMIT_PCT, PERMISSIONS, ROLES, permissionsFor } from '../permissions.js';
-import { changePlan, previewChange, usage } from '../billing.js';
+import { changePlan, payInvoice, previewChange, sendRecoveredMail, usage } from '../billing.js';
 
 const router = Router();
 
@@ -457,12 +457,12 @@ const billing = requirePermission('billing.manage');
 router.get('/billing', billing, async (req, res) => {
   res.json(await tx(req, async (client) => ({
     tenant: (await client.query(`SELECT plan_code, subscription_status, trial_ends_at, current_period_start, current_period_end,
-                                        cancel_at_period_end, canceled_at, account_credit_cents FROM tenants`)).rows[0],
+                                        cancel_at_period_end, canceled_at, account_credit_cents, past_due_since FROM tenants`)).rows[0],
     plans: (await client.query('SELECT * FROM plans ORDER BY sort_order')).rows,
     usage: await usage(client),
     invoices: (await client.query(
       `SELECT id, plan_code, kind, lines, subtotal_cents, credit_applied_cents, amount_cents, status, reference, created_at,
-              period_start::text AS period_start, period_end::text AS period_end
+              attempts, next_retry_at, last_error, paid_at, period_start::text AS period_start, period_end::text AS period_end
          FROM subscription_invoices ORDER BY created_at DESC LIMIT 24`)).rows,
   })));
 });
@@ -489,6 +489,15 @@ router.post('/billing/subscribe', billing, async (req, res) => {
     return { plan_code: code, subscription_status: 'active', kind: r.kind, invoice: r.invoice, credit_added_cents: r.credit_added_cents || 0 };
   });
   res.json(out);
+});
+
+// US-1105: pay a failed invoice now instead of waiting for the next retry
+// (in a real build, after updating the card on the provider's hosted page).
+router.post('/billing/invoices/:id/pay', billing, async (req, res) => {
+  const id = uuid(req.params.id);
+  const inv = await tx(req, (client) => payInvoice(client, id, req.auth.name));
+  await sendRecoveredMail(inv);
+  res.json(inv);
 });
 
 // Cancelling keeps the plan until the end of the period already paid for.
