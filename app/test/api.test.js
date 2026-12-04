@@ -958,3 +958,25 @@ test('settlements: one statement per gateway per closed day, compared with the t
   assert.match(await csv.text(), /^business_date,gateway,/);
   await assert.rejects(withTenant(A.id, (c) => c.query('UPDATE settlement_batches SET net_cents = 0')), /permission denied/);
 });
+
+// ---------------------------------------------------------------- US-804 gross profit
+
+test('gross profit: margin per product uses the cost at the time of sale', async () => {
+  const api = (path, method = 'GET', body) => call(path, { token: A.token, method, body });
+  const p = (await api('/products', 'POST', { name: 'Margin test', sku: `MT-${run}`, price: '10.00', cost: '6.00', opening_stock: 10 })).data;
+  const sell = () => api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: p.id, qty: 1 }], payments: [{ method: 'card', amount_cents: 1100 }] });
+  assert.equal((await sell()).status, 201);
+  const row = async () => (await api('/reports/sales?group=product')).data.find((r) => r.label.startsWith('Margin test'));
+  let r = await row();
+  assert.deepEqual([r.cost_cents, r.profit_cents, r.margin_pct], [600, 400, 40]);
+  // The cost goes up; the sale already made keeps its 40% margin.
+  assert.equal((await api(`/products/${p.id}`, 'PUT', { name: 'Margin test', sku: `MT-${run}`, price: '10.00', cost: '8.00' })).status, 200);
+  r = await row();
+  assert.deepEqual([r.cost_cents, r.margin_pct], [600, 40]);
+  assert.equal((await sell()).status, 201);
+  r = await row();
+  assert.deepEqual([r.cost_cents, r.profit_cents, r.margin_pct], [1400, 600, 30]);
+  const cat = (await api('/reports/sales?group=category')).data;
+  assert.ok(cat.every((c) => 'margin_pct' in c));
+});

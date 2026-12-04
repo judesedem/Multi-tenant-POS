@@ -18,7 +18,7 @@ export async function render(root) {
         <label class="field"><span>From</span><input type="date" name="from" value="${localToday(-29)}"></label>
         <label class="field"><span>To</span><input type="date" name="to" value="${localToday()}"></label>
         <label class="field"><span>Report</span><select name="group">
-          <option value="product">Sales by product</option><option value="category">Sales by category</option>
+          <option value="product">Sales and profit by product</option><option value="category">Sales and profit by category</option>
           <option value="cashier">Sales by cashier</option><option value="store">Sales by store</option>
           <option value="day">Sales by day</option><option value="payment">Payments by method</option>
           <option value="tax">Tax report</option></select></label>
