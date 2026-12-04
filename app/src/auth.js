@@ -142,7 +142,7 @@ async function authenticateWith(req, res, next, allowLocked, background = false)
     });
     if (refused) return next(new HttpError(403, `Support sessions cannot ${refused}. Ask the business to do this themselves.`));
   }
-  const mfaSetupRequired = !impersonation && m.require_mfa && needsMfa(permissions) && !m.totp_enabled_at;
+  const mfaSetupRequired = !impersonation && session.method !== 'sso' && m.require_mfa && needsMfa(permissions) && !m.totp_enabled_at;
   if (mfaSetupRequired && !MFA_SETUP_PATHS.some((p) => req.originalUrl.startsWith(p))) {
     return next(new HttpError(403, 'Your business requires two-factor sign-in. Set it up to continue.', { mfa_setup_required: true }));
   }

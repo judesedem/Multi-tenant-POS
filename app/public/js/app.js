@@ -5,6 +5,7 @@ import { openHelp } from './help.js';
 
 const ROUTES = {
   login: { load: () => import('./views/login.js'), public: true },
+  sso: { load: () => import('./views/sso.js'), public: true },
   signup: { load: () => import('./views/signup.js'), public: true },
   forgot: { load: () => import('./views/forgot.js'), public: true },
   // Opened from an email, possibly in a browser that is already signed in.

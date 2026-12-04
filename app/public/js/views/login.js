@@ -18,6 +18,7 @@ export function render(root) {
             <input type="text" name="tenant_slug" placeholder="e.g. kofis-corner" autocapitalize="off"></label>
           <p class="error-text" data-error></p>
           <button class="btn primary block lg" type="submit">Sign in</button>
+          <button class="btn block" type="button" data-sso>Sign in with SSO</button>
         </form>
         <div data-choose class="hidden stack"></div>
         <p class="muted small" style="margin-top:1.25rem">New business? <a href="#/signup">Start a 14-day free trial</a></p>
@@ -28,6 +29,13 @@ export function render(root) {
   const error = root.querySelector('[data-error]');
   const choose = root.querySelector('[data-choose]');
   let creds = null;
+  // US-1403: single sign-on through the business's identity provider.
+  root.querySelector('[data-sso]').addEventListener('click', async () => {
+    const email = form.querySelector('[name=email]');
+    error.textContent = '';
+    if (!email.value || !email.checkValidity()) { error.textContent = 'Enter your work email, then choose Sign in with SSO.'; email.focus(); return; }
+    try { await (await import('./sso.js')).startSso(email.value); } catch (err) { error.textContent = err.message; }
+  });
   root.querySelector('[data-forgot]').addEventListener('click', () => rememberEmail(form.querySelector('[name=email]')));
   // US-107: on a business's own domain, sign in to that business.
   api('/public/branding').then((b) => {
@@ -60,6 +68,7 @@ export function render(root) {
         return;
       }
       error.textContent = err.message;
+      if (err.data?.sso_required) (await import('./sso.js')).startSso(body.email).catch((e) => { error.textContent = e.message; });
     }
   }
 

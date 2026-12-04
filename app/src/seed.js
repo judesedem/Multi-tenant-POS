@@ -1047,7 +1047,7 @@ export async function seed({ resetFirst = false } = {}) {
            JOIN users u ON u.email = 'femi@healthplus.test' JOIN memberships m ON m.user_id = u.id AND m.tenant_id = t.id
           WHERE t.slug = 'healthplus'),
        o AS (INSERT INTO store_product_overrides (tenant_id, store_id, product_id, price_cents, available, reason, updated_by, updated_at)
-             SELECT tenant_id, store_id, product_id, CASE WHEN $2::numeric IS NULL THEN NULL ELSE round(price_cents * $2::numeric / 1000) * 10 END,
+             SELECT tenant_id, store_id, product_id, CASE WHEN $2::numeric IS NULL THEN NULL ELSE round(price_cents * $2::numeric / 100) * 100 END,
                     $3, $4, member_id, now() - make_interval(days => $5) FROM x RETURNING *)
        INSERT INTO store_override_events (tenant_id, store_id, product_id, action, new_price_cents, new_available, central_price_cents,
                                           reason, actor_id, actor_name, created_at)
@@ -1089,6 +1089,20 @@ export async function seed({ resetFirst = false } = {}) {
 
   const today = new Date().toISOString().slice(0, 10);
   await computeMetrics(new Date(Date.now() - 179 * 86_400_000).toISOString().slice(0, 10), today);
+
+  // US-1403: HealthPlus is trialling single sign-on (switched on for them by
+  // the platform team) with its Entra ID tenant; the connection is set up but
+  // not yet switched on.
+  await adminPool.query(`INSERT INTO feature_flag_overrides (flag_key, tenant_id, enabled, note, set_by)
+                         SELECT 'sso', id, true, 'Enterprise trial of single sign-on', 'seed' FROM tenants WHERE slug = 'healthplus'`);
+  await adminPool.query(
+    `INSERT INTO sso_connections (tenant_id, name, issuer, client_id, client_secret_enc, authorization_endpoint, token_endpoint, jwks_uri,
+                                  email_domains, role_mappings, default_role, enabled)
+     SELECT id, 'HealthPlus Entra ID', 'https://login.microsoftonline.com/healthplus-demo/v2.0', 'tillcloud-pos', $1,
+            'https://login.microsoftonline.com/healthplus-demo/oauth2/v2.0/authorize', 'https://login.microsoftonline.com/healthplus-demo/oauth2/v2.0/token',
+            'https://login.microsoftonline.com/healthplus-demo/discovery/v2.0/keys', '{healthplus.test}',
+            '[{"group":"POS-Managers","role":"manager"},{"group":"POS-Cashiers","role":"cashier"},{"group":"Finance","role":"accountant"}]', NULL, false
+       FROM tenants WHERE slug = 'healthplus'`, [encryptSecret('demo-client-secret')]);
 
   console.log(`
 Demo logins (password for every staff account: ${DEMO_PASSWORD})
