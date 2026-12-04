@@ -289,3 +289,6 @@ body.locked .shell { filter: blur(10px); pointer-events: none; user-select: none
 .kds-no { font-size: 1.4rem; }
 .kds-items { margin: 0; padding-left: 1rem; display: flex; flex-direction: column; gap: .35rem; }
 .kds-items li.void { text-decoration: line-through; color: var(--muted); }
+
+/* US-705: campaign message preview */
+.message-preview { white-space: pre-wrap; font: inherit; background: var(--bg, #f6f7f9); border: 1px solid var(--line); border-radius: var(--radius); padding: .75rem; margin: .5rem 0; }

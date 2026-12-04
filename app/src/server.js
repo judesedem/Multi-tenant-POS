@@ -33,6 +33,8 @@ import dataRequestRoutes, { dataRequestHousekeeping } from './routes/dataRequest
 import accountRoutes, { purgeClosedAccounts } from './routes/account.js';
 import reportScheduleRoutes, { unsubscribe } from './routes/reportSchedules.js';
 import { runScheduledReports } from './scheduledReports.js';
+import campaignRoutes, { campaignUnsubscribe } from './routes/campaigns.js';
+import { deliverCampaigns } from './campaigns.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
 import { tx } from './http.js';
@@ -62,6 +64,9 @@ export function createApp() {
   // US-805: the unsubscribe link in report emails works without signing in.
   app.get('/api/report-unsubscribe/:token', unsubscribe);
   app.post('/api/report-unsubscribe/:token', unsubscribe);
+  // US-705: the opt-out link in campaign messages.
+  app.get('/api/campaign-unsubscribe/:token', campaignUnsubscribe);
+  app.post('/api/campaign-unsubscribe/:token', campaignUnsubscribe);
   // US-904: background heartbeat; accepted on a locked screen and not counted as activity.
   app.post('/api/registers/:id/heartbeat', authenticateBackground, requireTenant, heartbeat);
   // US-1001: the public REST API, by API key only, with each key's permissions
@@ -93,6 +98,7 @@ export function createApp() {
   app.use('/api/inventory', inventoryRoutes);
   app.use('/api/stock-counts', stockCountRoutes);
   app.use('/api/stock-transfers', stockTransferRoutes);
+  app.use('/api/campaigns', campaignRoutes);
   app.use('/api/purchasing', purchasingRoutes);
   app.use('/api/customers', customerRoutes);
   app.use('/api/price-lists', priceListRoutes);
@@ -130,6 +136,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   // US-903: capture offline card payments once the gateway can be reached.
   setInterval(() => capturePending().catch((err) => console.error('[cards] capture failed', err)), 30_000).unref();
   // US-805: scheduled report emails.
+  setInterval(() => deliverCampaigns().catch((err) => console.error('[campaigns] delivery failed', err)), 15_000).unref();
   setInterval(() => runScheduledReports().catch((err) => console.error('[reports] schedule run failed', err)), 300_000).unref();
   // US-1002: send queued webhook events.
   setInterval(() => deliverDue().catch((err) => console.error('[webhooks] delivery failed', err)), 5_000).unref();

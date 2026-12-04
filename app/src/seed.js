@@ -178,7 +178,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE campaign_messages, campaigns, stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -945,6 +945,36 @@ export async function seed({ resetFirst = false } = {}) {
       }
     }
     await c.query('UPDATE tenants SET transfer_seq = 2 WHERE id = $1', [a.tenant_id]);
+  });
+
+  // US-705: Kofi's Corner sent a "we miss you" SMS twelve days ago (one number
+  // failed, one customer opted out) and has an email draft for its best customers.
+  await withAdmin(async (c) => {
+    const t = (await c.query(
+      `SELECT t.id, m.id AS member_id FROM tenants t JOIN memberships m ON m.tenant_id = t.id AND m.role = 'owner' WHERE t.slug = 'kofis-corner'`)).rows[0];
+    if (!t) return;
+    const sms = (await c.query(
+      `INSERT INTO campaigns (tenant_id, name, channel, body, segment, status, created_by, created_at, sent_by, sent_at, finished_at)
+       VALUES ($1, 'We miss you (SMS)', 'sms', 'Hi {{first_name}}, it has been a while! Show this text at {{business}} this week for 10% off. You have {{points}} points.',
+               '{"not_visited_for_days": 14}', 'sent', $2, now() - interval '13 days', $2, now() - interval '12 days', now() - interval '12 days')
+       RETURNING id`, [t.id, t.member_id])).rows[0];
+    const people = (await c.query(
+      `SELECT id, phone FROM customers WHERE tenant_id = $1 AND marketing_consent AND anonymised_at IS NULL AND phone <> '' ORDER BY name`, [t.id])).rows;
+    for (const [i, p] of people.entries()) {
+      const failed = i === 2;
+      await c.query(
+        `INSERT INTO campaign_messages (tenant_id, campaign_id, customer_id, address, status, error, provider_ref, unsubscribe_token, attempts,
+                                        sent_at, delivered_at, unsubscribed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, now() - interval '12 days', $9, $10)`,
+        [t.id, sms.id, p.id, p.phone, failed ? 'failed' : 'delivered', failed ? 'Invalid phone number' : '', `SMS-seed${i}`,
+          crypto.randomBytes(18).toString('base64url'), failed ? null : new Date(Date.now() - 12 * 86_400_000 + 60_000),
+          i === 4 ? new Date(Date.now() - 11 * 86_400_000) : null]);
+    }
+    await c.query(
+      `INSERT INTO campaigns (tenant_id, name, channel, subject, body, segment, created_by)
+       VALUES ($1, 'Thank you, regulars', 'email', '{{first_name}}, a thank-you from {{business}}',
+               'Hi {{first_name}},\n\nThank you for shopping with us so often. Your next coffee is on us: just show this email.\n\nSee you soon!',
+               '{"min_visits": 3, "visited_within_days": 30}', $2)`, [t.id, t.member_id]);
   });
 
   // US-805: the café owner gets a weekly sales-by-day PDF on Monday mornings.

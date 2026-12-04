@@ -21,6 +21,7 @@ const ROUTES = {
   privacy: { load: () => import('./views/privacy.js'), perm: 'settings.manage' },
   registers: { load: () => import('./views/registers.js'), perm: 'reports.view' },
   customers: { load: () => import('./views/customers.js'), label: 'Customers', perm: 'customers.manage' },
+  campaigns: { load: () => import('./views/campaigns.js'), perm: 'customers.manage' },
   inventory: { load: () => import('./views/inventory.js'), label: 'Inventory', perm: 'inventory.manage' },
   purchasing: { load: () => import('./views/purchasing.js'), label: 'Purchasing', perm: 'inventory.manage' },
   'stock-counts': { load: () => import('./views/stockCounts.js'), perm: 'inventory.manage' },
