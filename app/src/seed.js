@@ -679,8 +679,9 @@ async function seedTenant(def, index) {
       await q(`UPDATE subscription_invoices SET paid_at = created_at WHERE tenant_id = $1 AND status = 'paid'`, [tid]);
       if (def.subscription_status === 'past_due') {
         // US-1105: dunning ran its course (3 retries) before the suspension below.
-        await q(`UPDATE subscription_invoices SET attempts = 4, last_error = 'Card declined: insufficient funds'
-                  WHERE tenant_id = $1 AND status = 'uncollectible'`, [tid]);
+        await q(`UPDATE subscription_invoices SET status = 'uncollectible', paid_at = NULL, reference = 'No charge', attempts = 4,
+                        last_error = 'Card declined: insufficient funds'
+                  WHERE id = (SELECT id FROM subscription_invoices WHERE tenant_id = $1 ORDER BY period_start DESC LIMIT 1)`, [tid]);
         await q("UPDATE tenants SET past_due_since = now() - interval '9 days' WHERE id = $1", [tid]);
       }
       if (def.slug === 'healthplus') {
