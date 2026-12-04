@@ -176,7 +176,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -502,6 +502,28 @@ async function seedTenant(def, index) {
     await q('UPDATE tenants SET receipt_seq = $1 WHERE id = $2', [receiptSeq, tid]);
     for (const c of customers) {
       await q('UPDATE customers SET points_balance = $2 WHERE id = $1', [c.id, c.balance]);
+    }
+
+    // Price lists (US-306), set up after the trading history above: trade
+    // prices at the corner shop for two regulars, and dearer airport prices
+    // at the café's Airport City store.
+    const priceList = async (name, description, factor) => {
+      const list = (await q(`INSERT INTO price_lists (tenant_id, name, description) VALUES ($1, $2, $3) RETURNING id`,
+        [tid, name, description])).rows[0];
+      for (const p of sellable) {
+        const price = Math.round((p.price_cents * factor) / 10) * 10;
+        await q(`INSERT INTO price_list_items (tenant_id, price_list_id, product_id, price_cents) VALUES ($1, $2, $3, $4)`,
+          [tid, list.id, p.id, price]);
+      }
+      return list.id;
+    };
+    if (def.business_type === 'retail') {
+      const trade = await priceList('Trade', 'Shops and kiosks buying to resell', 0.9);
+      await q('UPDATE customers SET price_list_id = $1 WHERE id = ANY($2::uuid[])', [trade, customers.slice(-2).map((c) => c.id)]);
+    }
+    if (def.business_type === 'cafe') {
+      const airport = await priceList('Airport', 'Airport City store prices', 1.1);
+      await q(`UPDATE stores SET price_list_id = $1 WHERE tenant_id = $2 AND name = 'Airport City'`, [airport, tid]);
     }
 
     if (def.subscription_status === 'active' || def.subscription_status === 'past_due') {

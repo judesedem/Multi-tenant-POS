@@ -120,3 +120,16 @@ export function formatMoney(cents, currency = 'USD', locale = undefined) {
     return `${currency} ${((cents || 0) / 100).toFixed(2)}`;
   }
 }
+
+/**
+ * US-306: the price a product sells at. `list_prices` maps price list id to
+ * price; the customer's list wins over the store's, and a product missing
+ * from both sells at its normal price. Returns { cents, listId }.
+ */
+export function resolvePrice(product, { customerListId = null, storeListId = null } = {}) {
+  const lp = product.list_prices || {};
+  for (const id of [customerListId, storeListId]) {
+    if (id && lp[id] != null) return { cents: lp[id], listId: id };
+  }
+  return { cents: product.price_cents, listId: null };
+}

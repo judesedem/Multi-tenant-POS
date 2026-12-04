@@ -1,6 +1,6 @@
 // The till (EP-04, EP-05, EP-09): scan / tap / search, basket, discounts,
 // hold & recall, void, split tenders, receipts, and offline selling.
-import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned } from '/shared/calc.js';
+import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice } from '/shared/calc.js';
 import { api, enqueueSale } from '../api.js';
 import { state, can, currentRegister, setRegister, tenantKey, storeName } from '../state.js';
 import {
@@ -62,6 +62,9 @@ export async function render(root) {
   function emptyBasket() {
     return { lines: [], basket_discount_pct: 0, customer_email: '', customer: null, redeem_points: 0 };
   }
+  // US-306: the store's price list, and the customer's if they have one.
+  const storeListId = state.me.stores.find((st) => st.id === register.store_id)?.price_list_id || null;
+  const priceOf = (p) => resolvePrice(p, { customerListId: basket.customer?.price_list_id, storeListId }).cents;
   const loyalty = () => (state.me.tenant.loyalty_enabled ? state.me.tenant : null);
   function saveBasket() {
     localStorage.setItem(basketKey, JSON.stringify(basket));
@@ -71,7 +74,7 @@ export async function render(root) {
       const p = byId.get(l.product_id);
       return {
         ...l, name: p.variant_name ? `${p.name} (${p.variant_name})` : p.name, sku: p.sku,
-        unit_price_cents: p.price_cents, unit_cost_cents: p.cost_cents, category_name: p.category_name || '',
+        unit_price_cents: priceOf(p), unit_cost_cents: p.cost_cents, category_name: p.category_name || '',
         tax_name: p.tax_name || '', tax_rate: Number(p.tax_rate) || 0, tax_inclusive: Boolean(p.tax_inclusive),
       };
     });
@@ -151,7 +154,7 @@ export async function render(root) {
     $('[data-tiles]').innerHTML = list.length ? list.map((p) => `
       <button class="tile" data-pid="${p.id}" style="--tile:${esc(p.category_color || '#0b6e4f')}">
         <span><b>${esc(p.name)}</b>${p.variant_name ? `<div class="variant">${esc(p.variant_name)}</div>` : ''}</span>
-        <span class="price">${money(p.price_cents)}${stockTag(p)}</span>
+        <span class="price">${money(priceOf(p))}${stockTag(p)}</span>
       </button>`).join('') : '<div class="empty">No products match.</div>';
   }
 
@@ -196,6 +199,7 @@ export async function render(root) {
     const max = maxPoints();
     const earn = l ? pointsEarned(b.total_cents, l) : 0;
     return `<div class="line cust-line"><span><button class="linkish" data-cust-open>${esc(c.name)}</button>
+        ${c.price_list_name ? `<span class="badge">${esc(c.price_list_name)} prices</span>` : ''}
         ${l ? `<span class="muted small">· ${c.points_balance} pts${earn ? ` · earns ${earn}` : ''}</span>` : ''}</span>
       ${l && (max || basket.redeem_points) ? `<button class="btn sm ${basket.redeem_points ? 'active' : ''}" data-points>
         ${basket.redeem_points ? 'Don\'t use points' : `Use ${max} pts (−${money(Math.round(max * Number(l.loyalty_point_value_cents)))})`}</button>` : ''}</div>`;
@@ -208,11 +212,12 @@ export async function render(root) {
   function setCustomer(c) {
     const prevEmail = basket.customer?.email || '';
     basket.customer = c ? { id: c.id, name: c.name, phone: c.phone, email: c.email, points_balance: c.points_balance,
-      marketing_consent: c.marketing_consent } : null;
+      marketing_consent: c.marketing_consent, price_list_id: c.price_list_id || null, price_list_name: c.price_list_name || '' } : null;
     basket.redeem_points = 0;
     // Default the e-receipt to the customer's email, without overwriting one typed by hand.
     if (!basket.customer_email || basket.customer_email === prevEmail) basket.customer_email = c?.email || '';
     drawBasket();
+    drawTiles(); // a customer's price list changes the prices shown
   }
 
   function openCustomer() {

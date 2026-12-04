@@ -12,7 +12,7 @@ export async function render(root) {
 
   root.innerHTML = `
     <div class="row between"><h1>Products</h1>
-      <div class="row"><button class="btn" data-import>Import CSV</button><button class="btn primary" data-add>Add product</button></div></div>
+      <div class="row"><a class="btn" href="#/price-lists">Price lists</a><button class="btn" data-import>Import CSV</button><button class="btn primary" data-add>Add product</button></div></div>
     <div class="row" style="margin-bottom:1rem"><input type="search" placeholder="Search name, SKU or barcode" data-q class="grow"></div>
     <div data-table></div>
     <div class="grid-2" style="margin-top:1.5rem">

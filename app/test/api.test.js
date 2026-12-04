@@ -654,3 +654,46 @@ test('customers: duplicates are flagged, history and points follow sales and ref
   await assert.rejects(withTenant(A.id, (c) => c.query('UPDATE loyalty_ledger SET change = 1')), /permission denied/);
   await assert.rejects(withTenant(A.id, (c) => c.query('DELETE FROM customer_consent_events')), /permission denied/);
 });
+
+// ---------------------------------------------------------------- US-306 price lists
+
+test('price lists: customer list beats store list beats normal price; missing items fall back', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const trade = await api('/price-lists', 'POST', { name: 'Wholesale', description: 'Trade buyers' });
+  assert.equal(trade.status, 201, JSON.stringify(trade.data));
+  assert.equal((await api('/price-lists', 'POST', { name: 'wholesale' })).status, 409);
+  const storeList = (await api('/price-lists', 'POST', { name: 'High street' })).data;
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await api('/price-lists', 'POST', { name: 'Mine' }, cashier)).status, 403);
+
+  assert.deepEqual((await api(`/price-lists/${trade.data.id}/items`, 'PUT', { items: [{ product_id: A.product, price: '8.00' }] })).data, { set: 1, removed: 0 });
+  await api(`/price-lists/${storeList.id}/items`, 'PUT', { items: [{ product_id: A.product, price: '9.50' }] });
+  const widget = (await api('/products')).data.find((p) => p.id === A.product);
+  assert.equal(widget.list_prices[trade.data.id], 800);
+  assert.equal(widget.price_cents, 1000);
+  const items = (await api(`/price-lists/${trade.data.id}/items`)).data.items;
+  assert.equal(items.find((i) => i.product_id === A.product).list_price_cents, 800);
+
+  const buyer = (await api('/customers', 'POST', { name: 'Trade Co', phone: '0555 000 111' })).data;
+  assert.equal((await api(`/customers/${buyer.id}`, 'PUT', { name: 'Trade Co', phone: '0555 000 111', price_list_id: trade.data.id })).status, 200);
+  const sell = (extra = {}) => api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'cash', amount_cents: 2000 }], ...extra }, cashier);
+  const price = (r) => { assert.equal(r.status, 201, JSON.stringify(r.data)); return [r.data.lines[0].unit_price_cents, r.data.lines[0].price_list_name]; };
+
+  assert.deepEqual(price(await sell()), [1000, '']);
+  assert.deepEqual(price(await sell({ customer_id: buyer.id })), [800, 'Wholesale']);
+  assert.equal((await api(`/stores/${A.store}/price-list`, 'PUT', { price_list_id: storeList.id }, cashier)).status, 403);
+  assert.equal((await api(`/stores/${A.store}/price-list`, 'PUT', { price_list_id: storeList.id })).status, 200);
+  assert.deepEqual(price(await sell()), [950, 'High street']);
+  assert.deepEqual(price(await sell({ customer_id: buyer.id })), [800, 'Wholesale'], "the customer's list wins");
+  // Off the customer's list: the store's price applies.
+  assert.deepEqual((await api(`/price-lists/${trade.data.id}/items`, 'PUT', { items: [{ product_id: A.product, price: '' }] })).data, { set: 0, removed: 1 });
+  assert.deepEqual(price(await sell({ customer_id: buyer.id })), [950, 'High street']);
+
+  // Other businesses cannot see the lists; deleting one puts its users back on normal prices.
+  assert.equal(await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM price_lists')).rows[0].n), 0);
+  assert.equal((await api(`/price-lists/${storeList.id}`, 'DELETE')).status, 204);
+  assert.deepEqual(price(await sell()), [1000, '']);
+  assert.equal((await api(`/price-lists/${trade.data.id}`, 'DELETE')).status, 204);
+  assert.equal((await api(`/customers/${buyer.id}`)).data.price_list_id, null);
+});

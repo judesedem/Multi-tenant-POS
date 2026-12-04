@@ -13,6 +13,7 @@ const ROUTES = {
   sales: { load: () => import('./views/sales.js'), label: 'Sales', perm: 'sales.view' },
   shift: { load: () => import('./views/shift.js'), label: 'Shift', perm: 'shift.operate' },
   products: { load: () => import('./views/products.js'), label: 'Products', perm: 'products.manage' },
+  'price-lists': { load: () => import('./views/priceLists.js'), perm: 'products.manage' },
   customers: { load: () => import('./views/customers.js'), label: 'Customers', perm: 'customers.manage' },
   inventory: { load: () => import('./views/inventory.js'), label: 'Inventory', perm: 'inventory.manage' },
   purchasing: { load: () => import('./views/purchasing.js'), label: 'Purchasing', perm: 'inventory.manage' },
