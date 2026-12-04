@@ -7,7 +7,7 @@ import { esc, money, fmtDate, fmtDateTime, modal, toast, errorToast, formValues,
 export async function render(root) {
   const t = state.me.tenant;
   const sections = [];
-  if (can('settings.manage')) sections.push(['profile', 'Business profile'], ['stores', 'Stores & registers'], ['loyalty', 'Loyalty'], ['apikeys', 'API keys']);
+  if (can('settings.manage')) sections.push(['profile', 'Business profile'], ['stores', 'Stores & registers'], ['loyalty', 'Loyalty'], ['apikeys', 'API keys'], ['webhooks', 'Webhooks']);
   if (can('billing.manage')) sections.push(['billing', 'Plan & billing']);
   if (can('audit.view')) sections.push(['audit', 'Audit log']);
   sections.push(['device', 'This device']);
@@ -16,7 +16,7 @@ export async function render(root) {
     <div class="chips" style="margin-bottom:1rem">${sections.map(([k, l], i) => `<button class="chip ${i ? '' : 'active'}" data-tab="${k}">${l}</button>`).join('')}</div>
     <div data-body></div>`;
   const body = root.querySelector('[data-body]');
-  const tabs = { profile, stores, loyalty, apikeys, billing, audit, device };
+  const tabs = { profile, stores, loyalty, apikeys, webhooks, billing, audit, device };
 
   async function show(name) {
     root.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
@@ -154,6 +154,115 @@ export async function render(root) {
           }).done.then(() => apikeys(el));
         } catch (err) { m.querySelector('[data-err]').textContent = err.message; }
       }),
+    }));
+  }
+
+  // ---------------------------------------------------------------- webhooks (US-1002)
+  async function webhooks(el) {
+    const { endpoints, events } = await api('/webhook-endpoints');
+    const DELIVERY = { succeeded: ['Delivered', 'ok'], pending: ['Retrying', 'warn'], failed: ['Failed', 'danger'] };
+    el.innerHTML = `<div class="card stack">
+      <div class="row between"><h2>Webhooks</h2><button class="btn primary" data-new>Add endpoint</button></div>
+      <p class="muted small">TillCloud sends a signed HTTPS POST to your URL when something happens, so your systems can react straight away.
+        Failed deliveries are retried for up to a day. Check the <code>X-TillCloud-Signature</code> header with your endpoint's
+        signing secret: <code>t=&lt;time&gt;,v1=HMAC-SHA256(secret, "&lt;time&gt;.&lt;body&gt;")</code>.</p>
+      ${endpoints.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>URL</th><th>Events</th><th>Status</th><th>Last delivered</th><th></th></tr></thead>
+        <tbody>${endpoints.map((w) => `<tr>
+          <td><code class="small" style="word-break:break-all">${esc(w.url)}</code>${w.description ? `<div class="muted small">${esc(w.description)}</div>` : ''}</td>
+          <td class="small">${w.events.map((x) => `<span class="badge">${esc(x)}</span>`).join(' ')}</td>
+          <td>${w.active ? statusBadge('On', 'ok') : statusBadge('Off', '')}
+            ${w.failed_count ? `<div class="small text-danger">${w.failed_count} failed</div>` : ''}
+            ${w.pending_count ? `<div class="small text-warn">${w.pending_count} waiting</div>` : ''}</td>
+          <td class="nowrap">${w.last_delivered_at ? fmtDateTime(w.last_delivered_at) : '<span class="muted">Never</span>'}</td>
+          <td class="nowrap"><button class="btn sm" data-log="${w.id}">Deliveries</button> <button class="btn sm" data-test="${w.id}">Send test</button>
+            <button class="btn sm" data-edit="${w.id}">Edit</button> <button class="btn sm danger" data-del="${w.id}">Delete</button></td></tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty">No webhooks yet.</div>'}</div>`;
+
+    const form = (w = {}) => `<form class="stack" data-f>
+      <label class="field"><span>Endpoint URL</span><input name="url" type="url" required maxlength="500" placeholder="https://example.com/hooks/tillcloud" value="${esc(w.url || '')}"></label>
+      <label class="field"><span>Description</span><input name="description" maxlength="200" value="${esc(w.description || '')}"></label>
+      <div><b>Send these events</b></div>
+      ${events.map((e) => `<label class="checkbox"><input type="checkbox" name="ev" value="${e.key}" ${(w.events || []).includes(e.key) ? 'checked' : ''}>
+        <code>${esc(e.key)}</code> <span class="muted small">${esc(e.label)}</span></label>`).join('')}
+      ${w.id ? `<label class="checkbox"><input type="checkbox" name="active" ${w.active ? 'checked' : ''}> On</label>` : ''}
+      <p class="error-text" data-err></p></form>`;
+    const read = (f) => ({ url: f.url.value.trim(), description: f.description.value,
+      events: [...f.querySelectorAll('[name=ev]:checked')].map((x) => x.value), active: f.active ? f.active.checked : true });
+
+    el.querySelector('[data-new]').addEventListener('click', () => modal({
+      title: 'Add webhook endpoint', body: form(),
+      foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Add</button>',
+      onOpen: (m, close) => m.querySelector('[data-ok]').addEventListener('click', async () => {
+        const f = m.querySelector('[data-f]');
+        if (!f.reportValidity()) return;
+        try {
+          const r = await api('/webhook-endpoints', { method: 'POST', body: read(f) });
+          close();
+          modal({
+            title: 'Your signing secret',
+            body: `<div class="stack"><p>Use this to check that webhooks really come from TillCloud. It is only shown now.</p>
+              <span class="secret" style="word-break:break-all">${esc(r.secret)}</span><button class="btn" data-copy>Copy</button></div>`,
+            foot: '<button class="btn primary" data-close>Done</button>',
+            onOpen: (k) => k.querySelector('[data-copy]').addEventListener('click', async () => {
+              try { await navigator.clipboard.writeText(r.secret); toast('Copied', 'ok'); } catch { toast('Copy is not available here', 'error'); }
+            }),
+          }).done.then(() => webhooks(el));
+        } catch (err) { m.querySelector('[data-err]').textContent = err.message; }
+      }),
+    }));
+    el.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => {
+      const w = endpoints.find((x) => x.id === b.dataset.edit);
+      modal({
+        title: 'Edit webhook endpoint', body: form(w),
+        foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Save</button>',
+        onOpen: (m, close) => m.querySelector('[data-ok]').addEventListener('click', async () => {
+          const f = m.querySelector('[data-f]');
+          if (!f.reportValidity()) return;
+          try { await api(`/webhook-endpoints/${w.id}`, { method: 'PUT', body: read(f) }); close(); toast('Saved', 'ok'); webhooks(el); }
+          catch (err) { m.querySelector('[data-err]').textContent = err.message; }
+        }),
+      });
+    }));
+    el.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Delete this webhook?', 'Its delivery history is deleted too.', { confirmText: 'Delete', danger: true }))) return;
+      try { await api(`/webhook-endpoints/${b.dataset.del}`, { method: 'DELETE' }); toast('Deleted', 'ok'); webhooks(el); } catch (err) { errorToast(err); }
+    }));
+    el.querySelectorAll('[data-test]').forEach((b) => b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        const d = await api(`/webhook-endpoints/${b.dataset.test}/test`, { method: 'POST' });
+        if (d.status === 'succeeded') toast(`Test delivered (HTTP ${d.last_status_code}, ${d.last_duration_ms} ms)`, 'ok');
+        else toast(`Test not delivered: ${d.last_error}`, 'error');
+        webhooks(el);
+      } catch (err) { errorToast(err); b.disabled = false; }
+    }));
+    el.querySelectorAll('[data-log]').forEach((b) => b.addEventListener('click', async () => {
+      const showLog = async (m) => {
+        const rows = await api(`/webhook-endpoints/${b.dataset.log}/deliveries`);
+        m.querySelector('[data-log-body]').innerHTML = rows.length ? `<div class="table-wrap"><table>
+          <thead><tr><th>Event</th><th>Created</th><th>Status</th><th class="num">Tries</th><th>Last answer</th><th></th></tr></thead>
+          <tbody>${rows.map((d) => `<tr>
+            <td><code>${esc(d.event_type)}</code></td><td class="nowrap">${fmtDateTime(d.created_at)}</td>
+            <td>${statusBadge(...DELIVERY[d.status])}${d.status === 'pending' && d.attempts ? `<div class="muted small">next ${fmtDateTime(d.next_attempt_at)}</div>` : ''}</td>
+            <td class="num">${d.attempts}</td>
+            <td class="small">${d.last_status_code ? `HTTP ${d.last_status_code}` : ''} ${esc(d.last_error)}${d.last_duration_ms != null ? ` <span class="muted">${d.last_duration_ms} ms</span>` : ''}</td>
+            <td>${d.status !== 'succeeded' ? `<button class="btn sm" data-retry="${d.id}">Send again</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`
+          : '<div class="empty">Nothing sent yet.</div>';
+        m.querySelectorAll('[data-retry]').forEach((r) => r.addEventListener('click', async () => {
+          r.disabled = true;
+          try {
+            const d = await api(`/webhook-endpoints/deliveries/${r.dataset.retry}/retry`, { method: 'POST' });
+            toast(d.status === 'succeeded' ? 'Delivered' : `Not delivered: ${d.last_error}`, d.status === 'succeeded' ? 'ok' : 'error');
+            showLog(m);
+          } catch (err) { errorToast(err); r.disabled = false; }
+        }));
+      };
+      modal({
+        title: 'Recent deliveries', wide: true, body: '<div data-log-body><div class="empty">Loading…</div></div>',
+        foot: '<button class="btn primary" data-close>Close</button>',
+        onOpen: (m) => showLog(m).catch(errorToast),
+      }).done.then(() => webhooks(el));
     }));
   }
 

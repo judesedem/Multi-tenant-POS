@@ -6,6 +6,7 @@ import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsE
 import { movePoints } from './customers.js';
 import { modifierGroupsSql } from './modifiers.js';
 import { capturePending } from '../acquirer.js';
+import { emitEvent } from '../webhooks.js';
 import { moveStock, sendLowStockAlert, alertRecipients } from '../inventory.js';
 
 const router = Router();
@@ -259,6 +260,8 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       // Stand-in for the email provider (US-407).
       await audit(client, req, 'receipt.emailed', 'sale', sale.id, { to: b.customer_email });
     }
+    // US-1002: queued in this transaction, so the event exists if and only if the sale does.
+    await emitEvent(client, 'sale.created', await loadSale(client, sale.id));
     return { id: sale.id, replayed: false, alert };
   });
   if (result.alert) sendLowStockAlert(result.alert.recipients, result.alert.store, result.alert.items);
@@ -451,6 +454,8 @@ router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
     }
     await audit(client, req, 'sale.refunded', 'sale', id,
       { refund_id: refund.id, receipt_no: receiptNo, total_cents: total, reason, approved_by: approvedBy, restocked: restock });
+    await emitEvent(client, 'sale.refunded', { original_sale_id: id, original_receipt_no: original.receipt_no,
+      refund: await loadSale(client, refund.id) });
     return refund.id;
   });
   res.status(201).json(await tx(req, (c) => loadSale(c, refundId)));

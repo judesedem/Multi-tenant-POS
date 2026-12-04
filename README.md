@@ -71,6 +71,7 @@ Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yes
 | Dashboard, sales by product, category, cashier, store, day or payment method, tax report, CSV export | US-801, 802, 803 |
 | Gross profit and margin % per product and category, using the cost recorded on each sale line, so cost changes never restate past periods | US-804 |
 | Public REST API (`/api/v1`) with an OpenAPI 3.1 spec at `/api/v1/openapi.json` and docs at `/api-docs.html`; API keys made in Settings → API keys, limited to chosen permissions (never more than their creator's), rate limited per key with standard headers, shown once, stored hashed, revocable | US-1001 |
+| Webhooks (Settings → Webhooks) for `sale.created`, `sale.refunded` and `stock.changed`: queued in the same transaction as the change, sent as HMAC-SHA256-signed HTTPS POSTs (`X-TillCloud-Signature: t=…,v1=…`), retried with back-off (1 min → 12 h) then marked failed, delivery log with resend, test event, signing secret shown once and stored encrypted, private-network URLs refused | US-1002 |
 | Plans with enforced limits, subscription checkout, invoices | US-1101, 1102 |
 | Append-only audit log | US-1201 |
 | Platform console: tenants, MRR, suspend and reactivate | US-105, 1301 |

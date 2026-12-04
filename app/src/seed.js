@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { adminPool, withAdmin, closePools } from './db.js';
 import { migrate } from './migrate.js';
 import { provisionTenant } from './provision.js';
+import { encryptSecret } from './mfa.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned } from '../public/shared/calc.js';
 
 export const DEMO_PASSWORD = 'password123';
@@ -557,6 +558,29 @@ async function seedTenant(def, index) {
     if (def.business_type === 'cafe') {
       await q(`UPDATE registers SET last_seen_at = now() - interval '47 minutes', queued_sales = 3,
                       silence_alerted_at = now() - interval '17 minutes' WHERE tenant_id = $1 AND name = 'Patio'`, [tid]);
+    }
+
+    // Webhooks (US-1002): the corner shop once fed its online store's stock
+    // from TillCloud. The endpoint is switched off so the demo never calls
+    // out, but its delivery log shows successes, a retry and a failure.
+    if (def.business_type === 'retail') {
+      const ep = (await q(`INSERT INTO webhook_endpoints (tenant_id, url, description, events, secret_enc, active, created_at)
+         VALUES ($1, 'https://shop.example.com/hooks/tillcloud', 'Online store stock sync', ARRAY['stock.changed', 'sale.created'], $2, false,
+                 now() - interval '20 days') RETURNING id`, [tid, encryptSecret(`whsec_${crypto.randomBytes(24).toString('base64url')}`)])).rows[0];
+      const hist = [
+        ['sale.created', 'succeeded', 1, 200, '', '3 days'], ['stock.changed', 'succeeded', 1, 200, '', '3 days'],
+        ['stock.changed', 'succeeded', 3, 200, '', '2 days'], ['sale.created', 'failed', 6, 502, 'HTTP 502', '2 days'],
+        ['stock.changed', 'failed', 6, null, 'No answer within 10 s', '1 day'],
+      ];
+      for (const [type, status, attempts, code, err, ago] of hist) {
+        const id = crypto.randomUUID();
+        await q(`INSERT INTO webhook_deliveries (tenant_id, endpoint_id, event_id, event_type, payload, status, attempts, last_status_code,
+                   last_error, last_duration_ms, created_at, delivered_at, next_attempt_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() - $11::interval,
+                   CASE WHEN $6::text = 'succeeded' THEN now() - $11::interval END, now() - $11::interval)`,
+        [tid, ep.id, id, type, JSON.stringify({ id, type, business_id: tid, data: {} }), status, attempts, code, err,
+          err.startsWith('No answer') ? 10000 : 180, ago]);
+      }
     }
 
     // Price lists (US-306), set up after the trading history above: trade

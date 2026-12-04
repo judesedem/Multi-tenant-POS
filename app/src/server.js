@@ -23,6 +23,8 @@ import { reconcilePending } from './momo.js';
 import { capturePending } from './acquirer.js';
 import platformRoutes from './routes/platform.js';
 import apiKeyRoutes, { apiKeyAuth, rateLimit } from './routes/apiKeys.js';
+import webhookRoutes from './routes/webhooks.js';
+import { deliverDue } from './webhooks.js';
 import { openapi } from './openapi.js';
 import { tx } from './http.js';
 
@@ -85,6 +87,7 @@ export function createApp() {
   app.use('/api/momo', momoRoutes);
   app.use('/api/registers', registerRoutes);
   app.use('/api/api-keys', apiKeyRoutes);
+  app.use('/api/webhook-endpoints', webhookRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
   app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));
@@ -109,4 +112,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   setInterval(() => checkSilentRegisters().catch((err) => console.error('[registers] check failed', err)), 60_000).unref();
   // US-903: capture offline card payments once the gateway can be reached.
   setInterval(() => capturePending().catch((err) => console.error('[cards] capture failed', err)), 30_000).unref();
+  // US-1002: send queued webhook events.
+  setInterval(() => deliverDue().catch((err) => console.error('[webhooks] delivery failed', err)), 5_000).unref();
 }

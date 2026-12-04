@@ -9,6 +9,8 @@ import { migrate } from '../src/migrate.js';
 import { outbox } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
 import { acquirer, capturePending } from '../src/acquirer.js';
+import { deliverDue, checkUrl } from '../src/webhooks.js';
+import http from 'node:http';
 
 const run = crypto.randomBytes(3).toString('hex');
 const A = { slug: `test-a-${run}`, email: `owner-a-${run}@example.test` };
@@ -1123,4 +1125,97 @@ test('public API: published spec, scoped keys, rate limits, revocation', async (
   assert.equal((await api(`/api-keys/${created.data.id}/revoke`, 'POST')).status, 204);
   assert.equal((await v1('/products', key)).status, 401);
   assert.equal((await api(`/api-keys/${created.data.id}/revoke`, 'POST')).status, 404);
+});
+
+test('webhooks: signed events from the sale transaction, retries with back-off, safe URLs', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  // A receiver standing in for the customer's system.
+  const received = [];
+  let answer = 200;
+  const receiver = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => { received.push({ headers: req.headers, raw }); res.writeHead(answer).end('ok'); });
+  }).listen(0);
+  await new Promise((r) => receiver.once('listening', r));
+  const url = `http://127.0.0.1:${receiver.address().port}/hooks`;
+  const flush = async () => {
+    const ids = (await adminPool.query("SELECT id FROM webhook_deliveries WHERE tenant_id = $1 AND status = 'pending'", [A.id])).rows;
+    for (const { id } of ids) await deliverDue({ deliveryId: id });
+  };
+  try {
+    // Customer URLs may not reach the private network or skip TLS.
+    delete process.env.WEBHOOK_ALLOW_PRIVATE;
+    await assert.rejects(checkUrl('http://example.com/x'), /https/);
+    await assert.rejects(checkUrl('https://127.0.0.1/x'), /public address/);
+    await assert.rejects(checkUrl('https://localhost/x'), /public address|could not be found/);
+    assert.equal((await api('/webhook-endpoints', 'POST', { url: 'https://10.0.0.5/hook', events: ['sale.created'] })).status, 400);
+    process.env.WEBHOOK_ALLOW_PRIVATE = '1';
+
+    const cashier = (await pinSwitch(A, '4321')).data.token;
+    assert.equal((await api('/webhook-endpoints', 'GET', null, cashier)).status, 403);
+    assert.equal((await api('/webhook-endpoints', 'POST', { url, events: ['nope'] })).status, 400);
+    const ep = await api('/webhook-endpoints', 'POST', { url, events: ['sale.created', 'stock.changed'], description: 'Test' });
+    assert.equal(ep.status, 201, JSON.stringify(ep.data));
+    const secret = ep.data.secret;
+    assert.match(secret, /^whsec_/);
+    assert.ok(!JSON.stringify((await api('/webhook-endpoints')).data).includes(secret), 'the secret is shown once');
+
+    // A sale queues events in its own transaction; the dispatcher sends them signed.
+    const sale = await api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+      lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'card', amount_cents: 1100 }] });
+    assert.equal(sale.status, 201, JSON.stringify(sale.data));
+    await flush();
+    const types = received.map((r) => r.headers['x-tillcloud-event']).sort();
+    assert.deepEqual(types, ['sale.created', 'stock.changed']);
+    const hit = received.find((r) => r.headers['x-tillcloud-event'] === 'sale.created');
+    const [, t, v1] = hit.headers['x-tillcloud-signature'].match(/^t=(\d+),v1=([0-9a-f]{64})$/);
+    assert.equal(v1, crypto.createHmac('sha256', secret).update(`${t}.${hit.raw}`).digest('hex'), 'signature checks out');
+    const event = JSON.parse(hit.raw);
+    assert.equal(event.type, 'sale.created');
+    assert.equal(event.business_id, A.id);
+    assert.equal(event.data.receipt_no, sale.data.receipt_no);
+    assert.equal(event.data.lines[0].product_id, A.product);
+    const stock = JSON.parse(received.find((r) => r.headers['x-tillcloud-event'] === 'stock.changed').raw);
+    assert.equal(stock.data.change, -1);
+    assert.equal(stock.data.qty_after, stock.data.qty_before - 1);
+
+    // A failing receiver is retried later, not straight away; then by hand.
+    answer = 500;
+    const test1 = await api(`/webhook-endpoints/${ep.data.id}/test`, 'POST');
+    assert.equal(test1.data.status, 'pending');
+    assert.equal(test1.data.attempts, 1);
+    assert.equal(test1.data.last_status_code, 500);
+    assert.ok(new Date(test1.data.next_attempt_at) - Date.now() > 50_000, 'backs off about a minute');
+    answer = 200;
+    const retried = await api(`/webhook-endpoints/deliveries/${test1.data.id}/retry`, 'POST');
+    assert.equal(retried.data.status, 'succeeded', JSON.stringify(retried.data));
+    assert.equal((await api(`/webhook-endpoints/deliveries/${test1.data.id}/retry`, 'POST')).status, 404, 'delivered ones are not resent');
+
+    // After the last attempt, a delivery is marked failed.
+    answer = 503;
+    const test2 = (await api(`/webhook-endpoints/${ep.data.id}/test`, 'POST')).data;
+    await adminPool.query('UPDATE webhook_deliveries SET attempts = 5, next_attempt_at = now() WHERE id = $1', [test2.id]);
+    await deliverDue({ deliveryId: test2.id });
+    const log = (await api(`/webhook-endpoints/${ep.data.id}/deliveries?status=failed`)).data;
+    assert.deepEqual(log.map((d) => d.id), [test2.id]);
+    assert.equal(log[0].attempts, 6);
+
+    // Other businesses cannot see the endpoints or deliveries.
+    const leak = await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM webhook_deliveries')).rows[0].n);
+    assert.equal(leak, 0);
+
+    // A switched-off endpoint gets no new events; deleted ones go with their history.
+    answer = 200;
+    assert.equal((await api(`/webhook-endpoints/${ep.data.id}`, 'PUT', { url, events: ['sale.created'], active: false })).status, 200);
+    const before = received.length;
+    await api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+      lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'card', amount_cents: 1100 }] });
+    await flush();
+    assert.equal(received.length, before);
+    assert.equal((await api(`/webhook-endpoints/${ep.data.id}`, 'DELETE')).status, 204);
+    assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM webhook_deliveries WHERE endpoint_id = $1', [ep.data.id])).rows[0].n, 0);
+  } finally {
+    receiver.close();
+  }
 });

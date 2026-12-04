@@ -22,7 +22,9 @@ export function openapi() {
         + 'A key only sees its own business and can only do what its permissions allow.\n\n'
         + 'Each key has a per-minute rate limit. Every response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and '
         + '`X-RateLimit-Reset` (Unix time); over the limit you get `429` with `Retry-After` in seconds.\n\n'
-        + 'Money is in minor units (cents) as integers. Errors are JSON: `{ "error": "message" }`.',
+        + 'Money is in minor units (cents) as integers. Errors are JSON: `{ "error": "message" }`.\n\n'
+        + 'To be told about sales, refunds and stock changes as they happen instead of polling, add a webhook in Settings → Webhooks. '
+        + 'Each POST carries `X-TillCloud-Signature: t=<unix time>,v1=<hex>`, where v1 is HMAC-SHA256 of `<t>.<raw body>` with the endpoint\'s signing secret.',
     },
     servers: [{ url: `${config.appUrl}/api/v1` }],
     security: [{ apiKey: [] }],
