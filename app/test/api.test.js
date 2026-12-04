@@ -1546,3 +1546,72 @@ test('privacy requests: copy of data, erasure everywhere, deadlines', async () =
     if (hook.data?.id) await api(`/webhook-endpoints/${hook.data.id}`, 'DELETE');
   }
 });
+
+test('impersonation: reason, owner notice, refused actions, everything recorded, ends and expires', async () => {
+  const adminEmail = `padmin-${run}@example.test`;
+  await adminPool.query(`INSERT INTO users (email, password_hash, full_name, is_platform_admin, email_verified_at)
+                         VALUES ($1, $2, 'Test Admin', true, now()) ON CONFLICT (email) DO NOTHING`, [adminEmail, await bcrypt.hash('admin-pass-1', 4)]);
+  const admin = (await call('/auth/login', { method: 'POST', body: { email: adminEmail, password: 'admin-pass-1' } })).data.token;
+  const p = (path, method = 'GET', body) => call(`/platform${path}`, { token: admin, method, body });
+  assert.notEqual((await call('/platform/impersonations', { token: A.token })).status, 200, 'tenants cannot');
+  const members = (await p(`/tenants/${A.id}/members`)).data;
+  const owner = members.find((m) => m.email === A.email);
+  assert.ok(owner);
+  const reason = 'Ticket 77: receipts missing the tax line';
+  assert.equal((await p('/impersonations', 'POST', { tenant_id: A.id, member_id: owner.id, reason: 'help' })).status, 400, 'needs a real reason');
+  assert.equal((await p('/impersonations', 'POST', { tenant_id: A.id, member_id: owner.id, reason, minutes: 120 })).status, 400, 'time-limited');
+  assert.equal((await p('/impersonations', 'POST', { tenant_id: B.id, member_id: owner.id, reason })).status, 404, 'member of that business only');
+
+  const mails = outbox.length;
+  const start = await p('/impersonations', 'POST', { tenant_id: A.id, member_id: owner.id, reason, minutes: 15 });
+  assert.equal(start.status, 201, JSON.stringify(start.data));
+  const imp = start.data.impersonation;
+  const token = start.data.token;
+  assert.ok(new Date(imp.expires_at) - Date.now() <= 15 * 60_000 + 5_000);
+  const notice = outbox.slice(mails).find((m) => m.to === A.email);
+  assert.ok(notice, 'the owner is told');
+  assert.match(notice.text, /Ticket 77/);
+
+  const as = (path, method = 'GET', body) => call(path, { token, method, body });
+  const me = (await as('/auth/me')).data;
+  assert.equal(me.impersonation.reason, reason);
+  assert.match(me.user.name, /\(support\) as /);
+  assert.equal((await as('/products')).status, 200);
+  const made = await as('/customers', 'POST', { name: 'Support Test', phone: `+233 55 ${Date.now() % 10_000_000}`, force: true });
+  assert.equal(made.status, 201, JSON.stringify(made.data));
+  const entry = await withTenant(A.id, async (c) => (await c.query(
+    "SELECT actor_name, impersonation_id FROM audit_log WHERE action = 'customer.created' AND entity_id = $1", [made.data.id])).rows[0]);
+  assert.match(entry.actor_name, /^Test Admin \(support\) as /);
+  assert.equal(entry.impersonation_id, imp.id);
+
+  // Things that would take over the account or move money or data out are refused.
+  for (const [path, method, body] of [['/billing/subscribe', 'POST', { plan_code: 'enterprise' }], ['/api-keys', 'POST', { name: 'x', permissions: ['sales.view'] }],
+    ['/auth/pin', 'POST', { pin: '4321' }], ['/auth/mfa/setup', 'POST'], ['/customers/export/marketing.csv', 'GET'], ['/staff', 'POST', { name: 'x' }]]) {
+    assert.equal((await as(path, method, body)).status, 403, `${method} ${path}`);
+  }
+  await new Promise((r) => setTimeout(r, 100)); // the request log is written after each response
+  const actions = (await p(`/impersonations/${imp.id}/actions`)).data;
+  assert.ok(actions.some((a) => a.method === 'POST' && a.path === '/api/customers' && a.status === 201));
+  assert.ok(actions.some((a) => a.path === '/api/billing/subscribe' && a.status === 403), 'refused requests are recorded too');
+  const listed = (await p('/impersonations')).data.find((r) => r.id === imp.id);
+  assert.equal(listed.state, 'active');
+  assert.ok(listed.requests >= 9);
+
+  // The agent ends it; the token stops working.
+  assert.equal((await as('/auth/impersonation/end', 'POST')).status, 204);
+  assert.equal((await as('/products')).status, 401);
+  assert.equal((await p('/impersonations')).data.find((r) => r.id === imp.id).state, 'ended');
+
+  // A session that runs out of time stops working by itself.
+  const second = (await p('/impersonations', 'POST', { tenant_id: A.id, member_id: owner.id, reason, minutes: 5 })).data;
+  assert.equal((await call('/products', { token: second.token })).status, 200);
+  await adminPool.query("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE impersonation_id = $1", [second.impersonation.id]);
+  assert.equal((await call('/products', { token: second.token })).status, 401);
+  // And the platform team can end one.
+  const third = (await p('/impersonations', 'POST', { tenant_id: A.id, member_id: owner.id, reason })).data;
+  assert.equal((await p(`/impersonations/${third.impersonation.id}/end`, 'POST')).status, 200);
+  assert.equal((await call('/products', { token: third.token })).status, 401);
+
+  const log = (await call('/audit?action=support.', { token: A.token })).data.map((r) => r.action);
+  assert.ok(log.includes('support.impersonation_started') && log.includes('support.impersonation_ended'), 'the business can see it');
+});

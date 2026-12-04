@@ -1,6 +1,7 @@
 // Internal platform console (US-105, US-1301).
 import { api } from '../api.js';
-import { esc, money, fmtDate, fmtDateTime, toast, errorToast, statusBadge, confirmDialog } from '../ui.js';
+import { esc, money, fmtDate, fmtDateTime, toast, errorToast, statusBadge, confirmDialog, modal } from '../ui.js';
+import { startSupportSession } from '../state.js';
 
 export async function render(root) {
   const { tenants, totals } = await api('/platform/tenants');
@@ -24,15 +25,21 @@ export async function render(root) {
         <td class="num">${t.sales_30d}</td>
         <td class="small">${t.last_sale_at ? esc(fmtDateTime(t.last_sale_at)) : '<span class="muted">never</span>'}</td>
         <td>${t.status === 'active' ? statusBadge('active', 'ok') : statusBadge('suspended', 'danger')}</td>
-        <td>${t.status === 'active'
-          ? `<button class="btn sm danger" data-suspend="${t.id}" data-name="${esc(t.name)}">Suspend</button>`
+        <td class="nowrap">${t.status === 'active'
+          ? `<button class="btn sm" data-impersonate="${t.id}" data-name="${esc(t.name)}">Sign in as…</button>
+             <button class="btn sm danger" data-suspend="${t.id}" data-name="${esc(t.name)}">Suspend</button>`
           : `<button class="btn sm" data-reactivate="${t.id}" data-name="${esc(t.name)}">Reactivate</button>`}</td></tr>`).join('')}
       </tbody></table></div>
+    <h2 style="margin-top:1.5rem">Support sessions</h2>
+    <div data-support><div class="empty">Loading…</div></div>
     <h2 style="margin-top:1.5rem">Failed payments (dunning)</h2>
     <div data-dunning><div class="empty">Loading…</div></div>`;
   dunning(root.querySelector('[data-dunning]')).catch(errorToast);
+  supportSessions(root.querySelector('[data-support]')).catch(errorToast);
 
   root.querySelector('tbody').addEventListener('click', async (e) => {
+    const imp = e.target.closest('[data-impersonate]');
+    if (imp) { impersonate(imp.dataset.impersonate, imp.dataset.name); return; }
     const s = e.target.closest('[data-suspend]');
     const r = e.target.closest('[data-reactivate]');
     const btn = s || r;
@@ -89,5 +96,65 @@ async function dunning(el) {
       toast(r.recovered ? 'Payment collected' : r.suspended ? 'Failed again: business suspended' : 'Failed again; next retry scheduled', r.recovered ? 'ok' : 'error');
       dunning(el).catch(errorToast);
     } catch (err) { errorToast(err); b.disabled = false; }
+  }));
+}
+
+// US-1302: sign in as one of a business's users to reproduce a problem.
+async function impersonate(tenantId, name) {
+  const members = await api(`/platform/tenants/${tenantId}/members`).catch((err) => { errorToast(err); return null; });
+  if (!members) return;
+  modal({
+    title: `Sign in to ${name} as…`,
+    body: `<form class="stack" data-f>
+      <label class="field"><span>Person</span><select name="member">${members.map((m) =>
+        `<option value="${m.id}">${esc(m.name)} (${esc(m.role)}) · ${esc(m.email)}</option>`).join('')}</select></label>
+      <label class="field"><span>Reason (ticket and problem)</span><textarea name="reason" rows="3" minlength="10" maxlength="500" required
+        placeholder="e.g. Ticket 4821: receipts print without the VAT line"></textarea></label>
+      <label class="field"><span>For</span><select name="minutes"><option value="15">15 minutes</option><option value="30" selected>30 minutes</option>
+        <option value="60">60 minutes</option></select></label>
+      <p class="small muted">The business's owners are emailed straight away. Every request you make is recorded. You cannot change
+        passwords, staff, billing, API keys or webhooks, or export customer data.</p>
+      <p class="error-text" data-err></p></form>`,
+    foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Start support session</button>',
+    onOpen: (m) => m.querySelector('[data-ok]').addEventListener('click', async () => {
+      const f = m.querySelector('[data-f]');
+      if (!f.reportValidity()) return;
+      try {
+        const r = await api('/platform/impersonations', { method: 'POST',
+          body: { tenant_id: tenantId, member_id: f.member.value, reason: f.reason.value, minutes: Number(f.minutes.value) } });
+        startSupportSession(r.token);
+        location.hash = '#/';
+        location.reload();
+      } catch (err) { m.querySelector('[data-err]').textContent = err.message; }
+    }),
+  });
+}
+
+async function supportSessions(el) {
+  const rows = await api('/platform/impersonations');
+  const STATE = { active: ['active', 'warn'], expired: ['expired', ''], ended: ['ended', ''] };
+  el.innerHTML = rows.length ? `<div class="table-wrap"><table>
+    <thead><tr><th>Started</th><th>Agent</th><th>Business · as</th><th>Reason</th><th class="num">Requests</th><th>State</th><th></th></tr></thead>
+    <tbody>${rows.map((r) => `<tr>
+      <td class="nowrap">${esc(fmtDateTime(r.started_at))}</td><td>${esc(r.admin_name)}</td>
+      <td>${esc(r.tenant_name)}<div class="muted small">as ${esc(r.member_name)}</div></td>
+      <td class="small">${esc(r.reason)}</td>
+      <td class="num">${r.requests}${r.changes ? `<div class="muted small">${r.changes} changes</div>` : ''}</td>
+      <td>${statusBadge(...STATE[r.state])}<div class="muted small">${r.ended_at ? esc(r.ended_reason) : `until ${esc(fmtDateTime(r.expires_at))}`}</div></td>
+      <td class="nowrap"><button class="btn sm" data-actions="${r.id}">Requests</button>
+        ${r.state === 'active' ? `<button class="btn sm danger" data-end="${r.id}">End</button>` : ''}</td></tr>`).join('')}
+    </tbody></table></div>` : '<div class="empty">No support sessions yet.</div>';
+  el.querySelectorAll('[data-actions]').forEach((b) => b.addEventListener('click', async () => {
+    const acts = await api(`/platform/impersonations/${b.dataset.actions}/actions`).catch((err) => { errorToast(err); return null; });
+    if (!acts) return;
+    modal({ title: 'Requests made in this support session', wide: true,
+      body: acts.length ? `<div class="table-wrap"><table><thead><tr><th>When</th><th>Request</th><th class="num">Result</th></tr></thead>
+        <tbody>${acts.map((a) => `<tr><td class="nowrap">${esc(fmtDateTime(a.at))}</td><td><code class="small">${esc(a.method)} ${esc(a.path)}</code></td>
+          <td class="num ${a.status >= 400 ? 'text-danger' : ''}">${a.status}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">None.</div>',
+      foot: '<button class="btn primary" data-close>Close</button>' });
+  }));
+  el.querySelectorAll('[data-end]').forEach((b) => b.addEventListener('click', async () => {
+    try { await api(`/platform/impersonations/${b.dataset.end}/end`, { method: 'POST' }); toast('Support session ended', 'ok'); supportSessions(el); }
+    catch (err) { errorToast(err); }
   }));
 }

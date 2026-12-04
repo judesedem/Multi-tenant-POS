@@ -57,7 +57,7 @@ export function authenticateBackground(req, res, next) {
   return authenticateWith(req, res, next, true, true);
 }
 
-async function authenticateWith(req, _res, next, allowLocked, background = false) {
+async function authenticateWith(req, res, next, allowLocked, background = false) {
   const header = req.get('authorization') || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return next(new HttpError(401, 'Please sign in'));
@@ -76,7 +76,8 @@ async function authenticateWith(req, _res, next, allowLocked, background = false
     return next(new HttpError(401, 'You have been signed out. Please sign in again.', { session_ended: true }));
   }
   const idleMinutes = session.scope === 'platform' ? PLATFORM_IDLE_MINUTES : session.idle_lock_minutes;
-  const locked = Number(session.idle_seconds) > idleMinutes * 60;
+  // Impersonation sessions are short and have no PIN to unlock with, so they never idle-lock.
+  const locked = !session.impersonation_id && Number(session.idle_seconds) > idleMinutes * 60;
   if (locked && session.scope === 'platform') {
     await revokeSessions('id = $1', [session.id], 'idle');
     return next(new HttpError(401, 'Signed out after inactivity. Please sign in again.', { session_ended: true }));
@@ -119,7 +120,21 @@ async function authenticateWith(req, _res, next, allowLocked, background = false
   const permissions = m.role === 'custom'
     ? (m.custom_permissions || []).filter((p) => PERMISSIONS[p])
     : permissionsFor(m.role);
-  const mfaSetupRequired = m.require_mfa && needsMfa(permissions) && !m.totp_enabled_at;
+  // US-1302: a support agent signed in as this person.
+  let impersonation = null;
+  if (session.impersonation_id) {
+    impersonation = (await adminPool.query('SELECT id, admin_name, reason, expires_at FROM impersonations WHERE id = $1 AND ended_at IS NULL',
+      [session.impersonation_id])).rows[0];
+    if (!impersonation) return next(new HttpError(401, 'The support session has ended.', { session_ended: true }));
+    const refused = impersonationRefuses(req.method, req.originalUrl);
+    // Every request is recorded, including refused ones.
+    res.on('finish', () => {
+      adminPool.query('INSERT INTO impersonation_actions (impersonation_id, method, path, status) VALUES ($1, $2, $3, $4)',
+        [impersonation.id, req.method, req.originalUrl.slice(0, 300), res.statusCode]).catch((err) => console.error('[impersonation] log failed', err));
+    });
+    if (refused) return next(new HttpError(403, `Support sessions cannot ${refused}. Ask the business to do this themselves.`));
+  }
+  const mfaSetupRequired = !impersonation && m.require_mfa && needsMfa(permissions) && !m.totp_enabled_at;
   if (mfaSetupRequired && !MFA_SETUP_PATHS.some((p) => req.originalUrl.startsWith(p))) {
     return next(new HttpError(403, 'Your business requires two-factor sign-in. Set it up to continue.', { mfa_setup_required: true }));
   }
@@ -132,7 +147,9 @@ async function authenticateWith(req, _res, next, allowLocked, background = false
     tenantId: m.tenant_id,
     memberId: m.member_id,
     userId: m.user_id,
-    name: m.full_name,
+    name: impersonation ? `${impersonation.admin_name} (support) as ${m.full_name}` : m.full_name,
+    impersonation,
+    impersonationId: impersonation?.id || null,
     role: m.role,
     roleId: m.role_id,
     roleName: m.role === 'custom' ? m.custom_role_name : m.role,
@@ -147,6 +164,29 @@ async function authenticateWith(req, _res, next, allowLocked, background = false
     subscriptionStatus: m.subscription_status,
   };
   next();
+}
+
+// US-1302: what a support agent may not do while signed in as someone, as
+// [method or '*', path prefix, what it is]. These are the things that would
+// let support take over the account or move money or data out of it.
+const IMPERSONATION_REFUSED = [
+  ['*', '/api/auth/', 'change sign-in, passwords, two-factor or sessions'],
+  ['!GET', '/api/billing', 'change the plan or pay'],
+  ['!GET', '/api/api-keys', 'create or revoke API keys'],
+  ['!GET', '/api/webhook-endpoints', 'change webhooks'],
+  ['!GET', '/api/staff', 'add or change staff'],
+  ['!GET', '/api/data-requests', 'handle privacy requests'],
+  ['GET', '/api/data-requests/', 'download personal data'],
+  ['GET', '/api/customers/export/', 'export customer lists'],
+];
+const IMPERSONATION_ALLOWED = ['/api/auth/me', '/api/auth/impersonation/end', '/api/auth/logout'];
+export function impersonationRefuses(method, url) {
+  const path = url.split('?')[0];
+  if (IMPERSONATION_ALLOWED.includes(path)) return null;
+  const hit = IMPERSONATION_REFUSED.find(([m, prefix]) => path.startsWith(prefix)
+    && (m === '*' || (m === '!GET' ? method !== 'GET' : method === m))
+    && !(m === 'GET' && prefix === '/api/data-requests/' && !path.endsWith('/export')));
+  return hit ? hit[2] : null;
 }
 
 export function requireTenant(req, _res, next) {

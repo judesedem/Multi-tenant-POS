@@ -178,7 +178,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -848,6 +848,31 @@ export async function seed({ resetFirst = false } = {}) {
      WHERE status = 'paid' AND amount_cents > 0`);
   await adminPool.query(`INSERT INTO gateway_charges (reference, tenant_id, amount_cents, description, created_at)
     SELECT 'MOCK-SUB-0RPHAN01', id, 7900, 'renewal growth', now() - interval '6 days' FROM tenants WHERE slug = 'ama-cafe'`);
+  // US-1302: a finished support session at the café, with its request log.
+  await withAdmin(async (c) => {
+    const who = (await c.query(
+      `SELECT u.id AS admin_id, m.id AS member_id, m.tenant_id, mu.full_name FROM users u, memberships m JOIN users mu ON mu.id = m.user_id
+         JOIN tenants t ON t.id = m.tenant_id WHERE u.email = $1 AND t.slug = 'ama-cafe' AND m.role = 'owner' LIMIT 1`, [PLATFORM_ADMIN.email])).rows[0];
+    if (!who) return;
+    const imp = (await c.query(
+      `INSERT INTO impersonations (admin_user_id, admin_name, tenant_id, member_id, member_name, reason, started_at, expires_at, ended_at, ended_reason)
+       VALUES ($1, $2, $3, $4, $5, 'Ticket 1043: kitchen tickets for table 4 show the wrong modifiers',
+               now() - interval '3 days 2 hours', now() - interval '3 days 1 hour 30 minutes', now() - interval '3 days 1 hour 48 minutes', 'ended by support')
+       RETURNING id, started_at`, [who.admin_id, PLATFORM_ADMIN.name, who.tenant_id, who.member_id, who.full_name])).rows[0];
+    const steps = [['GET', '/api/auth/me', 200], ['GET', '/api/tables/floor', 200], ['GET', '/api/tables/kitchen', 200],
+      ['GET', '/api/modifiers', 200], ['POST', '/api/billing/subscribe', 403], ['GET', '/api/tables/kitchen', 200], ['POST', '/api/auth/impersonation/end', 204]];
+    for (const [i, [method, path, status]] of steps.entries()) {
+      await c.query(`INSERT INTO impersonation_actions (impersonation_id, method, path, status, at) VALUES ($1, $2, $3, $4, $5::timestamptz + make_interval(mins => $6))`,
+        [imp.id, method, path, status, imp.started_at, i * 2]);
+    }
+    for (const [action, details, mins] of [['support.impersonation_started', { as: who.full_name, reason: 'Ticket 1043: kitchen tickets for table 4 show the wrong modifiers', minutes: 30 }, 0],
+      ['support.impersonation_ended', { reason: 'ended by support', requests: steps.length }, 12]]) {
+      await c.query(`INSERT INTO audit_log (tenant_id, actor_name, action, entity, entity_id, details, impersonation_id, created_at)
+                     VALUES ($1, $2, $3, 'impersonation', $4, $5, $6, $7::timestamptz + make_interval(mins => $8))`,
+      [who.tenant_id, `${PLATFORM_ADMIN.name} (TillCloud support)`, action, String(imp.id), details, imp.id, imp.started_at, mins]);
+    }
+  });
+
   const today = new Date().toISOString().slice(0, 10);
   await computeMetrics(new Date(Date.now() - 179 * 86_400_000).toISOString().slice(0, 10), today);
 

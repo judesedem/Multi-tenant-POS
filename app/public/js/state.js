@@ -11,6 +11,20 @@ export function setToken(token) {
   else localStorage.removeItem('pos.token');
 }
 
+// US-1302: while a support agent is signed in as someone, their own platform
+// session is kept aside and restored when the support session ends.
+export function startSupportSession(token) {
+  if (state.token) localStorage.setItem('pos.platformToken', state.token);
+  setToken(token);
+}
+export function restorePlatformToken() {
+  const t = localStorage.getItem('pos.platformToken');
+  if (!t) return false;
+  localStorage.removeItem('pos.platformToken');
+  setToken(t);
+  return true;
+}
+
 export function can(permission) {
   return Boolean(state.me?.permissions?.includes(permission));
 }

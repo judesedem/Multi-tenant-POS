@@ -21,9 +21,9 @@ export function tx(req, fn) {
 /** Append an audit event (US-1201). Must be called with a tenant-bound client. */
 export async function audit(client, req, action, entity = '', entityId = '', details = {}) {
   await client.query(
-    `INSERT INTO audit_log (tenant_id, member_id, actor_name, action, entity, entity_id, details)
-     VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6)`,
-    [req.auth?.memberId || null, req.auth?.name || 'system', action, entity, String(entityId || ''), details],
+    `INSERT INTO audit_log (tenant_id, member_id, actor_name, action, entity, entity_id, details, impersonation_id)
+     VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7)`,
+    [req.auth?.memberId || null, req.auth?.name || 'system', action, entity, String(entityId || ''), details, req.auth?.impersonationId || null],
   );
 }
 
