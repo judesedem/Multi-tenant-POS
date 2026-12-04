@@ -27,6 +27,7 @@ const ROUTES = {
   'stock-counts': { load: () => import('./views/stockCounts.js'), perm: 'inventory.manage' },
   'stock-transfers': { load: () => import('./views/stockTransfers.js'), perm: 'inventory.manage' },
   reports: { load: () => import('./views/reports.js'), label: 'Reports', perm: 'reports.view' },
+  analytics: { load: () => import('./views/analytics.js'), perm: 'reports.view' },
   staff: { load: () => import('./views/staff.js'), label: 'Staff', perm: 'staff.manage' },
   settings: { load: () => import('./views/settings.js'), label: 'Settings', perm: null },
   platform: { load: () => import('./views/platform.js'), label: 'Platform', platform: true },
