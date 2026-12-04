@@ -6,6 +6,7 @@ import { requirePlatformAdmin } from '../auth.js';
 import { notFound, str, uuid } from '../http.js';
 import { parseSchedule, retrySchedule, runDunning } from '../billing.js';
 import { computeMetrics, metricsSummary, reconciliation } from '../metrics.js';
+import { endImpersonation, listImpersonations, startImpersonation } from '../impersonation.js';
 
 const router = Router();
 router.use(requirePlatformAdmin);
@@ -99,6 +100,38 @@ router.post('/metrics/refresh', async (_req, res) => {
 
 router.get('/reconciliation', async (req, res) => {
   res.json(await reconciliation(span(req.query.days, 30)));
+});
+
+// ---------------------------------------------------------------- impersonation (US-1302)
+
+router.get('/tenants/:id/members', async (req, res) => {
+  const id = uuid(req.params.id);
+  res.json((await adminPool.query(
+    `SELECT m.id, u.full_name AS name, u.email, coalesce(r.name, m.role) AS role FROM memberships m
+       JOIN users u ON u.id = m.user_id LEFT JOIN roles r ON r.id = m.role_id
+      WHERE m.tenant_id = $1 AND m.active ORDER BY m.role = 'owner' DESC, u.full_name`, [id])).rows);
+});
+
+router.get('/impersonations', async (_req, res) => {
+  res.json(await listImpersonations());
+});
+
+router.post('/impersonations', async (req, res) => {
+  const b = req.body || {};
+  res.status(201).json(await startImpersonation(req, { tenantId: uuid(b.tenant_id, 'tenant_id'), memberId: uuid(b.member_id, 'member_id'),
+    reason: b.reason, minutes: b.minutes }));
+});
+
+router.get('/impersonations/:id/actions', async (req, res) => {
+  const id = uuid(req.params.id);
+  res.json((await adminPool.query(
+    'SELECT method, path, status, at FROM impersonation_actions WHERE impersonation_id = $1 ORDER BY at, id', [id])).rows);
+});
+
+router.post('/impersonations/:id/end', async (req, res) => {
+  const imp = await endImpersonation(uuid(req.params.id), 'ended by platform team', `${req.auth.name} (TillCloud support)`);
+  if (!imp) throw notFound('No active impersonation with that id');
+  res.json({ ended: true });
 });
 
 router.post('/tenants/:id/suspend', (req, res) => setStatus(req, res, 'suspended'));

@@ -1,4 +1,4 @@
-import { state, setToken, tenantKey } from './state.js';
+import { state, setToken, tenantKey, restorePlatformToken } from './state.js';
 
 export class ApiError extends Error {
   constructor(status, data) {
@@ -39,6 +39,10 @@ export async function api(path, { method = 'GET', body, raw = false } = {}) {
     if (data.locked) {
       // US-207: idle lock. Keep the token: it can still be unlocked with a PIN.
       window.dispatchEvent(new CustomEvent('pos:locked'));
+    } else if (restorePlatformToken()) {
+      // US-1302: the support session ran out; back to the platform console.
+      location.hash = '#/platform';
+      location.reload();
     } else {
       setToken(null);
       window.dispatchEvent(new CustomEvent('pos:signed-out'));

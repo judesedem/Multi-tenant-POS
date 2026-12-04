@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { endImpersonation } from '../impersonation.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
@@ -286,7 +287,15 @@ router.post('/pin', authenticateAllowLocked, requireTenant, async (req, res) => 
 router.use(authenticate);
 
 router.post('/logout', async (req, res) => {
+  if (req.auth.impersonationId) await endImpersonation(req.auth.impersonationId, 'signed out', req.auth.name);
   await revokeSessions('id = $1', [req.auth.sessionId], 'signed out');
+  res.status(204).end();
+});
+
+// US-1302: the support agent ends their session as someone else.
+router.post('/impersonation/end', async (req, res) => {
+  if (!req.auth.impersonationId) throw new HttpError(400, 'This is not a support session');
+  await endImpersonation(req.auth.impersonationId, 'ended by support', req.auth.name);
   res.status(204).end();
 });
 
@@ -420,6 +429,9 @@ router.get('/me', async (req, res) => {
     permissions: req.auth.permissions,
     is_platform_admin: req.auth.isPlatformAdmin,
     subscription_ok: req.auth.subscriptionOk,
+    impersonation: req.auth.impersonation
+      ? { by: req.auth.impersonation.admin_name, reason: req.auth.impersonation.reason, expires_at: req.auth.impersonation.expires_at }
+      : null,
     ...data,
   });
 });

@@ -1,5 +1,5 @@
 import { api, flushQueue, queuedSales, ping } from './api.js';
-import { state, setToken, can, currentRegister } from './state.js';
+import { state, setToken, can, currentRegister, restorePlatformToken } from './state.js';
 import { esc, pinPad, toast, errorToast } from './ui.js';
 
 const ROUTES = {
@@ -123,7 +123,11 @@ function renderShell(root, active) {
   const trial = !platform && me.tenant.subscription_status === 'trialing'
     ? Math.ceil((new Date(me.tenant.trial_ends_at) - Date.now()) / 86_400_000) : null;
   let banner = '';
-  if (!platform && !me.subscription_ok) {
+  if (!platform && me.impersonation) {
+    banner = `<div class="banner danger" data-support>Support session: you are signed in as <b>${esc(me.user.name.replace(/^.* as /, ''))}</b>
+      until ${esc(new Date(me.impersonation.expires_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}. Everything you do is recorded.
+      <button class="btn sm" data-end-support>End support session</button></div>`;
+  } else if (!platform && !me.subscription_ok) {
     banner = me.tenant.subscription_status === 'canceled'
       ? `<div class="banner danger">Your subscription has ended. Selling is paused until you <a href="#/settings">choose a plan</a>.</div>`
       : `<div class="banner danger">Your free trial has ended. Selling is paused until you <a href="#/settings">choose a plan</a>.</div>`;
@@ -144,7 +148,7 @@ function renderShell(root, active) {
             <span class="net ${state.online ? 'online' : 'offline'}" data-net></span>
             ${!platform && reg ? `<span class="badge" title="This device">${esc(reg.name)}</span>` : ''}
             <a class="who" href="#/account" title="My account: two-factor sign-in and devices"><b>${esc(me.user.name)}</b><span>${platform ? 'platform admin' : esc(me.user.role_name || me.user.role)}</span></a>
-            ${!platform ? '<button class="btn sm" data-switch title="Switch user with a PIN">Switch user</button>' : ''}
+            ${!platform && !me.impersonation ? '<button class="btn sm" data-switch title="Switch user with a PIN">Switch user</button>' : ''}
             <button class="btn sm ghost" data-signout>Sign out</button>
           </div>
         </header>
@@ -155,6 +159,12 @@ function renderShell(root, active) {
   updateNet();
   root.querySelector('[data-signout]').addEventListener('click', signOut);
   root.querySelector('[data-switch]')?.addEventListener('click', switchUser);
+  root.querySelector('[data-end-support]')?.addEventListener('click', async () => {
+    await api('/auth/impersonation/end', { method: 'POST' }).catch(() => {});
+    if (!restorePlatformToken()) setToken(null);
+    location.hash = '#/platform';
+    location.reload();
+  });
 }
 
 function updateNet() {
