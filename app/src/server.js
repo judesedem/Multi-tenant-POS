@@ -42,6 +42,7 @@ import { syncAllShops } from './ecommerce.js';
 import domainRoutes, { branding } from './routes/domains.js';
 import { runDomainJobs } from './domains.js';
 import helpRoutes from './routes/help.js';
+import headOfficeRoutes from './routes/headOffice.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
 import { tx } from './http.js';
@@ -114,6 +115,7 @@ export function createApp() {
   app.use('/api/campaigns', campaignRoutes);
   app.use('/api/accounting', accountingRoutes);
   app.use('/api/ecommerce', ecommerceRoutes);
+  app.use('/api/head-office', headOfficeRoutes);
   app.use('/api/domains', requireFeature('custom_domains'), domainRoutes);
   app.use('/api/purchasing', purchasingRoutes);
   app.use('/api/customers', customerRoutes);
@@ -135,6 +137,8 @@ export function createApp() {
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, _next) => {
     if (err.type === 'entity.parse.failed') err = new HttpError(400, 'Request body is not valid JSON');
+    // US-1401: row-level security refused a write (another store's rows).
+    if (err.code === '42501' && /row-level security/.test(err.message)) err = new HttpError(403, 'You do not have access to that store');
     const status = err.status || 500;
     if (status >= 500) console.error(`[error] ${req.method} ${req.path}`, err);
     res.status(status).json({ error: status >= 500 ? 'Something went wrong on our side' : err.message, ...(err.details || {}) });

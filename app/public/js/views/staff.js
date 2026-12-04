@@ -20,6 +20,10 @@ const GROUPS = [
 
 export async function render(root) {
   const [staff, roles] = await Promise.all([api('/staff'), api('/roles')]);
+  // US-1401: store access.
+  const multiStore = state.me.stores.length > 1 || Boolean(state.me.user.store_ids);
+  const storesText = (s) => (s.role === 'owner' || !s.store_ids ? '<span class="muted">All</span>'
+    : esc(s.store_ids.map((id) => state.me.stores.find((x) => x.id === id)?.name || 'another store').join(', ')));
   const isOwner = state.me.user.role === 'owner';
   const mine = new Set(state.me.permissions);
   // A manager can only hand out roles within their own permissions (the server checks too).
@@ -41,10 +45,11 @@ export async function render(root) {
   root.innerHTML = `
     <div class="row between"><h1>Staff</h1><button class="btn primary" data-add>Add staff member</button></div>
     <div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Till PIN</th><th>Two-factor</th><th class="num">Signed in on</th><th>Since</th><th>Status</th></tr></thead>
+      <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Stores</th><th>Till PIN</th><th>Two-factor</th><th class="num">Signed in on</th><th>Since</th><th>Status</th></tr></thead>
       <tbody>${staff.map((s) => `<tr class="clickable" data-id="${s.id}">
         <td><b>${esc(s.full_name)}</b>${s.id === state.me.user.member_id ? ' <span class="muted small">(you)</span>' : ''}</td>
         <td>${esc(s.email)}</td><td>${statusBadge(s.role_name, s.role === 'owner' ? 'brand' : s.role === 'custom' ? 'warn' : '')}</td>
+        <td class="small">${storesText(s)}</td>
         <td>${s.has_pin ? 'set' : '<span class="muted">none</span>'}</td>
         <td>${s.mfa_enabled ? statusBadge('on', 'ok') : needsMfa(s) && state.me.tenant.require_mfa
           ? statusBadge('required', 'warn') : '<span class="muted">off</span>'}</td>
@@ -109,6 +114,12 @@ export async function render(root) {
         <label class="field"><span>Role</span><select name="role" ${s.role === 'owner' && !isOwner ? 'disabled' : ''}>${roleOptions(current(s))}</select></label>
         <label class="field"><span>New till PIN (leave blank to keep)</span><input type="password" name="pin" inputmode="numeric" pattern="\\d{4,6}" autocomplete="off"></label>
         <label class="checkbox"><input type="checkbox" name="active" ${s.active ? 'checked' : ''}> Active (can sign in)</label>
+        ${multiStore && s.role !== 'owner' ? `<fieldset class="field" data-stores><legend>Stores they can see</legend>
+          ${state.me.user.store_ids ? '' : `<label class="radio"><input type="radio" name="scope" value="all" ${s.store_ids ? '' : 'checked'}> All stores, including new ones</label>`}
+          <label class="radio"><input type="radio" name="scope" value="some" ${s.store_ids || state.me.user.store_ids ? 'checked' : ''}> Only these:</label>
+          <div class="row" style="flex-wrap:wrap;padding-left:1.5rem">${state.me.stores.map((st) => `<label class="checkbox"><input type="checkbox" name="store" value="${st.id}"
+            ${s.store_ids?.includes(st.id) ? 'checked' : ''}> ${esc(st.name)}</label>`).join('')}</div>
+          <p class="muted small">Sales, reports, stock and tills of other stores are hidden from them.</p></fieldset>` : ''}
         <p class="muted small">Signed in on ${s.active_sessions} device${s.active_sessions === 1 ? '' : 's'} · two-factor sign-in ${s.mfa_enabled ? 'on' : 'off'}</p>
         <p class="error-text" data-err></p></form>`,
       foot: `${s.active_sessions && s.id !== state.me.user.member_id ? '<button class="btn danger" data-revoke>Sign out of all devices</button>' : ''}
@@ -128,7 +139,10 @@ export async function render(root) {
         if (!f.reportValidity()) return;
         const v = formValues(f);
         try {
-          await api(`/staff/${s.id}`, { method: 'PUT', body: { ...roleBody(v.role || current(s)), active: v.active, pin: v.pin || undefined } });
+          const scope = f.querySelector('[name=scope]:checked')?.value;
+          const storeIds = scope === 'all' ? null : scope === 'some' ? [...f.querySelectorAll('[name=store]:checked')].map((x) => x.value) : undefined;
+          if (scope === 'some' && !storeIds.length) throw new Error('Choose at least one store');
+          await api(`/staff/${s.id}`, { method: 'PUT', body: { ...roleBody(v.role || current(s)), active: v.active, pin: v.pin || undefined, store_ids: storeIds } });
           close();
           toast('Saved', 'ok');
           render(root);

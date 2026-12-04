@@ -115,6 +115,8 @@ const TENANTS = [
       { name: 'Ngozi Eze', email: 'ngozi@healthplus.test', role: 'manager', pin: '2222' },
       { name: 'Tunde Bello', email: 'tunde@healthplus.test', role: 'cashier', pin: '3333' },
       { name: 'Aisha Musa', email: 'aisha@healthplus.test', role: 'readonly' },
+      // US-1401: a store manager who sees only Ikeja.
+      { name: 'Femi Adeyemi', email: 'femi@healthplus.test', role: 'manager', stores: ['Ikeja'] },
     ],
     stores: [{ name: 'Lekki', registers: ['Front counter'] }, { name: 'Ikeja', registers: ['Counter 1'] }],
     salesPerDay: [20, 35],
@@ -224,7 +226,7 @@ async function seedTenant(def, index) {
       const m = (await q(`INSERT INTO memberships (tenant_id, user_id, role, pin_hash, created_at)
                           VALUES ($1, $2, $3, $4, $5) RETURNING id`,
       [tid, user.id, s.role, s.pin ? await bcrypt.hash(s.pin, 10) : null, createdAt])).rows[0];
-      members.push({ id: m.id, role: s.role, name: s.name });
+      members.push({ id: m.id, role: s.role, name: s.name, stores: s.stores });
     }
     // US-203: an example custom role for shops (assign it from the Staff screen).
     if (['retail', 'cafe'].includes(def.business_type)) {
@@ -232,7 +234,7 @@ async function seedTenant(def, index) {
                VALUES ($1, 'Supervisor', 'Senior cashier who can approve refunds and discounts on the shop floor', $2, 25, $3)`,
       [tid, ['approve', 'pos.sell', 'reports.view', 'sales.refund', 'sales.view', 'shift.operate'], createdAt]);
     }
-    const sellers = members.filter((m) => ['owner', 'manager', 'cashier'].includes(m.role));
+    const sellers = members.filter((m) => ['owner', 'manager', 'cashier'].includes(m.role) && !m.stores);
     const cashiers = sellers.filter((m) => m.role !== 'owner');
     const manager = members.find((m) => m.role === 'manager') || members[0];
 
@@ -245,6 +247,9 @@ async function seedTenant(def, index) {
         const id = si === 0 && ri === 0 ? base.registerId
           : (await q('INSERT INTO registers (tenant_id, store_id, name) VALUES ($1, $2, $3) RETURNING id', [tid, storeId, name])).rows[0].id;
         registers.push({ id, storeId, name, busy: si === 0 ? 1 : 0.6 });
+      }
+      for (const m of members.filter((x) => x.stores?.includes(s.name))) {
+        await q('UPDATE memberships SET store_ids = array_append(coalesce(store_ids, \'{}\'), $2) WHERE id = $1', [m.id, storeId]);
       }
     }
 
@@ -1067,7 +1072,7 @@ Demo logins (password for every staff account: ${DEMO_PASSWORD})
   Platform admin ... ${PLATFORM_ADMIN.email} / ${PLATFORM_ADMIN.password}
   kofis-corner ..... kofi@kofis-corner.test (owner)  abena@ (manager)  yaw@ (cashier)
   ama-cafe ......... ama@ama-cafe.test (owner)  kwame@ (manager)  esi@ / nana@ (cashiers)
-  healthplus ....... chidi@healthplus.test (owner)  ngozi@ (manager)  tunde@ (cashier)
+  healthplus ....... chidi@healthplus.test (owner)  ngozi@ (manager)  tunde@ (cashier)  femi@ (manager, Ikeja only)
   bella-salon ...... bella@bella-salon.test (tenant is SUSPENDED, login is refused)
   Two businesses ... efua@books-and-tax.test (accountant at kofis-corner and ama-cafe)
 Till PINs: owner 1111, manager 2222, cashier 3333 (ama-cafe also has 4444)`);
