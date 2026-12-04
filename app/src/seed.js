@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { adminPool, withAdmin, closePools } from './db.js';
 import { migrate } from './migrate.js';
 import { provisionTenant } from './provision.js';
+import { encryptSecret } from './mfa.js';
+import { computeMetrics } from './metrics.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned } from '../public/shared/calc.js';
 
 export const DEMO_PASSWORD = 'password123';
@@ -176,7 +178,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -532,6 +534,74 @@ async function seedTenant(def, index) {
       if (recent[5]) await momo({ ...recent[5], sold_at: new Date(recent[5].sold_at.getTime() + 3_600_000) }, 'successful', null);
     }
 
+    // Offline cards (US-903): the shop and the café accept cards offline up to
+    // a limit; one card taken offline yesterday was declined when charged.
+    if (['retail', 'cafe'].includes(def.business_type)) {
+      await q('UPDATE tenants SET offline_card_limit_cents = $2 WHERE id = $1', [tid, def.business_type === 'retail' ? 20_000 : 15_000]);
+      const p = (await q(
+        `SELECT p.id, p.sale_id FROM payments p JOIN sales s ON s.id = p.sale_id
+          WHERE s.tenant_id = $1 AND p.method = 'card' AND s.kind = 'sale' AND p.amount_cents < 15000
+            AND s.sold_at BETWEEN now() - interval '30 hours' AND now() - interval '20 hours'
+          ORDER BY s.sold_at LIMIT 1`, [tid])).rows[0];
+      if (p) {
+        await q('UPDATE sales SET offline = true WHERE id = $1', [p.sale_id]);
+        await q(`UPDATE payments SET capture_status = 'failed', capture_attempts = 1, reference = 'OFFLINE-CARD',
+                        capture_error = 'The card was declined when the payment was captured' WHERE id = $1`, [p.id]);
+      }
+    }
+
+    // Register heartbeats (US-904): tills with an open shift reported in a
+    // moment ago, except the café's Patio till, which went quiet with 3
+    // offline sales on it (managers were alerted).
+    await q(`UPDATE registers r SET last_seen_at = now() - (random() * interval '50 seconds'),
+                    last_seen_by = (SELECT opened_by FROM shifts sh WHERE sh.register_id = r.id AND sh.closed_at IS NULL LIMIT 1)
+              WHERE r.tenant_id = $1 AND EXISTS (SELECT 1 FROM shifts sh WHERE sh.register_id = r.id AND sh.closed_at IS NULL)`, [tid]);
+    if (def.business_type === 'cafe') {
+      await q(`UPDATE registers SET last_seen_at = now() - interval '47 minutes', queued_sales = 3,
+                      silence_alerted_at = now() - interval '17 minutes' WHERE tenant_id = $1 AND name = 'Patio'`, [tid]);
+    }
+
+    // Webhooks (US-1002): the corner shop once fed its online store's stock
+    // from TillCloud. The endpoint is switched off so the demo never calls
+    // out, but its delivery log shows successes, a retry and a failure.
+    if (def.business_type === 'retail') {
+      const ep = (await q(`INSERT INTO webhook_endpoints (tenant_id, url, description, events, secret_enc, active, created_at)
+         VALUES ($1, 'https://shop.example.com/hooks/tillcloud', 'Online store stock sync', ARRAY['stock.changed', 'sale.created'], $2, false,
+                 now() - interval '20 days') RETURNING id`, [tid, encryptSecret(`whsec_${crypto.randomBytes(24).toString('base64url')}`)])).rows[0];
+      const hist = [
+        ['sale.created', 'succeeded', 1, 200, '', '3 days'], ['stock.changed', 'succeeded', 1, 200, '', '3 days'],
+        ['stock.changed', 'succeeded', 3, 200, '', '2 days'], ['sale.created', 'failed', 6, 502, 'HTTP 502', '2 days'],
+        ['stock.changed', 'failed', 6, null, 'No answer within 10 s', '1 day'],
+      ];
+      for (const [type, status, attempts, code, err, ago] of hist) {
+        const id = crypto.randomUUID();
+        await q(`INSERT INTO webhook_deliveries (tenant_id, endpoint_id, event_id, event_type, payload, status, attempts, last_status_code,
+                   last_error, last_duration_ms, created_at, delivered_at, next_attempt_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() - $11::interval,
+                   CASE WHEN $6::text = 'succeeded' THEN now() - $11::interval END, now() - $11::interval)`,
+        [tid, ep.id, id, type, JSON.stringify({ id, type, business_id: tid, data: {} }), status, attempts, code, err,
+          err.startsWith('No answer') ? 10000 : 180, ago]);
+      }
+    }
+
+    // Privacy requests (US-1205): at the corner shop, a regular asked for a
+    // copy of their data (identity checked, due in 3 weeks), and a request
+    // from someone the shop holds nothing about was rejected.
+    if (def.business_type === 'retail') {
+      const regular = (await q('SELECT id, name, email, phone FROM customers WHERE tenant_id = $1 ORDER BY created_at LIMIT 1', [tid])).rows[0];
+      if (regular) {
+        await q(`INSERT INTO data_requests (tenant_id, kind, customer_id, subject_name, subject_contact, channel, identity_verified, note,
+                                            received_at, due_at)
+                 VALUES ($1, 'access', $2, $3, $4, 'email', true, 'Asked by email; confirmed with a code sent to the phone on file',
+                         now() - interval '9 days', now() + interval '21 days')`,
+        [tid, regular.id, regular.name, regular.email || regular.phone]);
+      }
+      await q(`INSERT INTO data_requests (tenant_id, kind, subject_name, subject_contact, channel, status, outcome, received_at, due_at, completed_at)
+               VALUES ($1, 'deletion', 'Kwesi Mensah', '+233 24 555 0199', 'phone', 'rejected',
+                       '{"reason": "No customer record with this name or phone number"}', now() - interval '40 days', now() - interval '10 days',
+                       now() - interval '38 days')`, [tid]);
+    }
+
     // Price lists (US-306), set up after the trading history above: trade
     // prices at the corner shop for two regulars, and dearer airport prices
     // at the café's Airport City store.
@@ -619,10 +689,31 @@ async function seedTenant(def, index) {
         const start = new Date(trialEnds.getTime() + (Math.floor(def.created_days_ago / 30) - m) * 30 * 86_400_000);
         if (start > now) break;
         const failed = def.subscription_status === 'past_due' && m === 0;
-        await q(`INSERT INTO subscription_invoices (tenant_id, plan_code, amount_cents, status, period_start, period_end, reference, created_at)
-                 VALUES ($1, $2, $3, $4, $5::date, $5::date + interval '1 month', $6, $5)`,
-        [tid, plan.code, plan.price_cents, failed ? 'failed' : 'paid', start, `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`]);
+        await q(`INSERT INTO subscription_invoices (tenant_id, plan_code, amount_cents, subtotal_cents, status, period_start, period_end, reference, created_at, kind, lines)
+                 VALUES ($1, $2, $3, $3, $4, $5::date, $5::date + interval '1 month', $6, $5, $7, $8)`,
+        [tid, plan.code, plan.price_cents, failed ? 'uncollectible' : 'paid', start, failed ? 'No charge' : `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+          m === Math.floor(def.created_days_ago / 30) ? 'new' : 'renewal',
+          JSON.stringify([{ description: `${plan.name} plan, one month`, amount_cents: plan.price_cents }])]);
       }
+      await q(`UPDATE subscription_invoices SET paid_at = created_at WHERE tenant_id = $1 AND status = 'paid'`, [tid]);
+      if (def.subscription_status === 'past_due') {
+        // US-1105: dunning ran its course (3 retries) before the suspension below.
+        await q(`UPDATE subscription_invoices SET status = 'uncollectible', paid_at = NULL, reference = 'No charge', attempts = 4,
+                        last_error = 'Card declined: insufficient funds'
+                  WHERE id = (SELECT id FROM subscription_invoices WHERE tenant_id = $1 ORDER BY period_start DESC LIMIT 1)`, [tid]);
+        await q("UPDATE tenants SET past_due_since = now() - interval '9 days' WHERE id = $1", [tid]);
+      }
+      if (def.slug === 'healthplus') {
+        // US-1105: this month's charge failed yesterday and is being retried.
+        await q(`UPDATE subscription_invoices SET status = 'failed', attempts = 1, paid_at = NULL, reference = 'No charge',
+                        last_error = 'Card expired', next_retry_at = now() + interval '2 days'
+                  WHERE id = (SELECT id FROM subscription_invoices WHERE tenant_id = $1 ORDER BY period_start DESC LIMIT 1)`, [tid]);
+        await q("UPDATE tenants SET subscription_status = 'past_due', past_due_since = now() - interval '1 day' WHERE id = $1", [tid]);
+      }
+      // US-1104: the current billing period is the latest invoice's.
+      await q(`UPDATE tenants t SET current_period_start = i.period_start, current_period_end = i.period_end
+                 FROM (SELECT period_start, period_end FROM subscription_invoices WHERE tenant_id = $1 ORDER BY period_start DESC LIMIT 1) i
+                WHERE t.id = $1`, [tid]);
     }
     if (def.suspended) {
       await q("UPDATE tenants SET status = 'suspended' WHERE id = $1", [tid]);
@@ -748,6 +839,17 @@ export async function seed({ resetFirst = false } = {}) {
     console.log(`[seed] ${r.slug}: ${r.sales} sales, ${r.refunds} refunds, ${r.products} products, ` +
       `${r.registers} registers, ${r.staff} staff, ${r.stocked} stock levels, ${r.orders} purchase orders (${((Date.now() - started) / 1000).toFixed(1)}s)`);
   }
+
+  // US-1106: the payment provider's record of every subscription charge, plus
+  // one charge that has no paid invoice (the app failed after charging), which
+  // the reconciliation report flags. Then 180 days of daily metrics.
+  await adminPool.query(`INSERT INTO gateway_charges (reference, tenant_id, amount_cents, description, created_at)
+    SELECT reference, tenant_id, amount_cents, kind || ' ' || plan_code, paid_at FROM subscription_invoices
+     WHERE status = 'paid' AND amount_cents > 0`);
+  await adminPool.query(`INSERT INTO gateway_charges (reference, tenant_id, amount_cents, description, created_at)
+    SELECT 'MOCK-SUB-0RPHAN01', id, 7900, 'renewal growth', now() - interval '6 days' FROM tenants WHERE slug = 'ama-cafe'`);
+  const today = new Date().toISOString().slice(0, 10);
+  await computeMetrics(new Date(Date.now() - 179 * 86_400_000).toISOString().slice(0, 10), today);
 
   console.log(`
 Demo logins (password for every staff account: ${DEMO_PASSWORD})

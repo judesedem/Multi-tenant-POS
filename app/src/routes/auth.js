@@ -395,7 +395,7 @@ router.get('/me', async (req, res) => {
     const tenant = (await client.query(
       `SELECT t.id, t.slug, t.name, t.business_type, t.currency, t.timezone, t.address, t.phone, t.receipt_header,
               t.receipt_footer, t.allow_negative_stock, t.require_mfa, t.idle_lock_minutes, t.loyalty_enabled, t.loyalty_points_per_unit,
-              t.loyalty_point_value_cents, t.loyalty_min_redeem_points, t.loyalty_max_redeem_pct, t.status, t.plan_code, t.subscription_status, t.trial_ends_at, p.name AS plan_name
+              t.loyalty_point_value_cents, t.loyalty_min_redeem_points, t.loyalty_max_redeem_pct, t.offline_card_limit_cents, t.status, t.plan_code, t.subscription_status, t.trial_ends_at, p.name AS plan_name
          FROM tenants t JOIN plans p ON p.code = t.plan_code`,
     )).rows[0];
     // has_tables (US-409): the store uses table service, so the till shows Tables and Kitchen.

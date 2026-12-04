@@ -18,6 +18,8 @@ const ROUTES = {
   products: { load: () => import('./views/products.js'), label: 'Products', perm: 'products.manage' },
   modifiers: { load: () => import('./views/modifiers.js'), perm: 'products.manage' },
   'price-lists': { load: () => import('./views/priceLists.js'), perm: 'products.manage' },
+  privacy: { load: () => import('./views/privacy.js'), perm: 'settings.manage' },
+  registers: { load: () => import('./views/registers.js'), perm: 'reports.view' },
   customers: { load: () => import('./views/customers.js'), label: 'Customers', perm: 'customers.manage' },
   inventory: { load: () => import('./views/inventory.js'), label: 'Inventory', perm: 'inventory.manage' },
   purchasing: { load: () => import('./views/purchasing.js'), label: 'Purchasing', perm: 'inventory.manage' },
@@ -25,6 +27,7 @@ const ROUTES = {
   staff: { load: () => import('./views/staff.js'), label: 'Staff', perm: 'staff.manage' },
   settings: { load: () => import('./views/settings.js'), label: 'Settings', perm: null },
   platform: { load: () => import('./views/platform.js'), label: 'Platform', platform: true },
+  metrics: { load: () => import('./views/metrics.js'), label: 'Metrics', platform: true },
   // My account: two-factor sign-in and sessions. Reached from the name in the top bar.
   account: { load: () => import('./views/account.js'), both: true },
 };
@@ -121,7 +124,12 @@ function renderShell(root, active) {
     ? Math.ceil((new Date(me.tenant.trial_ends_at) - Date.now()) / 86_400_000) : null;
   let banner = '';
   if (!platform && !me.subscription_ok) {
-    banner = `<div class="banner danger">Your free trial has ended. Selling is paused until you <a href="#/settings">choose a plan</a>.</div>`;
+    banner = me.tenant.subscription_status === 'canceled'
+      ? `<div class="banner danger">Your subscription has ended. Selling is paused until you <a href="#/settings">choose a plan</a>.</div>`
+      : `<div class="banner danger">Your free trial has ended. Selling is paused until you <a href="#/settings">choose a plan</a>.</div>`;
+  } else if (!platform && me.tenant.subscription_status === 'past_due') {
+    banner = `<div class="banner danger">Your last subscription payment failed. We will retry it, but to avoid the account being suspended
+      <a href="#/settings">update your card or pay now</a>.</div>`;
   } else if (trial !== null && trial <= 7) {
     banner = `<div class="banner warn">${trial} day${trial === 1 ? '' : 's'} left in your free trial. <a href="#/settings">Choose a plan</a></div>`;
   }
@@ -218,6 +226,16 @@ setInterval(() => {
     api('/auth/me').catch(() => {});
   }
 }, 15_000);
+
+// US-904: a device that is a register reports in every minute (also while
+// locked), with the number of offline sales it is holding.
+function registerHeartbeat() {
+  const reg = state.me?.scope === 'tenant' && can('pos.sell') ? currentRegister() : null;
+  if (!reg || !state.online) return;
+  api(`/registers/${reg.id}/heartbeat`, { method: 'POST', body: { queued_sales: queuedSales().length, app_version: '1' } }).catch(() => {});
+}
+setInterval(registerHeartbeat, 60_000);
+setTimeout(registerHeartbeat, 5_000);
 
 window.addEventListener('pos:locked', lock);
 window.addEventListener('pos:mfa-setup', () => { if (!location.hash.startsWith('#/account')) loadMe().then(() => go('account')).catch(() => {}); });

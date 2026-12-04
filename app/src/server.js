@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { adminPool } from './db.js';
-import { authenticate, requireTenant } from './auth.js';
+import { authenticate, authenticateBackground, requireTenant } from './auth.js';
 import { HttpError } from './http.js';
 import authRoutes from './routes/auth.js';
 import settingsRoutes from './routes/settings.js';
@@ -17,9 +17,19 @@ import customerRoutes from './routes/customers.js';
 import priceListRoutes from './routes/priceLists.js';
 import modifierRoutes from './routes/modifiers.js';
 import tableRoutes from './routes/tables.js';
+import registerRoutes, { checkSilentRegisters, heartbeat } from './routes/registers.js';
 import momoRoutes, { momoWebhook } from './routes/momo.js';
 import { reconcilePending } from './momo.js';
+import { capturePending } from './acquirer.js';
 import platformRoutes from './routes/platform.js';
+import apiKeyRoutes, { apiKeyAuth, rateLimit } from './routes/apiKeys.js';
+import webhookRoutes from './routes/webhooks.js';
+import { deliverDue } from './webhooks.js';
+import { renewSubscriptions, runDunning } from './billing.js';
+import { recordMetrics } from './metrics.js';
+import dataRequestRoutes, { dataRequestHousekeeping } from './routes/dataRequests.js';
+import { openapi } from './openapi.js';
+import { tx } from './http.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 
@@ -43,6 +53,26 @@ export function createApp() {
   });
 
   app.post('/api/webhooks/momo', momoWebhook);
+  // US-904: background heartbeat; accepted on a locked screen and not counted as activity.
+  app.post('/api/registers/:id/heartbeat', authenticateBackground, requireTenant, heartbeat);
+  // US-1001: the public REST API, by API key only, with each key's permissions
+  // and rate limit. It reuses the app's own handlers and permission checks.
+  app.get('/api/v1/openapi.json', (_req, res) => res.json(openapi()));
+  const v1 = express.Router();
+  v1.use(apiKeyAuth, rateLimit);
+  v1.get('/stores', async (req, res) => res.json(await tx(req, async (c) => {
+    const stores = (await c.query('SELECT id, name, address FROM stores WHERE active ORDER BY created_at')).rows;
+    const regs = (await c.query('SELECT id, store_id, name FROM registers WHERE active ORDER BY created_at')).rows;
+    return stores.map((st) => ({ ...st, registers: regs.filter((r) => r.store_id === st.id).map(({ id, name }) => ({ id, name })) }));
+  })));
+  v1.use('/products', productRoutes);
+  v1.use('/inventory', inventoryRoutes);
+  v1.use('/customers', customerRoutes);
+  v1.use('/sales', salesRoutes);
+  v1.use('/reports', reportRoutes);
+  v1.use((_req, _res, next) => next(new HttpError(404, 'Not found: see /api/v1/openapi.json')));
+  app.use('/api/v1', v1);
+
   app.use('/api/auth', authRoutes);
   app.use('/api/platform', authenticate, platformRoutes);
   app.use('/api', authenticate, requireTenant);
@@ -58,6 +88,10 @@ export function createApp() {
   app.use('/api/modifiers', modifierRoutes);
   app.use('/api/tables', tableRoutes);
   app.use('/api/momo', momoRoutes);
+  app.use('/api/registers', registerRoutes);
+  app.use('/api/api-keys', apiKeyRoutes);
+  app.use('/api/webhook-endpoints', webhookRoutes);
+  app.use('/api/data-requests', dataRequestRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
   app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));
@@ -78,4 +112,20 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   app.listen(config.port, () => console.log(`[server] TillCloud POS listening on :${config.port}`));
   // US-503: catch lost mobile money webhooks and expire unanswered requests.
   setInterval(() => reconcilePending().catch((err) => console.error('[momo] reconciliation failed', err)), 30_000).unref();
+  // US-904: alert managers about registers in use that stopped reporting in.
+  setInterval(() => checkSilentRegisters().catch((err) => console.error('[registers] check failed', err)), 60_000).unref();
+  // US-903: capture offline card payments once the gateway can be reached.
+  setInterval(() => capturePending().catch((err) => console.error('[cards] capture failed', err)), 30_000).unref();
+  // US-1002: send queued webhook events.
+  setInterval(() => deliverDue().catch((err) => console.error('[webhooks] delivery failed', err)), 5_000).unref();
+  // US-1104/1105/1106: renew subscriptions, end cancelled ones, retry failed
+  // charges, then bring the daily SaaS metrics up to date.
+  const renew = () => renewSubscriptions().then(() => runDunning()).then(() => recordMetrics())
+    .catch((err) => console.error('[billing] hourly job failed', err));
+  // US-1205: remind admins of personal data requests nearing their deadline.
+  const privacy = () => dataRequestHousekeeping().catch((err) => console.error('[privacy] housekeeping failed', err));
+  privacy();
+  setInterval(privacy, 3_600_000).unref();
+  renew();
+  setInterval(renew, 3_600_000).unref();
 }

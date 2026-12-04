@@ -4,6 +4,7 @@ import { conflict } from './http.js';
 import { sendMail } from './mailer.js';
 import { config } from './config.js';
 import { sqlHasPermission, sqlHasPermissionParams } from './permissions.js';
+import { emitEvent } from './webhooks.js';
 
 /**
  * Changes stock of one product in one store, inside the caller's tenant-bound
@@ -29,6 +30,9 @@ export async function moveStock(client, { storeId, product, change, reason, sale
                                   purchase_order_id)
      VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9)`,
     [storeId, product.id, change, after, reason, note, saleId, memberId, purchaseOrderId]);
+  await emitEvent(client, 'stock.changed', { store_id: storeId, product_id: product.id, sku: product.sku, name: product.name,
+    variant_name: product.variant_name || '', change, qty_before: before, qty_after: after, reason, sale_id: saleId,
+    purchase_order_id: purchaseOrderId });
   const rp = product.reorder_point;
   return { before, after, crossedReorderPoint: rp != null && before > rp && after <= rp };
 }

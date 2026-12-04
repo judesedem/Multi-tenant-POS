@@ -8,6 +8,13 @@ import { adminPool, withTenant, appPool, closePools } from '../src/db.js';
 import { migrate } from '../src/migrate.js';
 import { outbox } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
+import { acquirer, capturePending } from '../src/acquirer.js';
+import { deliverDue, checkUrl } from '../src/webhooks.js';
+import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gateway } from '../src/billing.js';
+import bcrypt from 'bcryptjs';
+import { computeMetrics, reconciliation } from '../src/metrics.js';
+import { dataRequestHousekeeping } from '../src/routes/dataRequests.js';
+import http from 'node:http';
 
 const run = crypto.randomBytes(3).toString('hex');
 const A = { slug: `test-a-${run}`, email: `owner-a-${run}@example.test` };
@@ -70,6 +77,7 @@ before(async () => {
 });
 
 after(async () => {
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`]]);
   await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
@@ -979,4 +987,562 @@ test('gross profit: margin per product uses the cost at the time of sale', async
   assert.deepEqual([r.cost_cents, r.profit_cents, r.margin_pct], [1400, 600, 30]);
   const cat = (await api('/reports/sales?group=category')).data;
   assert.ok(cat.every((c) => 'margin_pct' in c));
+});
+
+// ---------------------------------------------------------------- US-903 offline cards
+
+test('offline cards: kept as pending, captured when the gateway answers, limited by policy', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const t = (await api('/auth/me')).data.tenant;
+  const policy = (limit) => api('/tenant', 'PUT', { name: t.name, timezone: t.timezone, currency: t.currency, offline_card_limit: limit });
+  const offline = async (reference = '') => {
+    const r = await api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register, offline: true,
+      sold_at: new Date().toISOString(), lines: [{ product_id: A.product, qty: 1 }],
+      payments: [{ method: 'card', amount_cents: 1100, reference, offline_card: true }] });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    return r.data;
+  };
+  const issues = async () => (await api('/sales/payment-issues')).data;
+
+  // Policy 0 (the default): an offline card sale still syncs, but is flagged as not charged.
+  assert.equal((await api('/auth/me')).data.tenant.offline_card_limit_cents, 0);
+  const over = await offline();
+  assert.equal(over.payments[0].capture_status, 'failed');
+  assert.match(over.payments[0].capture_error, /offline card limit/);
+
+  assert.equal((await policy('50.00')).status, 200);
+  assert.equal((await api('/auth/me')).data.tenant.offline_card_limit_cents, 5000);
+  const ok = await offline();
+  assert.equal(ok.payments[0].capture_status, 'captured', 'captured as soon as it synced');
+  assert.match(ok.payments[0].reference, /^MOCK-CARD-/);
+
+  // The gateway is down: the payment waits, then the retry job captures it.
+  acquirer.down = true;
+  const waiting = await offline();
+  acquirer.down = false;
+  assert.equal(waiting.payments[0].capture_status, 'pending');
+  assert.ok((await issues()).some((p) => p.sale_id === waiting.id && p.capture_status === 'pending'));
+  assert.ok((await capturePending()).captured >= 1);
+  assert.ok(!(await issues()).some((p) => p.sale_id === waiting.id));
+
+  // Declined on capture: a manager follows it up.
+  const declined = await offline('DECLINE');
+  assert.equal(declined.payments[0].capture_status, 'failed');
+  const issue = (await issues()).find((p) => p.sale_id === declined.id);
+  assert.match(issue.capture_error, /declined/);
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await api(`/sales/payments/${issue.id}/resolve`, 'POST', { note: 'x' }, cashier)).status, 403);
+  assert.equal((await api(`/sales/payments/${issue.id}/resolve`, 'POST', { note: 'Customer came back and paid cash' })).status, 204);
+  assert.equal((await api(`/sales/payments/${issue.id}/resolve`, 'POST', { note: 'again' })).status, 409);
+  assert.ok(!(await issues()).some((p) => p.id === issue.id));
+  const overIssue = (await issues()).find((p) => p.sale_id === over.id);
+  await api(`/sales/payments/${overIssue.id}/resolve`, 'POST', { note: 'Test tidy-up' });
+  await policy('0');
+});
+
+// ---------------------------------------------------------------- US-904 register heartbeat
+
+test('registers: heartbeat does not keep a session awake; silent registers with a shift alert once', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const beat = (token, queued = 0) => api(`/registers/${A.register}/heartbeat`, 'POST', { queued_sales: queued }, token);
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await beat(cashier, 2)).status, 204);
+  let reg = (await api('/registers/status')).data.registers.find((r) => r.id === A.register);
+  assert.deepEqual([reg.status, reg.queued_sales], ['online', 2]);
+  assert.equal((await api('/registers/status', 'GET', undefined, cashier)).status, 403);
+
+  // A heartbeat from a locked screen is accepted and does not unlock or refresh the session.
+  await adminPool.query("UPDATE sessions SET last_seen_at = now() - interval '2 hours' WHERE id = (SELECT id FROM sessions WHERE revoked_at IS NULL ORDER BY created_at DESC LIMIT 1)");
+  assert.equal((await beat(cashier)).status, 204);
+  assert.equal((await api('/sales', 'GET', undefined, cashier)).data.locked, true, 'still locked');
+
+  // Silent for longer than the business allows, with a shift open: one alert to managers.
+  assert.equal((await api('/registers/silence', 'PUT', { minutes: 2 })).status, 400);
+  assert.equal((await api('/registers/silence', 'PUT', { minutes: 10 })).status, 200);
+  await adminPool.query("UPDATE registers SET last_seen_at = now() - interval '11 minutes' WHERE id = $1", [A.register]);
+  const { checkSilentRegisters } = await import('../src/routes/registers.js');
+  const before = outbox.length;
+  assert.ok((await checkSilentRegisters()) >= 1);
+  const mail = outbox.slice(before).find((m) => m.to === A.email);
+  assert.ok(mail, 'the owner was emailed');
+  assert.match(mail.subject, /has not been in touch/);
+  assert.equal(await checkSilentRegisters(), 0, 'only once per silence');
+  reg = (await api('/registers/status')).data.registers.find((r) => r.id === A.register);
+  assert.equal(reg.status, 'silent');
+
+  // It comes back: the alert clears and the return is logged.
+  assert.equal((await beat(A.token)).status, 204);
+  reg = (await api('/registers/status')).data.registers.find((r) => r.id === A.register);
+  assert.deepEqual([reg.status, reg.silence_alerted_at], ['online', null]);
+  const back = await withTenant(A.id, async (c) => (await c.query("SELECT 1 FROM audit_log WHERE action = 'register.back_online'")).rowCount);
+  assert.equal(back, 1);
+  await api('/registers/silence', 'PUT', { minutes: 30 });
+});
+
+// ---------------------------------------------------------------- US-1001 public API
+
+test('public API: published spec, scoped keys, rate limits, revocation', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const v1 = async (path, key, { method = 'GET', body } = {}) => {
+    const res = await fetch(`${base}/api/v1${path}`, { method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: body ? JSON.stringify(body) : undefined });
+    return { status: res.status, data: await res.json().catch(() => null), headers: res.headers };
+  };
+  const spec = await (await fetch(`${base}/api/v1/openapi.json`)).json();
+  assert.equal(spec.openapi, '3.1.0');
+  assert.ok(spec.paths['/products'].get && spec.paths['/sales/{id}'].get);
+
+  assert.equal((await api('/api-keys', 'POST', { name: 'Bad', permissions: ['pos.sell'] })).status, 400, 'till work needs a person');
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await api('/api-keys', 'POST', { name: 'Mine', permissions: ['sales.view'] }, cashier)).status, 403);
+  const created = await api('/api-keys', 'POST', { name: 'Shop sync', permissions: ['products.manage', 'sales.view'] });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const key = created.data.key;
+  assert.match(key, /^tc_live_[0-9a-f]{8}_/);
+  assert.ok(!(await api('/api-keys')).data.some((k) => 'key' in k || 'key_hash' in k), 'the key is never shown again');
+
+  const products = await v1('/products', key);
+  assert.equal(products.status, 200);
+  assert.ok(products.data.some((p) => p.id === A.product));
+  assert.ok(!products.data.some((p) => p.id === B.product), 'only its own business');
+  assert.equal(products.headers.get('x-ratelimit-limit'), '120');
+  assert.equal((await v1('/customers', key)).status, 403, 'not given customers.manage');
+  assert.equal((await v1('/sales', key, { method: 'POST', body: {} })).status, 403, 'cannot ring up sales');
+  assert.equal((await v1(`/sales/${A.sale.id}`, key)).data.receipt_no, A.sale.receipt_no);
+  assert.equal((await v1('/stores', key)).data[0].registers.length >= 1, true);
+  const made = await v1('/products', key, { method: 'POST', body: { name: 'From API', sku: `API-${run}`, price: '3.00' } });
+  assert.equal(made.status, 201, JSON.stringify(made.data));
+  const who = await withTenant(A.id, async (c) => (await c.query(
+    "SELECT actor_name FROM audit_log WHERE entity_id = $1 ORDER BY id DESC LIMIT 1", [made.data.id])).rows[0]);
+  assert.equal(who.actor_name, 'API key: Shop sync');
+  assert.equal((await v1('/products', A.token)).status, 401, 'a staff session is not an API key');
+  assert.equal((await v1('/products', `${key.slice(0, -2)}xx`)).status, 401);
+
+  // Rate limit per key.
+  const slow = (await api('/api-keys', 'POST', { name: 'Slow', permissions: ['sales.view'], rate_limit_per_minute: 2 })).data.key;
+  assert.equal((await v1('/sales', slow)).status, 200);
+  assert.equal((await v1('/sales', slow)).status, 200);
+  const limited = await v1('/sales', slow);
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+  assert.equal((await v1('/products', key)).status, 200, 'other keys are unaffected');
+
+  assert.equal((await api(`/api-keys/${created.data.id}/revoke`, 'POST')).status, 204);
+  assert.equal((await v1('/products', key)).status, 401);
+  assert.equal((await api(`/api-keys/${created.data.id}/revoke`, 'POST')).status, 404);
+});
+
+test('webhooks: signed events from the sale transaction, retries with back-off, safe URLs', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  // A receiver standing in for the customer's system.
+  const received = [];
+  let answer = 200;
+  const receiver = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => { received.push({ headers: req.headers, raw }); res.writeHead(answer).end('ok'); });
+  }).listen(0);
+  await new Promise((r) => receiver.once('listening', r));
+  const url = `http://127.0.0.1:${receiver.address().port}/hooks`;
+  const flush = async () => {
+    const ids = (await adminPool.query("SELECT id FROM webhook_deliveries WHERE tenant_id = $1 AND status = 'pending'", [A.id])).rows;
+    for (const { id } of ids) await deliverDue({ deliveryId: id });
+  };
+  try {
+    // Customer URLs may not reach the private network or skip TLS.
+    delete process.env.WEBHOOK_ALLOW_PRIVATE;
+    await assert.rejects(checkUrl('http://example.com/x'), /https/);
+    await assert.rejects(checkUrl('https://127.0.0.1/x'), /public address/);
+    await assert.rejects(checkUrl('https://localhost/x'), /public address|could not be found/);
+    assert.equal((await api('/webhook-endpoints', 'POST', { url: 'https://10.0.0.5/hook', events: ['sale.created'] })).status, 400);
+    process.env.WEBHOOK_ALLOW_PRIVATE = '1';
+
+    const cashier = (await pinSwitch(A, '4321')).data.token;
+    assert.equal((await api('/webhook-endpoints', 'GET', null, cashier)).status, 403);
+    assert.equal((await api('/webhook-endpoints', 'POST', { url, events: ['nope'] })).status, 400);
+    const ep = await api('/webhook-endpoints', 'POST', { url, events: ['sale.created', 'stock.changed'], description: 'Test' });
+    assert.equal(ep.status, 201, JSON.stringify(ep.data));
+    const secret = ep.data.secret;
+    assert.match(secret, /^whsec_/);
+    assert.ok(!JSON.stringify((await api('/webhook-endpoints')).data).includes(secret), 'the secret is shown once');
+
+    // A sale queues events in its own transaction; the dispatcher sends them signed.
+    const sale = await api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+      lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'card', amount_cents: 1100 }] });
+    assert.equal(sale.status, 201, JSON.stringify(sale.data));
+    await flush();
+    const types = received.map((r) => r.headers['x-tillcloud-event']).sort();
+    assert.deepEqual(types, ['sale.created', 'stock.changed']);
+    const hit = received.find((r) => r.headers['x-tillcloud-event'] === 'sale.created');
+    const [, t, v1] = hit.headers['x-tillcloud-signature'].match(/^t=(\d+),v1=([0-9a-f]{64})$/);
+    assert.equal(v1, crypto.createHmac('sha256', secret).update(`${t}.${hit.raw}`).digest('hex'), 'signature checks out');
+    const event = JSON.parse(hit.raw);
+    assert.equal(event.type, 'sale.created');
+    assert.equal(event.business_id, A.id);
+    assert.equal(event.data.receipt_no, sale.data.receipt_no);
+    assert.equal(event.data.lines[0].product_id, A.product);
+    const stock = JSON.parse(received.find((r) => r.headers['x-tillcloud-event'] === 'stock.changed').raw);
+    assert.equal(stock.data.change, -1);
+    assert.equal(stock.data.qty_after, stock.data.qty_before - 1);
+
+    // A failing receiver is retried later, not straight away; then by hand.
+    answer = 500;
+    const test1 = await api(`/webhook-endpoints/${ep.data.id}/test`, 'POST');
+    assert.equal(test1.data.status, 'pending');
+    assert.equal(test1.data.attempts, 1);
+    assert.equal(test1.data.last_status_code, 500);
+    assert.ok(new Date(test1.data.next_attempt_at) - Date.now() > 50_000, 'backs off about a minute');
+    answer = 200;
+    const retried = await api(`/webhook-endpoints/deliveries/${test1.data.id}/retry`, 'POST');
+    assert.equal(retried.data.status, 'succeeded', JSON.stringify(retried.data));
+    assert.equal((await api(`/webhook-endpoints/deliveries/${test1.data.id}/retry`, 'POST')).status, 404, 'delivered ones are not resent');
+
+    // After the last attempt, a delivery is marked failed.
+    answer = 503;
+    const test2 = (await api(`/webhook-endpoints/${ep.data.id}/test`, 'POST')).data;
+    await adminPool.query('UPDATE webhook_deliveries SET attempts = 5, next_attempt_at = now() WHERE id = $1', [test2.id]);
+    await deliverDue({ deliveryId: test2.id });
+    const log = (await api(`/webhook-endpoints/${ep.data.id}/deliveries?status=failed`)).data;
+    assert.deepEqual(log.map((d) => d.id), [test2.id]);
+    assert.equal(log[0].attempts, 6);
+
+    // Other businesses cannot see the endpoints or deliveries.
+    const leak = await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM webhook_deliveries')).rows[0].n);
+    assert.equal(leak, 0);
+
+    // A switched-off endpoint gets no new events; deleted ones go with their history.
+    answer = 200;
+    assert.equal((await api(`/webhook-endpoints/${ep.data.id}`, 'PUT', { url, events: ['sale.created'], active: false })).status, 200);
+    const before = received.length;
+    await api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register,
+      lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'card', amount_cents: 1100 }] });
+    await flush();
+    assert.equal(received.length, before);
+    assert.equal((await api(`/webhook-endpoints/${ep.data.id}`, 'DELETE')).status, 204);
+    assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM webhook_deliveries WHERE endpoint_id = $1', [ep.data.id])).rows[0].n, 0);
+  } finally {
+    receiver.close();
+  }
+});
+
+test('billing: proration arithmetic', () => {
+  const p = prorate({ oldPrice: 2900, newPrice: 7900, periodStart: '2026-01-01T00:00:00Z', periodEnd: '2026-01-31T00:00:00Z',
+    now: '2026-01-16T00:00:00Z' });
+  assert.deepEqual([p.days_left, p.total_days, p.subtotal_cents, p.amount_due_cents, p.credit_added_cents], [15, 30, 2500, 2500, 0]);
+  const down = prorate({ oldPrice: 7900, newPrice: 2900, periodStart: '2026-01-01T00:00:00Z', periodEnd: '2026-01-31T00:00:00Z',
+    now: '2026-01-16T00:00:00Z', credit: 1000 });
+  assert.deepEqual([down.amount_due_cents, down.credit_added_cents, down.credit_applied_cents], [0, 2500, 0]);
+  const withCredit = prorate({ oldPrice: 2900, newPrice: 7900, periodStart: '2026-01-01T00:00:00Z', periodEnd: '2026-01-31T00:00:00Z',
+    now: '2026-01-16T00:00:00Z', credit: 1000 });
+  assert.deepEqual([withCredit.credit_applied_cents, withCredit.amount_due_cents], [1000, 1500]);
+  // A started day counts as used; at the very end nothing is owed either way.
+  assert.equal(prorate({ oldPrice: 2900, newPrice: 7900, periodStart: '2026-01-01T00:00:00Z', periodEnd: '2026-01-31T00:00:00Z',
+    now: '2026-01-30T12:00:00Z' }).amount_due_cents, 0);
+  assert.equal(addMonth('2026-01-31T10:00:00Z').toISOString(), '2026-02-28T10:00:00.000Z');
+  assert.equal(addMonth('2026-12-15T10:00:00Z').toISOString(), '2027-01-15T10:00:00.000Z');
+});
+
+test('billing: upgrade, downgrade with credit, blocked downgrade, cancel at period end', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await api('/billing/preview?plan_code=growth', 'GET', null, cashier)).status, 403);
+  try {
+    // From the trial: a full month, charged now.
+    const pv = (await api('/billing/preview?plan_code=growth')).data;
+    assert.equal(pv.kind, 'new');
+    assert.equal(pv.amount_due_cents, 7900);
+    const sub = await api('/billing/subscribe', 'POST', { plan_code: 'growth' });
+    assert.equal(sub.status, 200, JSON.stringify(sub.data));
+    assert.equal(sub.data.invoice.amount_cents, 7900);
+    assert.equal((await api('/billing/subscribe', 'POST', { plan_code: 'growth' })).status, 400, 'already on it');
+
+    // Half way through a 30-day period.
+    await adminPool.query(`UPDATE tenants SET current_period_start = now() - interval '15 days',
+                                              current_period_end = now() + interval '15 days 1 hour' WHERE id = $1`, [A.id]);
+    gateway.decline = true;
+    const declined = await api('/billing/subscribe', 'POST', { plan_code: 'enterprise' });
+    assert.equal(declined.status, 402);
+    gateway.decline = false;
+    assert.equal((await api('/billing')).data.tenant.plan_code, 'growth', 'a declined payment changes nothing');
+
+    const up = (await api('/billing/preview?plan_code=enterprise')).data;
+    assert.equal(up.kind, 'upgrade');
+    assert.deepEqual(up.lines.map((l) => l.amount_cents), [-3950, 12450]);
+    assert.equal(up.amount_due_cents, 8500);
+    const upgraded = (await api('/billing/subscribe', 'POST', { plan_code: 'enterprise' })).data;
+    assert.equal(upgraded.invoice.kind, 'proration');
+    assert.equal(upgraded.invoice.amount_cents, 8500);
+
+    // Downgrade: nothing charged, the unused difference becomes credit.
+    const down = (await api('/billing/subscribe', 'POST', { plan_code: 'growth' })).data;
+    assert.equal(down.invoice.amount_cents, 0);
+    assert.equal(down.credit_added_cents, 8500);
+    let b = (await api('/billing')).data;
+    assert.equal(b.tenant.account_credit_cents, 8500);
+    assert.equal(b.tenant.plan_code, 'growth');
+
+    // Usage over the smaller plan's limits blocks the downgrade, saying what to do.
+    while ((await api('/billing')).data.usage.stores < 2) {
+      assert.equal((await api('/stores', 'POST', { name: `Extra ${run}` })).status, 201);
+    }
+    const blocked = await api('/billing/subscribe', 'POST', { plan_code: 'starter' });
+    assert.equal(blocked.status, 409);
+    assert.match(blocked.data.error, /active stores; Starter allows 1\. Deactivate 1 store first/);
+    assert.ok((await api('/billing/preview?plan_code=starter')).data.blocked.length >= 1);
+
+    // Renewal uses credit first.
+    await adminPool.query("UPDATE tenants SET current_period_end = now() - interval '1 minute' WHERE id = $1", [A.id]);
+    await renewSubscriptions();
+    b = (await api('/billing')).data;
+    assert.equal(b.invoices[0].kind, 'renewal');
+    assert.equal(b.invoices[0].credit_applied_cents, 7900);
+    assert.equal(b.invoices[0].amount_cents, 0);
+    assert.equal(b.tenant.account_credit_cents, 600);
+    assert.ok(new Date(b.tenant.current_period_end) > new Date(Date.now() + 27 * 86_400_000));
+
+    // Cancel keeps access until the period ends; it can be withdrawn.
+    assert.equal((await api('/billing/cancel', 'POST')).status, 200);
+    assert.equal((await api('/billing/cancel', 'POST')).status, 409);
+    assert.equal((await api('/billing/resume', 'POST')).status, 200);
+    assert.equal((await api('/billing/cancel', 'POST')).status, 200);
+    await renewSubscriptions();
+    assert.equal((await api('/billing')).data.tenant.subscription_status, 'active', 'still paid up');
+    await adminPool.query("UPDATE tenants SET current_period_end = now() - interval '1 minute' WHERE id = $1", [A.id]);
+    const before = (await api('/billing')).data.invoices.length;
+    await renewSubscriptions();
+    const ended = (await adminPool.query('SELECT subscription_status FROM tenants WHERE id = $1', [A.id])).rows[0];
+    assert.equal(ended.subscription_status, 'canceled');
+    assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM subscription_invoices WHERE tenant_id = $1', [A.id])).rows[0].n, before, 'not charged again');
+    const actions = (await api('/audit?action=billing.')).data.map((r) => r.action);
+    for (const a of ['billing.subscribed', 'billing.upgraded', 'billing.downgraded', 'billing.cancel_scheduled', 'billing.cancel_withdrawn']) {
+      assert.ok(actions.includes(a), a);
+    }
+  } finally {
+    gateway.decline = false;
+    await adminPool.query(`UPDATE tenants SET subscription_status = 'trialing', trial_ends_at = now() + interval '14 days',
+                                              cancel_at_period_end = false WHERE id = $1`, [A.id]);
+  }
+});
+
+test('dunning: failed renewal is retried on schedule, reminded, recovered or ends in suspension', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const DAY = 86_400_000;
+  const adminEmail = `padmin-${run}@example.test`;
+  await adminPool.query(`INSERT INTO users (email, password_hash, full_name, is_platform_admin, email_verified_at)
+                         VALUES ($1, $2, 'Test Admin', true, now())`, [adminEmail, await bcrypt.hash('admin-pass-1', 4)]);
+  const admin = (await call('/auth/login', { method: 'POST', body: { email: adminEmail, password: 'admin-pass-1' } })).data.token;
+  assert.ok(admin, 'platform admin signed in');
+  const lapse = () => adminPool.query(`UPDATE tenants SET status = 'active', subscription_status = 'active', cancel_at_period_end = false,
+      current_period_start = now() - interval '1 month', current_period_end = now() - interval '1 minute', account_credit_cents = 0 WHERE id = $1`, [A.id]);
+  const latest = async () => (await adminPool.query('SELECT * FROM subscription_invoices WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT 1', [A.id])).rows[0];
+  const mailsTo = () => outbox.filter((m) => m.to === A.email).length;
+  const original = await (await call('/platform/dunning', { token: admin })).data.retry_days;
+  try {
+    // The schedule is the platform team's to set, and checked.
+    assert.throws(() => parseSchedule('3, 1'), /go up/);
+    assert.throws(() => parseSchedule(''), /between 1 and/);
+    assert.deepEqual(parseSchedule('1, 3 7'), [1, 3, 7]);
+    assert.equal((await api('/platform/dunning', 'PUT', { retry_days: [1, 3] })).status, 403, 'tenants cannot');
+    assert.equal((await call('/platform/dunning', { token: admin, method: 'PUT', body: { retry_days: '1, 3, 7' } })).status, 200);
+
+    await lapse();
+    gateway.decline = true;
+    const t0 = Date.now();
+    const mails = mailsTo();
+    await renewSubscriptions();
+    let inv = await latest();
+    assert.equal(inv.status, 'failed');
+    assert.equal(inv.attempts, 1);
+    assert.ok(Math.abs(new Date(inv.next_retry_at) - (t0 + DAY)) < 60_000, 'first retry a day later');
+    assert.ok(mailsTo() > mails, 'the owner is told');
+    assert.match(outbox.findLast((m) => m.to === A.email).subject, /failed/);
+    const me = (await api('/auth/me')).data;
+    assert.equal(me.tenant.subscription_status, 'past_due');
+    assert.equal(me.subscription_ok, true, 'selling continues while retries run');
+    assert.ok((await api('/billing/preview?plan_code=enterprise')).data.blocked[0].includes('unpaid invoice'));
+
+    // Retry 1 fails: the next one is 3 days after the first failure.
+    await runDunning(new Date(t0 + DAY + 60_000), { invoiceId: inv.id });
+    inv = await latest();
+    assert.equal(inv.attempts, 2);
+    const firstFailure = (await adminPool.query('SELECT past_due_since FROM tenants WHERE id = $1', [A.id])).rows[0].past_due_since;
+    assert.equal(new Date(inv.next_retry_at).getTime(), new Date(firstFailure).getTime() + 3 * DAY);
+    const listed = (await call('/platform/dunning', { token: admin })).data.invoices.find((i) => i.id === inv.id);
+    assert.equal(listed.attempts, 2);
+
+    // The owner pays from Settings: declined, then paid.
+    assert.equal((await api(`/billing/invoices/${inv.id}/pay`, 'POST')).status, 402);
+    gateway.decline = false;
+    const paid = await api(`/billing/invoices/${inv.id}/pay`, 'POST');
+    assert.equal(paid.status, 200, JSON.stringify(paid.data));
+    assert.equal(paid.data.status, 'paid');
+    assert.equal((await api('/auth/me')).data.tenant.subscription_status, 'active');
+    assert.match(outbox.findLast((m) => m.to === A.email).subject, /Payment received/);
+    assert.equal((await api(`/billing/invoices/${inv.id}/pay`, 'POST')).status, 400, 'cannot pay twice');
+
+    // This time nothing works: after the last retry, the business is suspended.
+    await lapse();
+    gateway.decline = true;
+    await renewSubscriptions();
+    inv = await latest();
+    for (const d of [1, 3]) {
+      await runDunning(new Date(Date.now() + d * DAY + 60_000), { invoiceId: inv.id });
+      assert.equal((await latest()).status, 'failed');
+    }
+    const last = await call(`/platform/invoices/${inv.id}/retry`, { token: admin, method: 'POST' });
+    assert.equal(last.data.suspended, 1);
+    inv = await latest();
+    assert.equal(inv.status, 'uncollectible');
+    assert.equal(inv.attempts, 4);
+    assert.equal((await adminPool.query('SELECT status FROM tenants WHERE id = $1', [A.id])).rows[0].status, 'suspended');
+    assert.equal((await api('/products')).status, 403, 'suspended businesses are locked out');
+    assert.match(outbox.findLast((m) => m.to === A.email).subject, /suspended/);
+    const audit = (await adminPool.query("SELECT details FROM audit_log WHERE tenant_id = $1 AND action = 'tenant.suspended' ORDER BY id DESC LIMIT 1", [A.id])).rows[0];
+    assert.equal(audit.details.reason, 'Subscription unpaid after dunning');
+  } finally {
+    gateway.decline = false;
+    await adminPool.query('UPDATE platform_settings SET dunning_retry_days = $1', [original]);
+    await adminPool.query(`UPDATE tenants SET status = 'active', subscription_status = 'trialing', trial_ends_at = now() + interval '14 days',
+                                              past_due_since = NULL WHERE id = $1`, [A.id]);
+  }
+});
+
+test('SaaS metrics: MRR, new, churn and trial conversion from invoices; reconciliation with the provider', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const today = (await adminPool.query('SELECT current_date::text AS d')).rows[0].d;
+  const row = async (day) => {
+    await computeMetrics(day, day);
+    return (await adminPool.query('SELECT * FROM saas_metrics_daily WHERE day = $1', [day])).rows[0];
+  };
+  await adminPool.query('DELETE FROM subscription_invoices WHERE tenant_id = $1', [A.id]);
+  await adminPool.query(`UPDATE tenants SET subscription_status = 'trialing', account_credit_cents = 0,
+                                trial_ends_at = date_trunc('day', now()) + interval '23 hours 59 minutes' WHERE id = $1`, [A.id]);
+  let periodEnd;
+  try {
+    assert.equal((await api('/platform/metrics')).status, 403, 'platform only');
+    const r0 = await row(today);
+    assert.equal((await api('/billing/subscribe', 'POST', { plan_code: 'growth' })).status, 200);
+    const r1 = await row(today);
+    assert.equal(r1.mrr_cents - r0.mrr_cents, 7900);
+    assert.equal(r1.paying_businesses - r0.paying_businesses, 1);
+    assert.equal(r1.new_subscriptions - r0.new_subscriptions, 1);
+    assert.equal(r1.collected_cents - r0.collected_cents, 7900);
+    assert.equal(r1.trials_converted - r0.trials_converted, 1, 'the trial ending today converted');
+    assert.equal(r1.trials_ended, r0.trials_ended);
+
+    // Our invoice and the provider's charge agree...
+    const inv = (await adminPool.query("SELECT * FROM subscription_invoices WHERE tenant_id = $1 AND kind = 'new'", [A.id])).rows[0];
+    let rec = await reconciliation(7);
+    assert.ok(!rec.unmatched.some((u) => u.reference === inv.reference));
+    // ...until the provider has a charge we never recorded.
+    const orphan = `MOCK-SUB-T${run.toUpperCase()}`;
+    await adminPool.query('INSERT INTO gateway_charges (reference, tenant_id, amount_cents) VALUES ($1, $2, 2900)', [orphan, A.id]);
+    rec = await reconciliation(7);
+    assert.equal(rec.reconciled, false);
+    assert.equal(rec.unmatched.find((u) => u.reference === orphan)?.kind, 'charge_without_invoice');
+    assert.ok(rec.days.find((d) => d.day === today).matches === false);
+
+    // Cancelled: the business churns on the day its paid period ends.
+    periodEnd = (await adminPool.query('SELECT period_end::text AS d FROM subscription_invoices WHERE id = $1', [inv.id])).rows[0].d;
+    const withA = await row(periodEnd);
+    await adminPool.query("UPDATE subscription_invoices SET status = 'uncollectible' WHERE id = $1", [inv.id]);
+    const withoutA = await row(periodEnd);
+    assert.equal(withA.churned - withoutA.churned, 1);
+    assert.equal(withA.churned_mrr_cents - withoutA.churned_mrr_cents, 7900);
+
+    // The dashboard API.
+    const adminEmail = `padmin-${run}@example.test`;
+    const admin = (await call('/auth/login', { method: 'POST', body: { email: adminEmail, password: 'admin-pass-1' } })).data.token;
+    await computeMetrics(today, today);
+    const m = (await call('/platform/metrics?days=30', { token: admin })).data;
+    assert.equal(m.summary.as_of, today);
+    assert.equal(m.summary.arr_cents, m.summary.mrr_cents * 12);
+    assert.ok(m.rows.length >= 1 && m.rows.length <= 30);
+    const r = (await call('/platform/reconciliation', { token: admin })).data;
+    assert.ok(r.unmatched.some((u) => u.reference === orphan));
+  } finally {
+    await adminPool.query('DELETE FROM saas_metrics_daily WHERE day > current_date');
+    await adminPool.query(`UPDATE tenants SET subscription_status = 'trialing', trial_ends_at = now() + interval '14 days' WHERE id = $1`, [A.id]);
+    await adminPool.query('DELETE FROM subscription_invoices WHERE tenant_id = $1', [A.id]);
+    await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id = $1', [A.id]);
+    await computeMetrics(today, today);
+  }
+});
+
+test('privacy requests: copy of data, erasure everywhere, deadlines', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  process.env.WEBHOOK_ALLOW_PRIVATE = '1';
+  const email = `subject-${run}@example.test`;
+  const phone = `+233 20 ${run.slice(0, 3)} 7788`.replace(/[a-f]/g, '5');
+  const cust = await api('/customers', 'POST', { name: 'Ama Subject', phone, email, notes: 'Likes green tea', force: true });
+  assert.equal(cust.status, 201, JSON.stringify(cust.data));
+  const hook = await api('/webhook-endpoints', 'POST', { url: 'http://127.0.0.1:9/hook', events: ['sale.created'] });
+  const sale = await api('/sales', 'POST', { idempotency_key: crypto.randomUUID(), register_id: A.register, customer_id: cust.data.id,
+    customer_email: email, lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'card', amount_cents: 1100 }] });
+  assert.equal(sale.status, 201, JSON.stringify(sale.data));
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  try {
+    assert.equal((await api('/data-requests', 'GET', null, cashier)).status, 403);
+
+    // Access: identity first, then a complete copy.
+    const access = await api('/data-requests', 'POST', { kind: 'access', customer_id: cust.data.id, channel: 'email' });
+    assert.equal(access.status, 201, JSON.stringify(access.data));
+    assert.equal(access.data.subject_name, 'Ama Subject');
+    assert.ok(new Date(access.data.due_at) - new Date(access.data.received_at) >= 29.9 * 86_400_000, '30 days to answer');
+    assert.equal((await api(`/data-requests/${access.data.id}/complete`, 'POST')).status, 400, 'identity not checked yet');
+    await api(`/data-requests/${access.data.id}`, 'PUT', { identity_verified: true });
+    const done = await api(`/data-requests/${access.data.id}/complete`, 'POST');
+    assert.equal(done.status, 200, JSON.stringify(done.data));
+    assert.equal(done.data.outcome.purchases, 1);
+    const res = await fetch(`${base}/api/data-requests/${access.data.id}/export`, { headers: { Authorization: `Bearer ${A.token}` } });
+    assert.match(res.headers.get('content-disposition'), /attachment/);
+    const copy = await res.json();
+    assert.equal(copy.customer.email, email);
+    assert.equal(copy.customer.notes, 'Likes green tea');
+    assert.equal(copy.purchases[0].receipt_no, sale.data.receipt_no);
+    assert.equal(copy.purchases[0].customer_email, email);
+
+    // Deletion: the customer is anonymised everywhere their details were.
+    const del = (await api('/data-requests', 'POST', { kind: 'deletion', customer_id: cust.data.id, identity_verified: true })).data;
+    const erased = await api(`/data-requests/${del.id}/complete`, 'POST');
+    assert.equal(erased.status, 200, JSON.stringify(erased.data));
+    const o = erased.data.outcome;
+    assert.equal(erased.data.status, 'completed');
+    assert.ok(o.customer_anonymised);
+    assert.equal(o.receipt_emails_removed, 1);
+    assert.ok(o.audit_entries_redacted >= 2, 'customer.created and receipt.emailed');
+    assert.ok(o.webhook_payloads_redacted >= 1);
+    assert.equal(o.earlier_exports_deleted, 1);
+    const c = (await api(`/customers/${cust.data.id}`)).data;
+    assert.deepEqual([c.name, c.phone, c.email, c.notes, c.marketing_consent], ['Erased customer', '', '', '', false]);
+    assert.ok(c.anonymised_at);
+    assert.equal((await api(`/customers?q=${encodeURIComponent('Ama Subject')}`)).data.length, 0);
+    assert.equal((await api(`/sales/${sale.data.id}`)).data.customer_email, null);
+    assert.equal((await api(`/sales/${sale.data.id}`)).data.total_cents, sale.data.total_cents, 'the sale itself is kept');
+    const leftovers = await withTenant(A.id, async (cl) => (await cl.query(
+      `SELECT (SELECT count(*) FROM audit_log WHERE details::text LIKE '%' || $1 || '%' OR details::text LIKE '%Ama Subject%')::int AS audit,
+              (SELECT count(*) FROM webhook_deliveries WHERE payload::text LIKE '%' || $1 || '%' OR payload::text LIKE '%Ama Subject%')::int AS hooks,
+              (SELECT count(*) FROM data_requests WHERE subject_name = 'Ama Subject' OR export IS NOT NULL AND customer_id = $2)::int AS requests`,
+      [email, cust.data.id])).rows[0]);
+    assert.deepEqual(leftovers, { audit: 0, hooks: 0, requests: 0 });
+    assert.equal((await api(`/customers/${cust.data.id}`, 'PUT', { name: 'Back again', phone })).status, 409);
+    assert.equal((await api('/data-requests', 'POST', { kind: 'deletion', customer_id: cust.data.id })).status, 409);
+    assert.ok((await api('/audit?action=data_request.')).data.some((r) => r.action === 'data_request.customer_erased'));
+
+    // Nothing held: rejected with a reason. Deadlines: one reminder.
+    const unknown = (await api('/data-requests', 'POST', { kind: 'access', subject_name: 'Someone Else', subject_contact: 'x@example.test' })).data;
+    assert.equal((await api(`/data-requests/${unknown.id}/complete`, 'POST')).status, 400);
+    const late = (await api('/data-requests', 'POST', { kind: 'deletion', subject_name: 'Late Person' })).data;
+    await adminPool.query("UPDATE data_requests SET due_at = now() + interval '3 days' WHERE id = $1", [late.id]);
+    const before = outbox.length;
+    await dataRequestHousekeeping();
+    assert.ok(outbox.slice(before).some((m) => m.to === A.email && /due/.test(m.subject)));
+    const after = outbox.length;
+    await dataRequestHousekeeping();
+    assert.equal(outbox.slice(after).filter((m) => m.to === A.email).length, 0, 'reminded once');
+    assert.equal((await api(`/data-requests/${unknown.id}/reject`, 'POST', { reason: 'We hold no data about this person' })).data.status, 'rejected');
+    await api(`/data-requests/${late.id}/reject`, 'POST', { reason: 'Test tidy-up' });
+  } finally {
+    if (hook.data?.id) await api(`/webhook-endpoints/${hook.data.id}`, 'DELETE');
+  }
 });

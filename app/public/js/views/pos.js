@@ -755,6 +755,15 @@ export async function render(root) {
       sale = await withApproval((pin) => api('/sales', { method: 'POST', body: { ...payload, approval_pin: pin } }), 'this discount');
     } catch (err) {
       if (!err.network) throw err;
+      // US-903: cards offline only within the business's limit; they are charged when back online.
+      const cardCents = payments.filter((p) => p.method === 'card').reduce((t2, p) => t2 + p.amount_cents, 0);
+      const limit = state.me.tenant.offline_card_limit_cents || 0;
+      if (cardCents && !limit) throw new Error('Card payments need a connection. Take cash, or try again when back online.');
+      if (cardCents > limit) throw new Error(`Offline, cards are accepted up to ${money(limit)} per sale. Take the rest in cash.`);
+      if (payments.some((p) => p.method === 'mobile_money' && !p.reference)) {
+        throw new Error('Mobile money needs a connection. Take cash, or type the reference of a payment already made.');
+      }
+      payload.payments = payments.map((p) => (p.method === 'card' ? { ...p, offline_card: true } : p));
       // Points are checked against the live balance, so they need a connection.
       if (payload.redeem_points) throw new Error('Using points needs a connection. Tap "Don\'t use points" to sell offline.');
       // US-901: no connection. Keep the sale on this device and sync it later.

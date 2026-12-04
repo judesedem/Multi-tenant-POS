@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TillCloud API</title>
+  <link rel="stylesheet" href="/css/app.css">
+  <style>
+    body { background: var(--bg); }
+    .docs { max-width: 980px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+    .op { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 1rem; margin: .75rem 0; }
+    .verb { display: inline-block; min-width: 4.2rem; text-align: center; font: 700 .78rem ui-monospace, monospace; padding: .2rem .4rem; border-radius: 6px; color: #fff; }
+    .get { background: #1d6fb8; } .post { background: var(--brand); } .put { background: #8a5a00; } .delete { background: var(--danger); }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    pre { background: #0f1720; color: #e6edf3; padding: .9rem 1rem; border-radius: var(--radius); overflow: auto; font-size: .85rem; }
+    .params td, .params th { padding: .3rem .5rem; font-size: .88rem; }
+    .intro p { margin: .4rem 0; }
+  </style>
+</head>
+<body>
+  <main class="docs">
+    <h1>TillCloud POS API <span class="muted small" id="version"></span></h1>
+    <div class="intro card" id="intro"></div>
+    <h2 style="margin-top:1.5rem">Example</h2>
+    <pre id="example"></pre>
+    <p class="small">Machine-readable description: <a href="/api/v1/openapi.json">/api/v1/openapi.json</a> (OpenAPI 3.1), for code generators and API tools.</p>
+    <div id="ops"></div>
+  </main>
+  <script type="module">
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    // Small, safe subset of Markdown used in the spec: **bold**, `code`, paragraphs.
+    const md = (t) => t.split('\n\n').map((p) => `<p>${esc(p).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`(.+?)`/g, '<code>$1</code>')}</p>`).join('');
+    const spec = await (await fetch('/api/v1/openapi.json')).json();
+    document.getElementById('version').textContent = `v${spec.info.version}`;
+    document.getElementById('intro').innerHTML = md(spec.info.description);
+    document.getElementById('example').textContent = `curl ${spec.servers[0].url}/products \\\n  -H "Authorization: Bearer tc_live_xxxxxxxx_your-key"`;
+    const ops = [];
+    for (const [p, methods] of Object.entries(spec.paths)) for (const [m, o] of Object.entries(methods)) ops.push({ p, m, o });
+    document.getElementById('ops').innerHTML = ops.map(({ p, m, o }) => {
+      const params = o.parameters || [];
+      const bodyProps = o.requestBody?.content?.['application/json']?.schema;
+      return `<section class="op">
+        <div><span class="verb ${m}">${m.toUpperCase()}</span> <code><b>${esc(p)}</b></code> · ${esc(o.summary)}</div>
+        <div class="small muted" style="margin-top:.35rem">${md(o.description || '')}</div>
+        ${params.length ? `<table class="params"><thead><tr><th>Parameter</th><th>In</th><th>Type</th><th>About</th></tr></thead><tbody>
+          ${params.map((x) => `<tr><td><code>${esc(x.name)}</code>${x.required ? ' *' : ''}</td><td>${esc(x.in)}</td><td>${esc(x.schema?.format || x.schema?.type)}</td><td>${esc(x.description || '')}</td></tr>`).join('')}</tbody></table>` : ''}
+        ${bodyProps ? `<div class="small" style="margin-top:.5rem"><b>JSON body:</b> ${Object.entries(bodyProps.properties).map(([k, v]) =>
+          `<code>${esc(k)}</code>${(bodyProps.required || []).includes(k) ? '*' : ''} <span class="muted">${esc(v.enum ? v.enum.join(' | ') : v.format || v.type)}</span>`).join(', ')}</div>` : ''}
+      </section>`;
+    }).join('');
+  </script>
+</body>
+</html>

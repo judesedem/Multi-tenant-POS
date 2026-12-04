@@ -8,6 +8,7 @@ export async function render(root) {
   root.innerHTML = `
     <div class="row between">
       <h1>Reports</h1>
+      <a class="btn" href="#/registers">Register status</a>
       ${stores.length > 1 ? `<label class="row small">Store <select data-store style="width:auto"><option value="">All stores</option>
         ${stores.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label>` : ''}
     </div>

@@ -7,7 +7,7 @@ import { esc, money, fmtDate, fmtDateTime, modal, toast, errorToast, formValues,
 export async function render(root) {
   const t = state.me.tenant;
   const sections = [];
-  if (can('settings.manage')) sections.push(['profile', 'Business profile'], ['stores', 'Stores & registers'], ['loyalty', 'Loyalty']);
+  if (can('settings.manage')) sections.push(['profile', 'Business profile'], ['stores', 'Stores & registers'], ['loyalty', 'Loyalty'], ['apikeys', 'API keys'], ['webhooks', 'Webhooks']);
   if (can('billing.manage')) sections.push(['billing', 'Plan & billing']);
   if (can('audit.view')) sections.push(['audit', 'Audit log']);
   sections.push(['device', 'This device']);
@@ -16,7 +16,7 @@ export async function render(root) {
     <div class="chips" style="margin-bottom:1rem">${sections.map(([k, l], i) => `<button class="chip ${i ? '' : 'active'}" data-tab="${k}">${l}</button>`).join('')}</div>
     <div data-body></div>`;
   const body = root.querySelector('[data-body]');
-  const tabs = { profile, stores, loyalty, billing, audit, device };
+  const tabs = { profile, stores, loyalty, apikeys, webhooks, billing, audit, device };
 
   async function show(name) {
     root.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
@@ -46,6 +46,10 @@ export async function render(root) {
       <p class="muted small">The currency cannot change after the first sale.</p>
       <label class="checkbox"><input type="checkbox" name="allow_negative_stock" ${t.allow_negative_stock ? 'checked' : ''}>
         Allow selling items the system shows as out of stock (stock can go below zero)</label>
+      <label class="field"><span>Largest card sale to accept while offline (${esc(t.currency)})</span>
+        <input type="text" inputmode="decimal" name="offline_card_limit" value="${(t.offline_card_limit_cents / 100).toFixed(2)}" style="max-width:10rem"></label>
+      <p class="muted small">When the till has no connection, card payments up to this amount are kept and charged once it is back online.
+        If the charge fails, the sale appears under Sales → Payment issues. 0.00 means cards need a connection.</p>
       <div class="row end"><button class="btn primary">Save</button></div></form>`;
     el.querySelector('form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -99,11 +103,174 @@ export async function render(root) {
     });
   }
 
+  // ---------------------------------------------------------------- API keys (US-1001)
+  async function apikeys(el) {
+    const [keys, perms] = await Promise.all([api('/api-keys'), api('/api-keys/permissions')]);
+    el.innerHTML = `<div class="card stack">
+      <div class="row between"><h2>API keys</h2><div class="row"><a class="btn" href="/api-docs.html" target="_blank" rel="noopener">API documentation</a>
+        <button class="btn primary" data-new>New key</button></div></div>
+      <p class="muted small">Keys let your own systems (accounting, e-commerce, spreadsheets) read and update this business through the
+        TillCloud API. Each key only has the permissions you give it. Treat keys like passwords, and revoke any you no longer use.</p>
+      ${keys.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Name</th><th>Key</th><th>Permissions</th><th class="num">Per minute</th><th>Last used</th><th></th></tr></thead>
+        <tbody>${keys.map((k) => `<tr class="${k.revoked_at ? 'muted' : ''}">
+          <td><b>${esc(k.name)}</b><div class="muted small">by ${esc(k.created_by_name || '')} · ${fmtDate(k.created_at)}</div></td>
+          <td><code>${esc(k.prefix)}_…</code></td>
+          <td class="small">${k.permissions.map((p) => `<span class="badge">${esc(p)}</span>`).join(' ')}</td>
+          <td class="num">${k.rate_limit_per_minute}</td>
+          <td class="nowrap">${k.last_used_at ? fmtDateTime(k.last_used_at) : '<span class="muted">Never</span>'}</td>
+          <td>${k.revoked_at ? statusBadge('Revoked', '') : `<button class="btn sm danger" data-revoke="${k.id}">Revoke</button>`}</td></tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty">No API keys yet.</div>'}</div>`;
+    el.querySelectorAll('[data-revoke]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Revoke this key?', 'Anything using it stops working straight away.', { confirmText: 'Revoke', danger: true }))) return;
+      try { await api(`/api-keys/${b.dataset.revoke}/revoke`, { method: 'POST' }); toast('Key revoked', 'ok'); apikeys(el); } catch (err) { errorToast(err); }
+    }));
+    el.querySelector('[data-new]').addEventListener('click', () => modal({
+      title: 'New API key',
+      body: `<form class="stack" data-f>
+        <label class="field"><span>Name</span><input name="name" required maxlength="80" placeholder="e.g. Accounting sync"></label>
+        <div><b>What can it do?</b></div>
+        ${perms.map((p) => `<label class="checkbox"><input type="checkbox" name="perm" value="${p.key}" ${can(p.key) ? '' : 'disabled'}>
+          ${esc(p.label)} <code class="small muted">${esc(p.key)}</code></label>`).join('')}
+        <label class="field"><span>Requests per minute</span><input type="number" name="rate" min="1" max="10000" value="120" style="max-width:8rem"></label>
+        <p class="error-text" data-err></p></form>`,
+      foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Create key</button>',
+      onOpen: (m, close) => m.querySelector('[data-ok]').addEventListener('click', async () => {
+        const f = m.querySelector('[data-f]');
+        if (!f.reportValidity()) return;
+        try {
+          const r = await api('/api-keys', { method: 'POST', body: { name: f.name.value,
+            permissions: [...f.querySelectorAll('[name=perm]:checked')].map((x) => x.value), rate_limit_per_minute: Number(f.rate.value) } });
+          close();
+          modal({
+            title: 'Copy your API key',
+            body: `<div class="stack"><p>This is the only time the key is shown. Store it somewhere safe, like your integration's secret settings.</p>
+              <span class="secret" style="word-break:break-all">${esc(r.key)}</span>
+              <button class="btn" data-copy>Copy</button></div>`,
+            foot: '<button class="btn primary" data-close>Done</button>',
+            onOpen: (k) => k.querySelector('[data-copy]').addEventListener('click', async () => {
+              try { await navigator.clipboard.writeText(r.key); toast('Copied', 'ok'); } catch { toast('Copy is not available here', 'error'); }
+            }),
+          }).done.then(() => apikeys(el));
+        } catch (err) { m.querySelector('[data-err]').textContent = err.message; }
+      }),
+    }));
+  }
+
+  // ---------------------------------------------------------------- webhooks (US-1002)
+  async function webhooks(el) {
+    const { endpoints, events } = await api('/webhook-endpoints');
+    const DELIVERY = { succeeded: ['Delivered', 'ok'], pending: ['Retrying', 'warn'], failed: ['Failed', 'danger'] };
+    el.innerHTML = `<div class="card stack">
+      <div class="row between"><h2>Webhooks</h2><button class="btn primary" data-new>Add endpoint</button></div>
+      <p class="muted small">TillCloud sends a signed HTTPS POST to your URL when something happens, so your systems can react straight away.
+        Failed deliveries are retried for up to a day. Check the <code>X-TillCloud-Signature</code> header with your endpoint's
+        signing secret: <code>t=&lt;time&gt;,v1=HMAC-SHA256(secret, "&lt;time&gt;.&lt;body&gt;")</code>.</p>
+      ${endpoints.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>URL</th><th>Events</th><th>Status</th><th>Last delivered</th><th></th></tr></thead>
+        <tbody>${endpoints.map((w) => `<tr>
+          <td><code class="small" style="word-break:break-all">${esc(w.url)}</code>${w.description ? `<div class="muted small">${esc(w.description)}</div>` : ''}</td>
+          <td class="small">${w.events.map((x) => `<span class="badge">${esc(x)}</span>`).join(' ')}</td>
+          <td>${w.active ? statusBadge('On', 'ok') : statusBadge('Off', '')}
+            ${w.failed_count ? `<div class="small text-danger">${w.failed_count} failed</div>` : ''}
+            ${w.pending_count ? `<div class="small text-warn">${w.pending_count} waiting</div>` : ''}</td>
+          <td class="nowrap">${w.last_delivered_at ? fmtDateTime(w.last_delivered_at) : '<span class="muted">Never</span>'}</td>
+          <td class="nowrap"><button class="btn sm" data-log="${w.id}">Deliveries</button> <button class="btn sm" data-test="${w.id}">Send test</button>
+            <button class="btn sm" data-edit="${w.id}">Edit</button> <button class="btn sm danger" data-del="${w.id}">Delete</button></td></tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty">No webhooks yet.</div>'}</div>`;
+
+    const form = (w = {}) => `<form class="stack" data-f>
+      <label class="field"><span>Endpoint URL</span><input name="url" type="url" required maxlength="500" placeholder="https://example.com/hooks/tillcloud" value="${esc(w.url || '')}"></label>
+      <label class="field"><span>Description</span><input name="description" maxlength="200" value="${esc(w.description || '')}"></label>
+      <div><b>Send these events</b></div>
+      ${events.map((e) => `<label class="checkbox"><input type="checkbox" name="ev" value="${e.key}" ${(w.events || []).includes(e.key) ? 'checked' : ''}>
+        <code>${esc(e.key)}</code> <span class="muted small">${esc(e.label)}</span></label>`).join('')}
+      ${w.id ? `<label class="checkbox"><input type="checkbox" name="active" ${w.active ? 'checked' : ''}> On</label>` : ''}
+      <p class="error-text" data-err></p></form>`;
+    const read = (f) => ({ url: f.url.value.trim(), description: f.description.value,
+      events: [...f.querySelectorAll('[name=ev]:checked')].map((x) => x.value), active: f.active ? f.active.checked : true });
+
+    el.querySelector('[data-new]').addEventListener('click', () => modal({
+      title: 'Add webhook endpoint', body: form(),
+      foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Add</button>',
+      onOpen: (m, close) => m.querySelector('[data-ok]').addEventListener('click', async () => {
+        const f = m.querySelector('[data-f]');
+        if (!f.reportValidity()) return;
+        try {
+          const r = await api('/webhook-endpoints', { method: 'POST', body: read(f) });
+          close();
+          modal({
+            title: 'Your signing secret',
+            body: `<div class="stack"><p>Use this to check that webhooks really come from TillCloud. It is only shown now.</p>
+              <span class="secret" style="word-break:break-all">${esc(r.secret)}</span><button class="btn" data-copy>Copy</button></div>`,
+            foot: '<button class="btn primary" data-close>Done</button>',
+            onOpen: (k) => k.querySelector('[data-copy]').addEventListener('click', async () => {
+              try { await navigator.clipboard.writeText(r.secret); toast('Copied', 'ok'); } catch { toast('Copy is not available here', 'error'); }
+            }),
+          }).done.then(() => webhooks(el));
+        } catch (err) { m.querySelector('[data-err]').textContent = err.message; }
+      }),
+    }));
+    el.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => {
+      const w = endpoints.find((x) => x.id === b.dataset.edit);
+      modal({
+        title: 'Edit webhook endpoint', body: form(w),
+        foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Save</button>',
+        onOpen: (m, close) => m.querySelector('[data-ok]').addEventListener('click', async () => {
+          const f = m.querySelector('[data-f]');
+          if (!f.reportValidity()) return;
+          try { await api(`/webhook-endpoints/${w.id}`, { method: 'PUT', body: read(f) }); close(); toast('Saved', 'ok'); webhooks(el); }
+          catch (err) { m.querySelector('[data-err]').textContent = err.message; }
+        }),
+      });
+    }));
+    el.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Delete this webhook?', 'Its delivery history is deleted too.', { confirmText: 'Delete', danger: true }))) return;
+      try { await api(`/webhook-endpoints/${b.dataset.del}`, { method: 'DELETE' }); toast('Deleted', 'ok'); webhooks(el); } catch (err) { errorToast(err); }
+    }));
+    el.querySelectorAll('[data-test]').forEach((b) => b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        const d = await api(`/webhook-endpoints/${b.dataset.test}/test`, { method: 'POST' });
+        if (d.status === 'succeeded') toast(`Test delivered (HTTP ${d.last_status_code}, ${d.last_duration_ms} ms)`, 'ok');
+        else toast(`Test not delivered: ${d.last_error}`, 'error');
+        webhooks(el);
+      } catch (err) { errorToast(err); b.disabled = false; }
+    }));
+    el.querySelectorAll('[data-log]').forEach((b) => b.addEventListener('click', async () => {
+      const showLog = async (m) => {
+        const rows = await api(`/webhook-endpoints/${b.dataset.log}/deliveries`);
+        m.querySelector('[data-log-body]').innerHTML = rows.length ? `<div class="table-wrap"><table>
+          <thead><tr><th>Event</th><th>Created</th><th>Status</th><th class="num">Tries</th><th>Last answer</th><th></th></tr></thead>
+          <tbody>${rows.map((d) => `<tr>
+            <td><code>${esc(d.event_type)}</code></td><td class="nowrap">${fmtDateTime(d.created_at)}</td>
+            <td>${statusBadge(...DELIVERY[d.status])}${d.status === 'pending' && d.attempts ? `<div class="muted small">next ${fmtDateTime(d.next_attempt_at)}</div>` : ''}</td>
+            <td class="num">${d.attempts}</td>
+            <td class="small">${d.last_status_code ? `HTTP ${d.last_status_code}` : ''} ${esc(d.last_error)}${d.last_duration_ms != null ? ` <span class="muted">${d.last_duration_ms} ms</span>` : ''}</td>
+            <td>${d.status !== 'succeeded' ? `<button class="btn sm" data-retry="${d.id}">Send again</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`
+          : '<div class="empty">Nothing sent yet.</div>';
+        m.querySelectorAll('[data-retry]').forEach((r) => r.addEventListener('click', async () => {
+          r.disabled = true;
+          try {
+            const d = await api(`/webhook-endpoints/deliveries/${r.dataset.retry}/retry`, { method: 'POST' });
+            toast(d.status === 'succeeded' ? 'Delivered' : `Not delivered: ${d.last_error}`, d.status === 'succeeded' ? 'ok' : 'error');
+            showLog(m);
+          } catch (err) { errorToast(err); r.disabled = false; }
+        }));
+      };
+      modal({
+        title: 'Recent deliveries', wide: true, body: '<div data-log-body><div class="empty">Loading…</div></div>',
+        foot: '<button class="btn primary" data-close>Close</button>',
+        onOpen: (m) => showLog(m).catch(errorToast),
+      }).done.then(() => webhooks(el));
+    }));
+  }
+
   // ---------------------------------------------------------------- stores & registers (US-301)
   async function stores(el) {
     const [data, lists] = await Promise.all([api('/stores'), api('/price-lists')]);
     el.innerHTML = `<div class="row end" style="margin-bottom:1rem">
-        <button class="btn" data-add-store>Add store</button><button class="btn primary" data-add-reg>Add register</button></div>
+        <a class="btn" href="#/registers">Register status</a><button class="btn" data-add-store>Add store</button><button class="btn primary" data-add-reg>Add register</button></div>
       <div class="grid-2">${data.stores.map((s) => `<div class="card"><h2>${esc(s.name)}</h2><p class="muted small">${esc(s.address)}</p>
         <label class="field" style="margin-bottom:.75rem"><span>Prices</span><select data-store-list="${s.id}">
           <option value="">Normal prices</option>${lists.map((l) => `<option value="${l.id}" ${l.id === s.price_list_id ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}
@@ -148,35 +315,92 @@ export async function render(root) {
   // ---------------------------------------------------------------- billing (US-1101..1104)
   async function billing(el) {
     const b = await api('/billing');
-    const status = b.tenant.subscription_status;
+    const t = b.tenant;
+    const status = t.subscription_status;
+    const current = b.plans.find((p) => p.code === t.plan_code);
+    const paying = status === 'active';
+    const usd = (c) => money(c, 'USD');
+    const KIND = { new: 'New subscription', renewal: 'Renewal', proration: 'Plan change' };
     el.innerHTML = `
       <div class="card"><div class="row between"><div>
-        <h2>Current plan: ${esc(b.plans.find((p) => p.code === b.tenant.plan_code)?.name)}</h2>
-        <p class="muted">${status === 'trialing' ? `Free trial ends ${esc(fmtDate(b.tenant.trial_ends_at))}` : `Status: ${esc(status.replace('_', ' '))}`}</p></div>
-        ${statusBadge(status.replace('_', ' '), status === 'active' ? 'ok' : status === 'trialing' ? 'brand' : 'danger')}</div>
-        <p class="small">Using ${b.usage.stores} store(s), ${b.usage.registers} register(s), ${b.usage.users} staff.</p></div>
-      <div class="kpis" style="margin-top:1rem">${b.plans.map((p) => `<div class="kpi">
-        <div class="label">${esc(p.name)}</div><div class="value">${money(p.price_cents, 'USD')}<span class="muted small"> / month</span></div>
+        <h2>Current plan: ${esc(current?.name)}</h2>
+        <p class="muted">${status === 'trialing' ? `Free trial ends ${esc(fmtDate(t.trial_ends_at))}`
+          : paying && t.cancel_at_period_end ? `Cancelled: your plan stays active until ${esc(fmtDate(t.current_period_end))}, then ends`
+          : paying ? `Renews ${esc(fmtDate(t.current_period_end))} for ${usd(current.price_cents)}`
+          : status === 'past_due' ? 'Your last payment failed. Pay the unpaid invoice below to avoid suspension.'
+          : `Status: ${esc(status.replace('_', ' '))}`}</p></div>
+        ${statusBadge(t.cancel_at_period_end ? 'ending' : status.replace('_', ' '), status === 'active' && !t.cancel_at_period_end ? 'ok' : status === 'trialing' ? 'brand' : status === 'active' ? 'warn' : 'danger')}</div>
+        <p class="small">Using ${b.usage.stores} store(s), ${b.usage.registers} register(s), ${b.usage.users} staff.
+          ${t.account_credit_cents ? `<b>Account credit: ${usd(t.account_credit_cents)}</b>, used on your next invoices.` : ''}</p>
+        ${paying ? `<div class="row">${t.cancel_at_period_end ? '<button class="btn primary" data-resume>Keep my subscription</button>'
+          : '<button class="btn danger" data-cancel>Cancel subscription</button>'}</div>` : ''}</div>
+      <div class="kpis" style="margin-top:1rem">${b.plans.map((p) => {
+        const label = !paying ? 'Subscribe' : p.price_cents > current.price_cents ? 'Upgrade' : 'Downgrade';
+        return `<div class="kpi">
+        <div class="label">${esc(p.name)}</div><div class="value">${usd(p.price_cents)}<span class="muted small"> / month</span></div>
         <p class="small">Up to ${p.max_stores} store(s), ${p.max_registers} registers, ${p.max_users} staff</p>
-        ${p.code === b.tenant.plan_code && status === 'active' ? statusBadge('current plan', 'ok')
-          : `<button class="btn ${p.code === b.tenant.plan_code ? 'primary' : ''} block" data-plan="${p.code}">${status === 'active' ? 'Switch' : 'Subscribe'}</button>`}
-      </div>`).join('')}</div>
-      <p class="muted small">Demo mode: payment is simulated and no card is charged.</p>
+        ${p.code === t.plan_code && paying ? statusBadge('current plan', 'ok')
+          : `<button class="btn ${p.code === t.plan_code || label === 'Upgrade' ? 'primary' : ''} block" data-plan="${p.code}">${label}</button>`}
+      </div>`;
+      }).join('')}</div>
+      <p class="muted small">Changing plan part way through a month is prorated by the days left: upgrades are charged the difference now,
+        downgrades leave the difference as credit. Demo mode: payment is simulated and no card is charged.</p>
       <h2 style="margin-top:1rem">Invoices</h2>
-      ${b.invoices.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>Plan</th><th>Period</th><th>Reference</th><th class="num">Amount</th><th>Status</th></tr></thead>
-        <tbody>${b.invoices.map((i) => `<tr><td>${esc(fmtDate(i.created_at))}</td><td>${esc(i.plan_code)}</td><td>${esc(i.period_start)} – ${esc(i.period_end)}</td>
-          <td class="muted small">${esc(i.reference)}</td><td class="num">${money(i.amount_cents, 'USD')}</td>
-          <td>${statusBadge(i.status, i.status === 'paid' ? 'ok' : 'danger')}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No invoices yet.</p>'}`;
+      ${b.invoices.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>For</th><th>Period</th><th>Reference</th><th class="num">Amount</th><th>Status</th></tr></thead>
+        <tbody>${b.invoices.map((i) => `<tr><td class="nowrap">${esc(fmtDate(i.created_at))}</td>
+          <td>${esc(KIND[i.kind] || i.kind)} · ${esc(b.plans.find((p) => p.code === i.plan_code)?.name || i.plan_code)}
+            ${i.lines.length > 1 || i.credit_applied_cents ? `<div class="muted small">${i.lines.map((l) => `${esc(l.description)}: ${usd(l.amount_cents)}`).join('<br>')}
+              ${i.credit_applied_cents ? `<br>Credit used: −${usd(i.credit_applied_cents)}` : ''}</div>` : ''}</td>
+          <td class="nowrap">${esc(i.period_start)} – ${esc(i.period_end)}</td>
+          <td class="muted small">${esc(i.reference)}</td><td class="num">${usd(i.amount_cents)}</td>
+          <td>${statusBadge(i.status === 'failed' ? 'unpaid' : i.status, i.status === 'paid' ? 'ok' : 'danger')}
+            ${i.status === 'failed' ? `<div class="muted small">${esc(i.last_error)}${i.next_retry_at ? ` · retry ${esc(fmtDate(i.next_retry_at))}` : ''}</div>
+              <button class="btn sm primary" data-pay="${i.id}" style="margin-top:.25rem">Pay ${usd(i.amount_cents)} now</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No invoices yet.</p>'}`;
+
     el.querySelectorAll('[data-plan]').forEach((btn) => btn.addEventListener('click', async () => {
-      const plan = b.plans.find((p) => p.code === btn.dataset.plan);
-      if (!(await confirmDialog(`Subscribe to ${plan.name}?`, `${money(plan.price_cents, 'USD')} per month (simulated payment).`))) return;
-      try {
-        await api('/billing/subscribe', { method: 'POST', body: { plan_code: plan.code } });
-        await loadMe();
-        toast(`You are now on ${plan.name}`, 'ok');
-        location.reload();
-      } catch (err) { errorToast(err); }
+      let pv;
+      try { pv = await api(`/billing/preview?plan_code=${encodeURIComponent(btn.dataset.plan)}`); } catch (err) { errorToast(err); return; }
+      const title = { new: `Subscribe to ${pv.plan_name}`, upgrade: `Upgrade to ${pv.plan_name}`, downgrade: `Downgrade to ${pv.plan_name}` }[pv.kind];
+      modal({
+        title,
+        body: pv.blocked.length ? `<div class="banner warn" style="border-radius:var(--radius)"><b>You cannot move to ${esc(pv.plan_name)} yet.</b>
+            <ul>${pv.blocked.map((m) => `<li>${esc(m)}</li>`).join('')}</ul></div>`
+          : `<table><tbody>${pv.lines.map((l) => `<tr><td>${esc(l.description)}</td><td class="num">${usd(l.amount_cents)}</td></tr>`).join('')}
+            ${pv.credit_applied_cents ? `<tr><td>Account credit used</td><td class="num">−${usd(pv.credit_applied_cents)}</td></tr>` : ''}
+            <tr><td><b>Charged now</b></td><td class="num"><b>${usd(pv.amount_due_cents)}</b></td></tr>
+            ${pv.credit_added_cents ? `<tr><td>Added to your account credit</td><td class="num">${usd(pv.credit_added_cents)}</td></tr>` : ''}</tbody></table>
+            <p class="small muted">${pv.kind === 'new' ? `Then ${usd(pv.lines[0].amount_cents)} each month from ${esc(fmtDate(pv.period_end))}.`
+              : `Your billing date stays the same; from ${esc(fmtDate(pv.period_end))} you pay the ${esc(pv.plan_name)} price.`}</p>`,
+        foot: `<button class="btn" data-close>${pv.blocked.length ? 'Close' : 'Cancel'}</button>
+          ${pv.blocked.length ? '' : `<button class="btn primary" data-ok>${pv.amount_due_cents ? `Pay ${usd(pv.amount_due_cents)}` : 'Confirm'}</button>`}`,
+        onOpen: (m, close) => m.querySelector('[data-ok]')?.addEventListener('click', async () => {
+          try {
+            await api('/billing/subscribe', { method: 'POST', body: { plan_code: pv.plan_code } });
+            close();
+            await loadMe();
+            toast(`You are now on ${pv.plan_name}`, 'ok');
+            location.reload();
+          } catch (err) { errorToast(err); }
+        }),
+      });
     }));
+    el.querySelectorAll('[data-pay]').forEach((btn) => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await api(`/billing/invoices/${btn.dataset.pay}/pay`, { method: 'POST' });
+        await loadMe();
+        toast('Payment received. Thank you!', 'ok');
+        location.reload();
+      } catch (err) { errorToast(err); btn.disabled = false; }
+    }));
+    el.querySelector('[data-cancel]')?.addEventListener('click', async () => {
+      if (!(await confirmDialog('Cancel your subscription?', `You keep ${current.name} until ${fmtDate(t.current_period_end)} and are not charged again. You can change your mind until then.`,
+        { confirmText: 'Cancel subscription', danger: true }))) return;
+      try { await api('/billing/cancel', { method: 'POST' }); toast('Subscription will end at the end of the period', 'ok'); billing(el); } catch (err) { errorToast(err); }
+    });
+    el.querySelector('[data-resume]')?.addEventListener('click', async () => {
+      try { await api('/billing/resume', { method: 'POST' }); toast('Your subscription will continue', 'ok'); billing(el); } catch (err) { errorToast(err); }
+    });
   }
 
   // ---------------------------------------------------------------- audit (US-1201)
