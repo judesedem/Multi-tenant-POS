@@ -848,6 +848,11 @@ export async function seed({ resetFirst = false } = {}) {
      WHERE status = 'paid' AND amount_cents > 0`);
   await adminPool.query(`INSERT INTO gateway_charges (reference, tenant_id, amount_cents, description, created_at)
     SELECT 'MOCK-SUB-0RPHAN01', id, 7900, 'renewal growth', now() - interval '6 days' FROM tenants WHERE slug = 'ama-cafe'`);
+  // US-1304: the café is a pilot for scheduled report emails (normally Enterprise only).
+  await adminPool.query(`INSERT INTO feature_flag_overrides (flag_key, tenant_id, enabled, note, set_by)
+    SELECT 'scheduled_reports', id, true, 'Pilot customer for scheduled reports', $1 FROM tenants WHERE slug = 'ama-cafe'
+    ON CONFLICT DO NOTHING`, [PLATFORM_ADMIN.name]);
+
   // US-1302: a finished support session at the café, with its request log.
   await withAdmin(async (c) => {
     const who = (await c.query(

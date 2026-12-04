@@ -597,6 +597,8 @@ export async function render(root) {
     let method = 'cash';
     const quick = cashSuggestions(b.total_cents);
 
+    // US-1304: requests to the customer's phone can be switched off; a reference typed in still works.
+    const momoRequests = state.me.features?.mobile_money_requests !== false;
     modal({
       title: partLines ? 'Take payment: split bill' : 'Take payment',
       body: `
@@ -609,15 +611,15 @@ export async function render(root) {
         <label class="field"><span data-amount-label>Cash received</span><input type="text" inputmode="decimal" data-amount></label>
         <div class="quick-cash" data-quick style="margin-top:.5rem"></div>
         <div class="stack hidden" data-momo style="margin-top:.5rem">
-          <div class="form-grid">
+          <div class="form-grid ${momoRequests ? '' : 'hidden'}">
             <label class="field"><span>Customer's mobile money number</span>
               <input type="tel" data-momo-phone value="${esc(basket.customer?.phone || '')}" autocomplete="off"></label>
             <label class="field"><span>Network</span><select data-momo-net>
               ${['MTN', 'Telecel', 'AirtelTigo', 'M-Pesa', 'Airtel', 'Other'].map((n) => `<option>${n}</option>`).join('')}</select></label>
           </div>
-          <button class="btn primary" data-momo-send>Send payment request to phone</button>
+          <button class="btn primary ${momoRequests ? '' : 'hidden'}" data-momo-send>Send payment request to phone</button>
           <p class="small" data-momo-status></p>
-          <label class="checkbox small"><input type="checkbox" data-momo-manual> Already paid another way (e.g. to the shop's number): type the reference instead</label>
+          <label class="checkbox small ${momoRequests ? '' : 'hidden'}"><input type="checkbox" data-momo-manual ${momoRequests ? '' : 'checked'}> Already paid another way (e.g. to the shop's number): type the reference instead</label>
         </div>
         <label class="field hidden" data-ref-wrap style="margin-top:.5rem"><span>Reference (optional; type DECLINE to simulate a decline)</span>
           <input type="text" data-ref></label>

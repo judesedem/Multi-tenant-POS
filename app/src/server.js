@@ -29,6 +29,7 @@ import { renewSubscriptions, runDunning } from './billing.js';
 import { recordMetrics } from './metrics.js';
 import dataRequestRoutes, { dataRequestHousekeeping } from './routes/dataRequests.js';
 import { openapi } from './openapi.js';
+import { requireFeature } from './flags.js';
 import { tx } from './http.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -59,7 +60,7 @@ export function createApp() {
   // and rate limit. It reuses the app's own handlers and permission checks.
   app.get('/api/v1/openapi.json', (_req, res) => res.json(openapi()));
   const v1 = express.Router();
-  v1.use(apiKeyAuth, rateLimit);
+  v1.use(apiKeyAuth, rateLimit, requireFeature('public_api'));
   v1.get('/stores', async (req, res) => res.json(await tx(req, async (c) => {
     const stores = (await c.query('SELECT id, name, address FROM stores WHERE active ORDER BY created_at')).rows;
     const regs = (await c.query('SELECT id, store_id, name FROM registers WHERE active ORDER BY created_at')).rows;
@@ -86,11 +87,11 @@ export function createApp() {
   app.use('/api/customers', customerRoutes);
   app.use('/api/price-lists', priceListRoutes);
   app.use('/api/modifiers', modifierRoutes);
-  app.use('/api/tables', tableRoutes);
-  app.use('/api/momo', momoRoutes);
+  app.use('/api/tables', requireFeature('table_service'), tableRoutes);
+  app.use('/api/momo', requireFeature('mobile_money_requests'), momoRoutes);
   app.use('/api/registers', registerRoutes);
-  app.use('/api/api-keys', apiKeyRoutes);
-  app.use('/api/webhook-endpoints', webhookRoutes);
+  app.use('/api/api-keys', requireFeature('public_api'), apiKeyRoutes);
+  app.use('/api/webhook-endpoints', requireFeature('webhooks'), webhookRoutes);
   app.use('/api/data-requests', dataRequestRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
