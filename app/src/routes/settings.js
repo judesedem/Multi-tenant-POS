@@ -568,14 +568,14 @@ router.get('/data-region', requirePermission('settings.manage'), async (req, res
     const region = (await c.query(
       `SELECT r.code, r.name, r.location, r.backup_location FROM tenants t JOIN regions r ON r.code = t.region_code`)).rows[0];
     const backups = (await c.query(
-      `SELECT id, region_code, location, object_key, size_bytes, sha256, row_count, status, error, created_at, expires_at
+      `SELECT id, region_code, location, object_key, size_bytes, sha256, row_count, status, error, created_at, expires_at, encryption, key_id
          FROM tenant_backups ORDER BY created_at DESC LIMIT 30`)).rows;
     return { region, backups, pinned: true };
   }));
 });
 router.post('/data-region/backup', requirePermission('settings.manage'), async (req, res) => {
   if (req.auth.storeIds) throw new HttpError(403, 'Only head office can start a backup');
-  const b = await backupTenant(req.auth.tenantId);
+  const { wrapped_key: _wrapped, ...b } = await backupTenant(req.auth.tenantId);
   await tx(req, (c) => audit(c, req, 'backup.requested', 'tenant_backup', b.id, { status: b.status, location: b.location }));
   res.status(b.status === 'completed' ? 201 : 502).json(b.status === 'completed' ? b : { error: `Backup failed: ${b.error}`, ...b });
 });

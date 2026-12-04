@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import { adminPool, withTenant } from './db.js';
 import { HttpError, badRequest } from './http.js';
 import { exportData } from './routes/account.js';
+import { encryptBackup, decryptBackup } from './backupCrypto.js';
 
 export const servedRegions = () => (process.env.SERVED_REGIONS || 'af-south,eu-central,us-east')
   .split(',').map((s) => s.trim()).filter(Boolean);
@@ -42,6 +43,7 @@ export const backupStore = {
     this.objects.set(`${location}/${key}`, bytes);
   },
   delete(location, key) { this.objects.delete(`${location}/${key}`); },
+  get(location, key) { return this.objects.get(`${location}/${key}`) || null; },
 };
 
 /** Backs one business up to its region's storage. */
@@ -49,17 +51,20 @@ export async function backupTenant(tenantId) {
   const t = (await adminPool.query(
     'SELECT t.id, t.slug, t.region_code, r.backup_location FROM tenants t JOIN regions r ON r.code = t.region_code WHERE t.id = $1', [tenantId])).rows[0];
   if (!t) return null;
-  const key = `${t.region_code}/${t.id}/${new Date().toISOString().replace(/[:.]/g, '-')}.json.gz`;
+  const key = `${t.region_code}/${t.id}/${new Date().toISOString().replace(/[:.]/g, '-')}.json.gz.enc`;
   try {
     if (!servedRegions().includes(t.region_code)) throw new Error(`This deployment does not serve ${t.region_code}`);
     const data = await withTenant(t.id, (c) => exportData(c));
     const rows = Object.values(data).reduce((n, v) => n + (Array.isArray(v) ? v.length : 0), 0);
-    const bytes = zlib.gzipSync(JSON.stringify(data));
+    // US-1202: encrypted before it leaves this process; storage only ever holds ciphertext.
+    const sealed = encryptBackup(zlib.gzipSync(JSON.stringify(data)));
+    const bytes = sealed.bytes;
     await backupStore.put(t.region_code, t.backup_location, key, bytes);
     return (await adminPool.query(
-      `INSERT INTO tenant_backups (tenant_id, region_code, location, object_key, size_bytes, sha256, row_count, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'completed') RETURNING *`,
-      [t.id, t.region_code, t.backup_location, key, bytes.length, crypto.createHash('sha256').update(bytes).digest('hex'), rows])).rows[0];
+      `INSERT INTO tenant_backups (tenant_id, region_code, location, object_key, size_bytes, sha256, row_count, status, encryption, key_id, wrapped_key)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'completed', $8, $9, $10) RETURNING *`,
+      [t.id, t.region_code, t.backup_location, key, bytes.length, crypto.createHash('sha256').update(bytes).digest('hex'), rows,
+        sealed.algorithm, sealed.keyId, sealed.wrappedKey])).rows[0];
   } catch (err) {
     return (await adminPool.query(
       `INSERT INTO tenant_backups (tenant_id, region_code, location, object_key, status, error)
@@ -81,4 +86,15 @@ export async function runBackups() {
       ORDER BY t.created_at`, [servedRegions()])).rows;
   for (const t of due) (await backupTenant(t.id))?.status === 'completed' ? out.completed++ : out.failed++;
   return out;
+}
+
+/** US-1202: reads a backup back: checks its checksum, decrypts it and returns the business's data. */
+export async function readBackup(backupId) {
+  const b = (await adminPool.query('SELECT * FROM tenant_backups WHERE id = $1', [backupId])).rows[0];
+  if (!b || b.status !== 'completed') throw new Error('No completed backup with that id');
+  const bytes = backupStore.get(b.location, b.object_key);
+  if (!bytes) throw new Error('The backup object is missing from storage');
+  if (crypto.createHash('sha256').update(bytes).digest('hex') !== b.sha256) throw new Error('The backup object does not match its checksum');
+  const plain = b.encryption ? decryptBackup(bytes, b.wrapped_key) : bytes;
+  return JSON.parse(zlib.gunzipSync(plain).toString('utf8'));
 }

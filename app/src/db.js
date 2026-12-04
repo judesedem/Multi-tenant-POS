@@ -7,7 +7,8 @@ pg.types.setTypeParser(20, (v) => Number(v));   // int8
 pg.types.setTypeParser(1700, (v) => Number(v)); // numeric
 pg.types.setTypeParser(1082, (v) => v);         // date: keep 'YYYY-MM-DD', no timezone shift
 
-const base = { host: config.db.host, port: config.db.port, database: config.db.database, max: 10 };
+// US-1202: TLS to the database when DB_SSL is set (verify-full checks the certificate).
+const base = { host: config.db.host, port: config.db.port, database: config.db.database, max: 10, ssl: config.db.ssl };
 
 // Privileged pool: bypasses row-level security. Used only for sign-up, login,
 // migrations, seeding and the platform-admin console. Never for tenant requests.

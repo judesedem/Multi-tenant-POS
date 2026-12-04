@@ -20,6 +20,35 @@ TAGS_FILE=deploy/.tags
 touch "$TAGS_FILE"; set -a; source "$TAGS_FILE"; set +a
 log() { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }
 
+# US-1202: certificates (a private CA for the database, and one for the proxy:
+# replace deploy/tls/proxy.* with your CA-issued certificate in production)
+# and the secret files the app and database read (the stand-in for a vault).
+ensure_tls() {
+  local d=deploy/tls
+  [[ -f $d/ca.crt && -f $d/db.crt && -f $d/proxy.crt ]] && return
+  log "creating TLS certificates in $d"
+  mkdir -p $d
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=TillCloud CA" -keyout $d/ca.key -out $d/ca.crt 2>/dev/null
+  for name in db proxy; do
+    local cn=$name; [[ $name == proxy ]] && cn=localhost
+    openssl req -newkey rsa:2048 -nodes -subj "/CN=$cn" -keyout $d/$name.key -out $d/$name.csr 2>/dev/null
+    printf 'subjectAltName=DNS:%s,DNS:localhost\nextendedKeyUsage=serverAuth\n' "$cn" > $d/$name.ext
+    openssl x509 -req -in $d/$name.csr -CA $d/ca.crt -CAkey $d/ca.key -CAcreateserial -days 825 -extfile $d/$name.ext -out $d/$name.crt 2>/dev/null
+  done
+  chmod 600 $d/*.key; chmod 644 $d/*.crt
+}
+ensure_secrets() {
+  local d=deploy/secrets
+  mkdir -p $d; chmod 700 $d
+  write() { [[ -s $d/$1 ]] || { (umask 077; printf '%s' "$2" > $d/$1); log "created secret $1"; }; }
+  write db_owner_password "$DB_OWNER_PASSWORD"
+  write db_app_password "$DB_APP_PASSWORD"
+  write jwt_secret "$JWT_SECRET"
+  write backup_encryption_key "$(openssl rand -hex 32)"
+}
+ensure_tls
+ensure_secrets
+
 [[ -f "$ACTIVE_FILE" ]] || printf 'server app_blue:8080 max_fails=0;\n' > "$ACTIVE_FILE"
 active=$(grep -o 'app_[a-z]*' "$ACTIVE_FILE")
 if [[ "$active" == app_blue ]]; then idle=app_green; else idle=app_blue; fi

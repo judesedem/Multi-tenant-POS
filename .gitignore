@@ -5,3 +5,6 @@ deploy/.tags.tmp
 deploy/.verify.log
 deploy/nginx/active.conf.tmp
 deploy/nginx/active.conf
+certs/
+deploy/tls/
+deploy/secrets/
