@@ -29,6 +29,15 @@ export function render(root) {
   const choose = root.querySelector('[data-choose]');
   let creds = null;
   root.querySelector('[data-forgot]').addEventListener('click', () => rememberEmail(form.querySelector('[name=email]')));
+  // US-107: on a business's own domain, sign in to that business.
+  api('/public/branding').then((b) => {
+    if (!b.business) return;
+    root.querySelector('.brand span:last-child').textContent = b.business;
+    form.querySelector('h1').textContent = `Sign in to ${b.business}`;
+    const slug = form.querySelector('[name=tenant_slug]');
+    slug.value = b.slug;
+    slug.closest('label').hidden = true;
+  }).catch(() => {});
 
   async function attempt(body, path = '/auth/login') {
     error.textContent = '';

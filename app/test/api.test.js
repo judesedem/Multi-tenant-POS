@@ -15,12 +15,13 @@ import { smsOutbox } from '../src/sms.js';
 import { forecastDays, backtest, trendFactor, staffingGuide, stockCover } from '../src/forecast.js';
 import { ledger, difference, autoPost } from '../src/accounting.js';
 import { shop, signWebhook } from '../src/ecommerce.js';
+import { resolver, acme, runDomainJobs, clearHostCache } from '../src/domains.js';
+import { invalidateFlags } from '../src/flags.js';
 import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gateway } from '../src/billing.js';
 import bcrypt from 'bcryptjs';
 import { computeMetrics, reconciliation } from '../src/metrics.js';
 import { dataRequestHousekeeping } from '../src/routes/dataRequests.js';
 import { purgeClosedAccounts } from '../src/routes/account.js';
-import { invalidateFlags } from '../src/flags.js';
 import { periodFor, runScheduledReports } from '../src/scheduledReports.js';
 import zlib from 'node:zlib';
 import http from 'node:http';
@@ -86,8 +87,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -2360,4 +2361,93 @@ test('online store: two-way product sync, POS wins conflicts and stock, signed i
   assert.equal((await api('/staff', 'POST', { email: `cashier-j-${run}@example.test`, full_name: 'Jo Cashier', role: 'cashier', pin: '9292' })).status, 201);
   assert.equal((await call('/ecommerce', { token: (await pinSwitch(J, '9292')).data.token })).status, 403);
   assert.equal((await call('/ecommerce', { token: A.token })).data.connection, null, 'other businesses see nothing');
+});
+
+// ---------------------------------------------------------------- US-107 custom domains
+
+test('custom domains: DNS TXT verification, automatic TLS with renewal, branded sign-in, plan gated', async () => {
+  const K = { slug: `test-k-${run}`, email: `owner-k-${run}@example.test` };
+  await signup(K);
+  const api = (path, method = 'GET', body, token = K.token) => call(path, { token, method, body });
+  assert.equal((await api('/domains')).status, 403, 'not on the starter plan');
+  await adminPool.query("UPDATE tenants SET plan_code = 'growth' WHERE id = $1", [K.id]);
+  invalidateFlags();
+  assert.ok((await api('/auth/me')).data.features.custom_domains);
+
+  for (const bad of ['', 'not a domain', 'shop.tillcloud.app', 'localhost']) {
+    assert.equal((await api('/domains', 'POST', { domain: bad })).status, 400, bad);
+  }
+  const domain = `pos.k-${run}.example`;
+  const add = await api('/domains', 'POST', { domain: `https://POS.K-${run}.example/` });
+  assert.equal(add.status, 201, JSON.stringify(add.data));
+  assert.equal(add.data.domain, domain);
+  const [txt, cname] = add.data.records;
+  assert.deepEqual([txt.type, txt.name, cname.value], ['TXT', `_tillcloud-challenge.${domain}`, 'custom.tillcloud.app']);
+  assert.equal((await api('/domains', 'POST', { domain })).status, 409, 'one business per domain');
+
+  // DNS as the business sets it up, step by step.
+  const dnsRecords = { txt: {}, cname: {} };
+  const lookup = (kind) => async (name) => {
+    if (!dnsRecords[kind][name]) throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });
+    return dnsRecords[kind][name];
+  };
+  const realTxt = resolver.txt;
+  const realCname = resolver.cname;
+  resolver.txt = lookup('txt');
+  resolver.cname = lookup('cname');
+  try {
+    let v = (await api(`/domains/${add.data.id}/verify`, 'POST')).data;
+    assert.deepEqual([v.status, v.live], ['pending', false]);
+    assert.match(v.check_error, /No TXT record found/);
+    dnsRecords.txt[txt.name] = [['tillcloud-verify=wrong']];
+    v = (await api(`/domains/${add.data.id}/verify`, 'POST')).data;
+    assert.match(v.check_error, /does not contain/);
+
+    // Right record: verified, certificate issued straight away; the CNAME is still missing.
+    dnsRecords.txt[txt.name] = [['some-other-record'], [txt.value]];
+    v = (await api(`/domains/${add.data.id}/verify`, 'POST')).data;
+    assert.deepEqual([v.status, v.cert_status, v.live, v.cname_ok], ['verified', 'issued', true, false]);
+    assert.match(v.check_error, /CNAME/);
+    assert.ok(acme.issued.includes(domain));
+    const days = (Date.parse(v.cert_expires_at) - Date.now()) / 86_400_000;
+    assert.ok(days > 89 && days <= 90);
+
+    // Sign-in on the custom domain is branded for this business.
+    const brandingFor = (host) => new Promise((resolve, reject) => {
+      const u = new URL(`${base}/api/public/branding`);
+      http.get({ hostname: u.hostname, port: u.port, path: u.pathname, headers: { Host: host } }, (res) => {
+        let body = '';
+        res.on('data', (d) => { body += d; });
+        res.on('end', () => resolve(JSON.parse(body)));
+      }).on('error', reject);
+    });
+    clearHostCache();
+    assert.deepEqual(await brandingFor(domain), { business: `Test ${K.slug}`, slug: K.slug });
+    assert.deepEqual(await brandingFor('elsewhere.example'), { business: null });
+
+    // Renewal 30 days before expiry: a failure keeps the current certificate, the next run renews.
+    await adminPool.query("UPDATE custom_domains SET cert_expires_at = now() + interval '10 days' WHERE id = $1", [add.data.id]);
+    acme.failNext = 1;
+    await runDomainJobs();
+    let d = (await api('/domains')).data[0];
+    assert.equal(d.cert_status, 'issued', 'still serving with the current certificate');
+    assert.match(d.cert_error, /could not complete/);
+    await runDomainJobs();
+    d = (await api('/domains')).data[0];
+    assert.ok(Date.parse(d.cert_expires_at) > Date.now() + 80 * 86_400_000, 'renewed');
+
+    // A domain never verified gives up after 7 days.
+    const stale = (await api('/domains', 'POST', { domain: `old.k-${run}.example` })).data;
+    await adminPool.query("UPDATE custom_domains SET created_at = now() - interval '8 days' WHERE id = $1", [stale.id]);
+    await runDomainJobs();
+    assert.equal((await api('/domains')).data.find((x) => x.id === stale.id).status, 'failed');
+    assert.equal((await api('/domains', 'POST', { domain: `third.k-${run}.example` })).status, 201);
+    assert.equal((await api('/domains', 'POST', { domain: `fourth.k-${run}.example` })).status, 400, 'at most three');
+    assert.equal((await api(`/domains/${stale.id}`, 'DELETE')).status, 204);
+  } finally {
+    resolver.txt = realTxt;
+    resolver.cname = realCname;
+  }
+  assert.equal((await api('/staff', 'POST', { email: `cashier-k-${run}@example.test`, full_name: 'Kay Cashier', role: 'cashier', pin: '9393' })).status, 201);
+  assert.equal((await call('/domains', { token: (await pinSwitch(K, '9393')).data.token })).status, 403);
 });

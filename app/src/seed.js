@@ -179,7 +179,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE ecommerce_sync_log, ecommerce_orders, ecommerce_links, ecommerce_connections, journal_postings, accounting_settings, campaign_messages, campaigns, stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE custom_domains, ecommerce_sync_log, ecommerce_orders, ecommerce_links, ecommerce_connections, journal_postings, accounting_settings, campaign_messages, campaigns, stock_transfer_lines, stock_transfers, stock_count_lines, stock_counts, impersonation_actions, impersonations, gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -1014,6 +1014,18 @@ export async function seed({ resetFirst = false } = {}) {
       await c.query(`INSERT INTO ecommerce_sync_log (tenant_id, kind, message, created_at) VALUES ($1, 'order', 'Online order #1001: 1 line taken off stock', now() - interval '2 days')`, [k.id]);
     }
   });
+
+  // US-107: HealthPlus staff sign in at pos.healthplus.example (verified, with
+  // a certificate); a second domain is still waiting for its DNS record.
+  await adminPool.query(
+    `INSERT INTO custom_domains (tenant_id, domain, verification_token, status, last_checked_at, verified_at, cert_status, cert_issued_at, cert_expires_at, check_error)
+     SELECT id, 'pos.healthplus.example', $1, 'verified', now() - interval '1 hour', now() - interval '20 days', 'issued',
+            now() - interval '20 days', now() + interval '70 days', ''
+       FROM tenants WHERE slug = 'healthplus'
+     UNION ALL
+     SELECT id, 'tills.healthplus-lekki.example', $2, 'pending', now() - interval '5 minutes', NULL, 'none', NULL, NULL,
+            'No TXT record found at _tillcloud-challenge.tills.healthplus-lekki.example yet. DNS changes can take up to an hour.'
+       FROM tenants WHERE slug = 'healthplus'`, [crypto.randomBytes(16).toString('hex'), crypto.randomBytes(16).toString('hex')]);
 
   // US-805: the café owner gets a weekly sales-by-day PDF on Monday mornings.
   await adminPool.query(`INSERT INTO report_schedules (tenant_id, member_id, report, frequency, weekday, hour, format, unsubscribe_token,
