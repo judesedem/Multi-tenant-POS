@@ -1,6 +1,6 @@
 // The till (EP-04, EP-05, EP-09): scan / tap / search, basket, discounts,
 // hold & recall, void, split tenders, receipts, and offline selling.
-import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice } from '/shared/calc.js';
+import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '/shared/calc.js';
 import { api, enqueueSale } from '../api.js';
 import { state, can, currentRegister, setRegister, tenantKey, storeName } from '../state.js';
 import {
@@ -72,9 +72,11 @@ export async function render(root) {
   function pricedLines() {
     return basket.lines.map((l) => {
       const p = byId.get(l.product_id);
+      const mods = applyModifiers(p, l.modifier_ids || []);
       return {
         ...l, name: p.variant_name ? `${p.name} (${p.variant_name})` : p.name, sku: p.sku,
-        unit_price_cents: priceOf(p), unit_cost_cents: p.cost_cents, category_name: p.category_name || '',
+        unit_price_cents: Math.max(0, priceOf(p) + (mods.extra_cents || 0)), unit_cost_cents: p.cost_cents,
+        modifiers: mods.chosen || [], category_name: p.category_name || '',
         tax_name: p.tax_name || '', tax_rate: Number(p.tax_rate) || 0, tax_inclusive: Boolean(p.tax_inclusive),
       };
     });
@@ -165,6 +167,7 @@ export async function render(root) {
       <div class="bline" data-line="${i}">
         <div>
           <div class="name">${esc(l.name)}</div>
+          ${l.modifiers.length ? `<div class="meta">${l.modifiers.map((m) => esc(m.name)).join(', ')}</div>` : ''}
           <div class="meta">${money(l.unit_price_cents)} each${l.discount_cents ? ` · −${money(l.discount_cents)} discount` : ''}</div>
         </div>
         <div class="num"><b>${money(l.total_cents)}</b></div>
@@ -357,11 +360,53 @@ export async function render(root) {
   }
 
   function addProduct(id, qty = 1) {
-    const existing = basket.lines.find((l) => l.product_id === id && !l.discount_pct);
+    const p = byId.get(id);
+    // US-305: products with options ask for them first.
+    if (p.modifier_groups?.length) return chooseModifiers(p, [], (ids) => addLine(id, qty, ids));
+    addLine(id, qty, []);
+  }
+  function addLine(id, qty, modifierIds) {
+    const key = [...modifierIds].sort().join(',');
+    const existing = basket.lines.find((l) => l.product_id === id && !l.discount_pct
+      && [...(l.modifier_ids || [])].sort().join(',') === key);
     if (existing) existing.qty += qty;
-    else basket.lines.push({ product_id: id, qty, discount_pct: 0 });
+    else basket.lines.push({ product_id: id, qty, discount_pct: 0, modifier_ids: modifierIds });
     drawBasket();
     $('[data-lines]').scrollTop = $('[data-lines]').scrollHeight;
+  }
+
+  function chooseModifiers(p, preset, done) {
+    const selected = new Set(preset);
+    modal({
+      title: p.variant_name ? `${p.name} (${p.variant_name})` : p.name,
+      body: `<div class="stack" data-mods>${p.modifier_groups.map((g) => `
+        <fieldset class="mod-group"><legend><b>${esc(g.name)}</b>
+          <span class="muted small">${g.required ? 'required' : 'optional'}${g.multiple ? ', choose any' : ', choose one'}</span></legend>
+          <div class="mod-options">${g.options.map((o) => `<label class="mod-option">
+            <input type="${g.multiple ? 'checkbox' : 'radio'}" name="g-${g.id}" value="${o.id}" ${selected.has(o.id) ? 'checked' : ''}>
+            <span>${esc(o.name)}</span>${o.price_cents ? `<span class="muted small">${o.price_cents > 0 ? '+' : ''}${money(o.price_cents)}</span>` : ''}
+          </label>`).join('')}
+          ${!g.required && !g.multiple ? `<label class="mod-option"><input type="radio" name="g-${g.id}" value="" ${g.options.some((o) => selected.has(o.id)) ? '' : 'checked'}><span class="muted">None</span></label>` : ''}
+          </div></fieldset>`).join('')}
+        <p class="error-text" data-err></p></div>`,
+      foot: `<button class="btn" data-close>Cancel</button><button class="btn primary lg" data-ok>${preset.length ? 'Update' : 'Add'} · <span data-price></span></button>`,
+      onOpen: (el, close) => {
+        const ids = () => [...el.querySelectorAll('[data-mods] input:checked')].map((i) => i.value).filter(Boolean);
+        const showPrice = () => {
+          const r = applyModifiers(p, ids());
+          el.querySelector('[data-price]').textContent = money(priceOf(p) + (r.extra_cents || 0));
+        };
+        el.querySelector('[data-mods]').addEventListener('change', showPrice);
+        showPrice();
+        el.querySelector('[data-ok]').addEventListener('click', () => {
+          const chosen = ids();
+          const r = applyModifiers(p, chosen);
+          if (r.error) { el.querySelector('[data-err]').textContent = r.error; return; }
+          close();
+          done(chosen);
+        });
+      },
+    });
   }
 
   // ---------------------------------------------------------------- events
@@ -419,8 +464,13 @@ export async function render(root) {
           <label class="field"><span>Line discount (%)</span><input type="number" name="disc" min="0" max="100" step="0.5" value="${l.discount_pct || 0}"></label>
         </div>
         <p class="muted small">Discounts above your limit need a manager's approval at payment.</p></form>`,
-      foot: '<button class="btn danger" data-remove>Remove item</button><span class="grow"></span><button class="btn" data-close>Cancel</button><button class="btn primary" data-save>Save</button>',
+      foot: `<button class="btn danger" data-remove>Remove item</button>${p.modifier_groups?.length ? '<button class="btn" data-options>Options</button>' : ''}
+        <span class="grow"></span><button class="btn" data-close>Cancel</button><button class="btn primary" data-save>Save</button>`,
       onOpen: (el, close) => {
+        el.querySelector('[data-options]')?.addEventListener('click', () => {
+          close();
+          chooseModifiers(p, l.modifier_ids || [], (ids) => { l.modifier_ids = ids; drawBasket(); });
+        });
         el.querySelector('[data-remove]').addEventListener('click', () => { basket.lines.splice(i, 1); close(); drawBasket(); });
         el.querySelector('[data-save]').addEventListener('click', () => {
           const f = el.querySelector('[data-f]');
@@ -596,7 +646,8 @@ export async function render(root) {
     const payload = {
       idempotency_key: crypto.randomUUID(),
       register_id: register.id,
-      lines: basket.lines.map((l) => ({ product_id: l.product_id, qty: l.qty, discount_pct: l.discount_pct || 0 })),
+      lines: basket.lines.map((l) => ({ product_id: l.product_id, qty: l.qty, discount_pct: l.discount_pct || 0,
+        modifier_ids: l.modifier_ids || [] })),
       basket_discount_pct: basket.basket_discount_pct || 0,
       payments,
       customer_email: basket.customer_email || undefined,

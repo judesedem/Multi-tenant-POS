@@ -2,8 +2,9 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { requirePermission, resolveApproval } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, int, notFound, str, tx, uuid, date } from '../http.js';
-import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice } from '../../public/shared/calc.js';
+import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '../../public/shared/calc.js';
 import { movePoints } from './customers.js';
+import { modifierGroupsSql } from './modifiers.js';
 import { moveStock, sendLowStockAlert, alertRecipients } from '../inventory.js';
 
 const router = Router();
@@ -66,7 +67,8 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
     const ids = b.lines.map((l) => uuid(l.product_id, 'product_id'));
     const products = new Map((await client.query(
-      `SELECT p.*, c.name AS category_name, t.name AS tax_name, t.rate AS tax_rate, t.inclusive AS tax_inclusive
+      `SELECT p.*, c.name AS category_name, t.name AS tax_name, t.rate AS tax_rate, t.inclusive AS tax_inclusive,
+              ${modifierGroupsSql('p')} AS modifier_groups
          FROM products p LEFT JOIN categories c ON c.id = p.category_id LEFT JOIN tax_rates t ON t.id = p.tax_rate_id
         WHERE p.id = ANY($1::uuid[])`, [ids])).rows.map((p) => [p.id, p]));
 
@@ -94,13 +96,17 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       if (!p) throw badRequest('A product in the basket no longer exists');
       const qty = int(l.qty, { field: 'Quantity', min: 1, max: 100000 });
       const price = resolvePrice(p, pricing);
+      // US-305: options chosen (oat milk, extra shot…), checked against the product's rules.
+      const mods = applyModifiers(p, Array.isArray(l.modifier_ids) ? l.modifier_ids.map(String) : []);
+      if (mods.error) throw badRequest(mods.error);
       return {
         product_id: p.id,
         name: p.variant_name ? `${p.name} (${p.variant_name})` : p.name,
         sku: p.sku,
         category_name: p.category_name || '',
         qty,
-        unit_price_cents: price.cents,
+        unit_price_cents: Math.max(0, price.cents + mods.extra_cents),
+        modifiers: mods.chosen.map(({ group, name, price_cents }) => ({ group, name, price_cents })),
         price_list_name: price.listId ? lists.get(price.listId) || '' : '',
         unit_cost_cents: p.cost_cents,
         discount_pct: Number(l.discount_pct) || 0,
@@ -168,10 +174,11 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       await client.query(
         `INSERT INTO sale_lines (tenant_id, sale_id, product_id, name, sku, category_name, qty, unit_price_cents,
                                  unit_cost_cents, discount_cents, tax_name, tax_rate, tax_inclusive, tax_cents, total_cents,
-                                 price_list_name)
-         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+                                 price_list_name, modifiers)
+         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
         [sale.id, l.product_id, l.name, l.sku, l.category_name, l.qty, l.unit_price_cents, l.unit_cost_cents,
-          l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents, l.price_list_name]);
+          l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents, l.price_list_name,
+          JSON.stringify(l.modifiers)]);
     }
     for (const p of settled.payments) {
       await client.query(
@@ -351,10 +358,11 @@ router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
       await client.query(
         `INSERT INTO sale_lines (tenant_id, sale_id, product_id, original_line_id, name, sku, category_name, qty,
                                  unit_price_cents, unit_cost_cents, discount_cents, tax_name, tax_rate, tax_inclusive,
-                                 tax_cents, total_cents)
-         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+                                 tax_cents, total_cents, price_list_name, modifiers)
+         VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
         [refund.id, l.product_id, l.original_line_id, l.name, l.sku, l.category_name, l.qty, l.unit_price_cents,
-          l.unit_cost_cents, l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents]);
+          l.unit_cost_cents, l.discount_cents, l.tax_name, l.tax_rate, l.tax_inclusive, l.tax_cents, l.total_cents,
+          l.price_list_name || '', JSON.stringify(l.modifiers || [])]);
     }
     await client.query(
       `INSERT INTO payments (tenant_id, sale_id, method, amount_cents, reference)
