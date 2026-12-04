@@ -70,6 +70,7 @@ Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yes
 | Offline cards: each business sets the largest card sale it accepts offline (0 = cards need a connection); offline card payments sync as pending, are charged when the card gateway answers (retried every 30 seconds), and any that fail appear under Sales → Payment issues for a manager to resolve. Kofi's and Ama's accept cards offline and have one declined offline card to follow up | US-903 |
 | Dashboard, sales by product, category, cashier, store, day or payment method, tax report, CSV export | US-801, 802, 803 |
 | Gross profit and margin % per product and category, using the cost recorded on each sale line, so cost changes never restate past periods | US-804 |
+| Public REST API (`/api/v1`) with an OpenAPI 3.1 spec at `/api/v1/openapi.json` and docs at `/api-docs.html`; API keys made in Settings → API keys, limited to chosen permissions (never more than their creator's), rate limited per key with standard headers, shown once, stored hashed, revocable | US-1001 |
 | Plans with enforced limits, subscription checkout, invoices | US-1101, 1102 |
 | Append-only audit log | US-1201 |
 | Platform console: tenants, MRR, suspend and reactivate | US-105, 1301 |

@@ -1071,3 +1071,56 @@ test('registers: heartbeat does not keep a session awake; silent registers with 
   assert.equal(back, 1);
   await api('/registers/silence', 'PUT', { minutes: 30 });
 });
+
+// ---------------------------------------------------------------- US-1001 public API
+
+test('public API: published spec, scoped keys, rate limits, revocation', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const v1 = async (path, key, { method = 'GET', body } = {}) => {
+    const res = await fetch(`${base}/api/v1${path}`, { method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: body ? JSON.stringify(body) : undefined });
+    return { status: res.status, data: await res.json().catch(() => null), headers: res.headers };
+  };
+  const spec = await (await fetch(`${base}/api/v1/openapi.json`)).json();
+  assert.equal(spec.openapi, '3.1.0');
+  assert.ok(spec.paths['/products'].get && spec.paths['/sales/{id}'].get);
+
+  assert.equal((await api('/api-keys', 'POST', { name: 'Bad', permissions: ['pos.sell'] })).status, 400, 'till work needs a person');
+  const cashier = (await pinSwitch(A, '4321')).data.token;
+  assert.equal((await api('/api-keys', 'POST', { name: 'Mine', permissions: ['sales.view'] }, cashier)).status, 403);
+  const created = await api('/api-keys', 'POST', { name: 'Shop sync', permissions: ['products.manage', 'sales.view'] });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const key = created.data.key;
+  assert.match(key, /^tc_live_[0-9a-f]{8}_/);
+  assert.ok(!(await api('/api-keys')).data.some((k) => 'key' in k || 'key_hash' in k), 'the key is never shown again');
+
+  const products = await v1('/products', key);
+  assert.equal(products.status, 200);
+  assert.ok(products.data.some((p) => p.id === A.product));
+  assert.ok(!products.data.some((p) => p.id === B.product), 'only its own business');
+  assert.equal(products.headers.get('x-ratelimit-limit'), '120');
+  assert.equal((await v1('/customers', key)).status, 403, 'not given customers.manage');
+  assert.equal((await v1('/sales', key, { method: 'POST', body: {} })).status, 403, 'cannot ring up sales');
+  assert.equal((await v1(`/sales/${A.sale.id}`, key)).data.receipt_no, A.sale.receipt_no);
+  assert.equal((await v1('/stores', key)).data[0].registers.length >= 1, true);
+  const made = await v1('/products', key, { method: 'POST', body: { name: 'From API', sku: `API-${run}`, price: '3.00' } });
+  assert.equal(made.status, 201, JSON.stringify(made.data));
+  const who = await withTenant(A.id, async (c) => (await c.query(
+    "SELECT actor_name FROM audit_log WHERE entity_id = $1 ORDER BY id DESC LIMIT 1", [made.data.id])).rows[0]);
+  assert.equal(who.actor_name, 'API key: Shop sync');
+  assert.equal((await v1('/products', A.token)).status, 401, 'a staff session is not an API key');
+  assert.equal((await v1('/products', `${key.slice(0, -2)}xx`)).status, 401);
+
+  // Rate limit per key.
+  const slow = (await api('/api-keys', 'POST', { name: 'Slow', permissions: ['sales.view'], rate_limit_per_minute: 2 })).data.key;
+  assert.equal((await v1('/sales', slow)).status, 200);
+  assert.equal((await v1('/sales', slow)).status, 200);
+  const limited = await v1('/sales', slow);
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+  assert.equal((await v1('/products', key)).status, 200, 'other keys are unaffected');
+
+  assert.equal((await api(`/api-keys/${created.data.id}/revoke`, 'POST')).status, 204);
+  assert.equal((await v1('/products', key)).status, 401);
+  assert.equal((await api(`/api-keys/${created.data.id}/revoke`, 'POST')).status, 404);
+});

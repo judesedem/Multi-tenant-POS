@@ -22,6 +22,9 @@ import momoRoutes, { momoWebhook } from './routes/momo.js';
 import { reconcilePending } from './momo.js';
 import { capturePending } from './acquirer.js';
 import platformRoutes from './routes/platform.js';
+import apiKeyRoutes, { apiKeyAuth, rateLimit } from './routes/apiKeys.js';
+import { openapi } from './openapi.js';
+import { tx } from './http.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 
@@ -47,6 +50,24 @@ export function createApp() {
   app.post('/api/webhooks/momo', momoWebhook);
   // US-904: background heartbeat; accepted on a locked screen and not counted as activity.
   app.post('/api/registers/:id/heartbeat', authenticateBackground, requireTenant, heartbeat);
+  // US-1001: the public REST API, by API key only, with each key's permissions
+  // and rate limit. It reuses the app's own handlers and permission checks.
+  app.get('/api/v1/openapi.json', (_req, res) => res.json(openapi()));
+  const v1 = express.Router();
+  v1.use(apiKeyAuth, rateLimit);
+  v1.get('/stores', async (req, res) => res.json(await tx(req, async (c) => {
+    const stores = (await c.query('SELECT id, name, address FROM stores WHERE active ORDER BY created_at')).rows;
+    const regs = (await c.query('SELECT id, store_id, name FROM registers WHERE active ORDER BY created_at')).rows;
+    return stores.map((st) => ({ ...st, registers: regs.filter((r) => r.store_id === st.id).map(({ id, name }) => ({ id, name })) }));
+  })));
+  v1.use('/products', productRoutes);
+  v1.use('/inventory', inventoryRoutes);
+  v1.use('/customers', customerRoutes);
+  v1.use('/sales', salesRoutes);
+  v1.use('/reports', reportRoutes);
+  v1.use((_req, _res, next) => next(new HttpError(404, 'Not found: see /api/v1/openapi.json')));
+  app.use('/api/v1', v1);
+
   app.use('/api/auth', authRoutes);
   app.use('/api/platform', authenticate, platformRoutes);
   app.use('/api', authenticate, requireTenant);
@@ -63,6 +84,7 @@ export function createApp() {
   app.use('/api/tables', tableRoutes);
   app.use('/api/momo', momoRoutes);
   app.use('/api/registers', registerRoutes);
+  app.use('/api/api-keys', apiKeyRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
   app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));

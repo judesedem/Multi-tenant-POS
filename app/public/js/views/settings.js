@@ -7,7 +7,7 @@ import { esc, money, fmtDate, fmtDateTime, modal, toast, errorToast, formValues,
 export async function render(root) {
   const t = state.me.tenant;
   const sections = [];
-  if (can('settings.manage')) sections.push(['profile', 'Business profile'], ['stores', 'Stores & registers'], ['loyalty', 'Loyalty']);
+  if (can('settings.manage')) sections.push(['profile', 'Business profile'], ['stores', 'Stores & registers'], ['loyalty', 'Loyalty'], ['apikeys', 'API keys']);
   if (can('billing.manage')) sections.push(['billing', 'Plan & billing']);
   if (can('audit.view')) sections.push(['audit', 'Audit log']);
   sections.push(['device', 'This device']);
@@ -16,7 +16,7 @@ export async function render(root) {
     <div class="chips" style="margin-bottom:1rem">${sections.map(([k, l], i) => `<button class="chip ${i ? '' : 'active'}" data-tab="${k}">${l}</button>`).join('')}</div>
     <div data-body></div>`;
   const body = root.querySelector('[data-body]');
-  const tabs = { profile, stores, loyalty, billing, audit, device };
+  const tabs = { profile, stores, loyalty, apikeys, billing, audit, device };
 
   async function show(name) {
     root.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
@@ -101,6 +101,60 @@ export async function render(root) {
         toast('Loyalty rules saved', 'ok');
       } catch (err) { f.querySelector('[data-err]').textContent = err.message; }
     });
+  }
+
+  // ---------------------------------------------------------------- API keys (US-1001)
+  async function apikeys(el) {
+    const [keys, perms] = await Promise.all([api('/api-keys'), api('/api-keys/permissions')]);
+    el.innerHTML = `<div class="card stack">
+      <div class="row between"><h2>API keys</h2><div class="row"><a class="btn" href="/api-docs.html" target="_blank" rel="noopener">API documentation</a>
+        <button class="btn primary" data-new>New key</button></div></div>
+      <p class="muted small">Keys let your own systems (accounting, e-commerce, spreadsheets) read and update this business through the
+        TillCloud API. Each key only has the permissions you give it. Treat keys like passwords, and revoke any you no longer use.</p>
+      ${keys.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Name</th><th>Key</th><th>Permissions</th><th class="num">Per minute</th><th>Last used</th><th></th></tr></thead>
+        <tbody>${keys.map((k) => `<tr class="${k.revoked_at ? 'muted' : ''}">
+          <td><b>${esc(k.name)}</b><div class="muted small">by ${esc(k.created_by_name || '')} · ${fmtDate(k.created_at)}</div></td>
+          <td><code>${esc(k.prefix)}_…</code></td>
+          <td class="small">${k.permissions.map((p) => `<span class="badge">${esc(p)}</span>`).join(' ')}</td>
+          <td class="num">${k.rate_limit_per_minute}</td>
+          <td class="nowrap">${k.last_used_at ? fmtDateTime(k.last_used_at) : '<span class="muted">Never</span>'}</td>
+          <td>${k.revoked_at ? statusBadge('Revoked', '') : `<button class="btn sm danger" data-revoke="${k.id}">Revoke</button>`}</td></tr>`).join('')}</tbody></table></div>`
+        : '<div class="empty">No API keys yet.</div>'}</div>`;
+    el.querySelectorAll('[data-revoke]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Revoke this key?', 'Anything using it stops working straight away.', { confirmText: 'Revoke', danger: true }))) return;
+      try { await api(`/api-keys/${b.dataset.revoke}/revoke`, { method: 'POST' }); toast('Key revoked', 'ok'); apikeys(el); } catch (err) { errorToast(err); }
+    }));
+    el.querySelector('[data-new]').addEventListener('click', () => modal({
+      title: 'New API key',
+      body: `<form class="stack" data-f>
+        <label class="field"><span>Name</span><input name="name" required maxlength="80" placeholder="e.g. Accounting sync"></label>
+        <div><b>What can it do?</b></div>
+        ${perms.map((p) => `<label class="checkbox"><input type="checkbox" name="perm" value="${p.key}" ${can(p.key) ? '' : 'disabled'}>
+          ${esc(p.label)} <code class="small muted">${esc(p.key)}</code></label>`).join('')}
+        <label class="field"><span>Requests per minute</span><input type="number" name="rate" min="1" max="10000" value="120" style="max-width:8rem"></label>
+        <p class="error-text" data-err></p></form>`,
+      foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Create key</button>',
+      onOpen: (m, close) => m.querySelector('[data-ok]').addEventListener('click', async () => {
+        const f = m.querySelector('[data-f]');
+        if (!f.reportValidity()) return;
+        try {
+          const r = await api('/api-keys', { method: 'POST', body: { name: f.name.value,
+            permissions: [...f.querySelectorAll('[name=perm]:checked')].map((x) => x.value), rate_limit_per_minute: Number(f.rate.value) } });
+          close();
+          modal({
+            title: 'Copy your API key',
+            body: `<div class="stack"><p>This is the only time the key is shown. Store it somewhere safe, like your integration's secret settings.</p>
+              <span class="secret" style="word-break:break-all">${esc(r.key)}</span>
+              <button class="btn" data-copy>Copy</button></div>`,
+            foot: '<button class="btn primary" data-close>Done</button>',
+            onOpen: (k) => k.querySelector('[data-copy]').addEventListener('click', async () => {
+              try { await navigator.clipboard.writeText(r.key); toast('Copied', 'ok'); } catch { toast('Copy is not available here', 'error'); }
+            }),
+          }).done.then(() => apikeys(el));
+        } catch (err) { m.querySelector('[data-err]').textContent = err.message; }
+      }),
+    }));
   }
 
   // ---------------------------------------------------------------- stores & registers (US-301)
