@@ -1615,3 +1615,56 @@ test('impersonation: reason, owner notice, refused actions, everything recorded,
   const log = (await call('/audit?action=support.', { token: A.token })).data.map((r) => r.action);
   assert.ok(log.includes('support.impersonation_started') && log.includes('support.impersonation_ended'), 'the business can see it');
 });
+
+test('feature flags: override beats plan beats default, enforced on the server, no redeploy', async () => {
+  const adminEmail = `padmin-${run}@example.test`;
+  await adminPool.query(`INSERT INTO users (email, password_hash, full_name, is_platform_admin, email_verified_at)
+                         VALUES ($1, $2, 'Test Admin', true, now()) ON CONFLICT (email) DO NOTHING`, [adminEmail, await bcrypt.hash('admin-pass-1', 4)]);
+  const admin = (await call('/auth/login', { method: 'POST', body: { email: adminEmail, password: 'admin-pass-1' } })).data.token;
+  const p = (path, method = 'GET', body) => call(`/platform${path}`, { token: admin, method, body });
+  const features = async () => (await call('/auth/me', { token: A.token })).data.features;
+  assert.notEqual((await call('/platform/flags', { token: A.token })).status, 200);
+  const plan = (await call('/auth/me', { token: A.token })).data.tenant.plan_code;
+  const key = (await call('/api-keys', { token: A.token, method: 'POST', body: { name: 'Flag test', permissions: ['sales.view'] } })).data.key;
+  const v1 = async () => (await fetch(`${base}/api/v1/sales`, { headers: { Authorization: `Bearer ${key}` } })).status;
+  try {
+    let f = await features();
+    assert.equal(f.table_service, true, 'on by default');
+    assert.equal(f.scheduled_reports, plan === 'enterprise');
+    assert.equal(await v1(), 200);
+
+    // Off for one business: the API and its settings are refused at once.
+    assert.equal((await p(`/flags/public_api/tenants/${A.id}`, 'PUT', { enabled: false, note: 'test' })).status, 200);
+    assert.equal((await features()).public_api, false);
+    assert.equal(await v1(), 403);
+    assert.equal((await call('/api-keys', { token: A.token })).status, 403);
+    assert.equal((await call(`/platform/flags/public_api/tenants/${A.id}`, { token: admin, method: 'DELETE' })).status, 204);
+    assert.equal(await v1(), 200);
+
+    // By plan, and a business override beats the plan.
+    assert.equal((await p('/flags/scheduled_reports', 'PUT', { plan_codes: [plan] })).status, 200);
+    assert.equal((await features()).scheduled_reports, true);
+    const listed = (await p('/flags')).data.flags.find((x) => x.key === 'scheduled_reports');
+    assert.ok(listed.enabled_for >= 1);
+    await p(`/flags/scheduled_reports/tenants/${A.id}`, 'PUT', { enabled: false });
+    assert.equal((await features()).scheduled_reports, false);
+    assert.equal((await p('/flags/scheduled_reports', 'PUT', { plan_codes: ['nope'] })).status, 400);
+
+    // Another server changing the table directly is seen within the cache time.
+    await adminPool.query("UPDATE feature_flags SET default_enabled = false WHERE key = 'table_service'");
+    await new Promise((r) => setTimeout(r, 5_200));
+    assert.equal((await features()).table_service, false);
+    assert.equal((await call('/tables/floor', { token: A.token })).status, 403);
+
+    // New flags start off; bad keys are refused; the business sees overrides in its audit log.
+    assert.equal((await p('/flags', 'POST', { key: `t_${run}`, description: 'test' })).data.default_enabled, false);
+    assert.equal((await p('/flags', 'POST', { key: 'Bad Key' })).status, 400);
+    assert.equal((await p(`/flags/t_${run}`, 'DELETE')).status, 204);
+    assert.ok((await call('/audit?action=feature.', { token: A.token })).data.some((r) => r.action === 'feature.set'));
+  } finally {
+    await adminPool.query("UPDATE feature_flags SET default_enabled = true WHERE key = 'table_service'");
+    await adminPool.query("UPDATE feature_flags SET plan_codes = '{enterprise}' WHERE key = 'scheduled_reports'");
+    await adminPool.query('DELETE FROM feature_flag_overrides WHERE tenant_id = $1', [A.id]);
+    await call(`/platform/flags/scheduled_reports`, { token: admin, method: 'PUT', body: {} }); // clears this server's cache
+  }
+});

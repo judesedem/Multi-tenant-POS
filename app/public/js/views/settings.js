@@ -7,7 +7,12 @@ import { esc, money, fmtDate, fmtDateTime, modal, toast, errorToast, formValues,
 export async function render(root) {
   const t = state.me.tenant;
   const sections = [];
-  if (can('settings.manage')) sections.push(['profile', 'Business profile'], ['stores', 'Stores & registers'], ['loyalty', 'Loyalty'], ['apikeys', 'API keys'], ['webhooks', 'Webhooks']);
+  if (can('settings.manage')) {
+    sections.push(['profile', 'Business profile'], ['stores', 'Stores & registers'], ['loyalty', 'Loyalty']);
+    // US-1304: flagged features only show when the business has them.
+    if (state.me.features?.public_api !== false) sections.push(['apikeys', 'API keys']);
+    if (state.me.features?.webhooks !== false) sections.push(['webhooks', 'Webhooks']);
+  }
   if (can('billing.manage')) sections.push(['billing', 'Plan & billing']);
   if (can('audit.view')) sections.push(['audit', 'Audit log']);
   sections.push(['device', 'This device']);

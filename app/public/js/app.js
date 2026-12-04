@@ -12,8 +12,8 @@ const ROUTES = {
   pos: { load: () => import('./views/pos.js'), label: 'Sell', perm: 'pos.sell', full: true },
   sales: { load: () => import('./views/sales.js'), label: 'Sales', perm: 'sales.view' },
   // US-409: table service, only shown when a store has tables.
-  tables: { load: () => import('./views/tables.js'), label: 'Tables', perm: 'pos.sell', when: (me) => me.stores?.some((s) => s.has_tables) },
-  kitchen: { load: () => import('./views/kitchen.js'), label: 'Kitchen', perm: 'pos.sell', when: (me) => me.stores?.some((s) => s.has_tables) },
+  tables: { load: () => import('./views/tables.js'), label: 'Tables', perm: 'pos.sell', when: (me) => me.features?.table_service !== false && me.stores?.some((s) => s.has_tables) },
+  kitchen: { load: () => import('./views/kitchen.js'), label: 'Kitchen', perm: 'pos.sell', when: (me) => me.features?.table_service !== false && me.stores?.some((s) => s.has_tables) },
   shift: { load: () => import('./views/shift.js'), label: 'Shift', perm: 'shift.operate' },
   products: { load: () => import('./views/products.js'), label: 'Products', perm: 'products.manage' },
   modifiers: { load: () => import('./views/modifiers.js'), perm: 'products.manage' },
@@ -28,6 +28,7 @@ const ROUTES = {
   settings: { load: () => import('./views/settings.js'), label: 'Settings', perm: null },
   platform: { load: () => import('./views/platform.js'), label: 'Platform', platform: true },
   metrics: { load: () => import('./views/metrics.js'), label: 'Metrics', platform: true },
+  flags: { load: () => import('./views/flags.js'), label: 'Flags', platform: true },
   // My account: two-factor sign-in and sessions. Reached from the name in the top bar.
   account: { load: () => import('./views/account.js'), both: true },
 };

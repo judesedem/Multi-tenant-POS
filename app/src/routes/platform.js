@@ -3,10 +3,11 @@
 import { Router } from 'express';
 import { adminPool } from '../db.js';
 import { requirePlatformAdmin } from '../auth.js';
-import { notFound, str, uuid } from '../http.js';
+import { HttpError, badRequest, notFound, str, uuid } from '../http.js';
 import { parseSchedule, retrySchedule, runDunning } from '../billing.js';
 import { computeMetrics, metricsSummary, reconciliation } from '../metrics.js';
 import { endImpersonation, listImpersonations, startImpersonation } from '../impersonation.js';
+import { invalidateFlags, resolve } from '../flags.js';
 
 const router = Router();
 router.use(requirePlatformAdmin);
@@ -132,6 +133,106 @@ router.post('/impersonations/:id/end', async (req, res) => {
   const imp = await endImpersonation(uuid(req.params.id), 'ended by platform team', `${req.auth.name} (TillCloud support)`);
   if (!imp) throw notFound('No active impersonation with that id');
   res.json({ ended: true });
+});
+
+// ---------------------------------------------------------------- feature flags (US-1304)
+
+router.get('/flags', async (_req, res) => {
+  const [flags, overrides, plans, tenants] = await Promise.all([
+    adminPool.query('SELECT * FROM feature_flags ORDER BY key'),
+    adminPool.query(`SELECT o.*, t.name AS tenant_name, t.slug FROM feature_flag_overrides o JOIN tenants t ON t.id = o.tenant_id
+                      ORDER BY o.flag_key, t.name`),
+    adminPool.query('SELECT code, name FROM plans ORDER BY sort_order'),
+    adminPool.query('SELECT id, name, slug, plan_code FROM tenants ORDER BY name'),
+  ]);
+  // Where each flag ends up for each business, and why.
+  const ov = new Map(overrides.rows.map((o) => [`${o.flag_key}:${o.tenant_id}`, o.enabled]));
+  res.json({
+    flags: flags.rows.map((f) => ({ ...f, overrides: overrides.rows.filter((o) => o.flag_key === f.key),
+      enabled_for: tenants.rows.filter((t) => resolve(f, t.plan_code, ov.get(`${f.key}:${t.id}`)).enabled).length })),
+    plans: plans.rows, tenants: tenants.rows, total_tenants: tenants.rows.length,
+  });
+});
+
+const flagKey = (v) => {
+  const k = String(v || '');
+  if (!/^[a-z][a-z0-9_]{1,40}$/.test(k)) throw badRequest('Flag keys are lower case letters, digits and _');
+  return k;
+};
+async function planCodes(raw) {
+  const codes = [...new Set(Array.isArray(raw) ? raw : [])].map(String);
+  const known = new Set((await adminPool.query('SELECT code FROM plans')).rows.map((r) => r.code));
+  const bad = codes.find((c) => !known.has(c));
+  if (bad) throw badRequest(`Unknown plan "${bad}"`);
+  return codes;
+}
+
+router.post('/flags', async (req, res) => {
+  const key = flagKey(req.body?.key);
+  const r = await adminPool.query(
+    `INSERT INTO feature_flags (key, description, default_enabled, plan_codes, updated_by) VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (key) DO NOTHING RETURNING *`,
+    [key, str(req.body?.description, { field: 'Description', max: 300 }), req.body?.default_enabled === true, await planCodes(req.body?.plan_codes), req.auth.name]);
+  if (!r.rowCount) throw new HttpError(409, 'A flag with that key already exists');
+  invalidateFlags();
+  res.status(201).json(r.rows[0]);
+});
+
+router.put('/flags/:key', async (req, res) => {
+  const key = flagKey(req.params.key);
+  const b = req.body || {};
+  const r = await adminPool.query(
+    `UPDATE feature_flags SET default_enabled = coalesce($2, default_enabled), plan_codes = coalesce($3, plan_codes),
+            description = coalesce($4, description), updated_at = now(), updated_by = $5 WHERE key = $1 RETURNING *`,
+    [key, typeof b.default_enabled === 'boolean' ? b.default_enabled : null, b.plan_codes === undefined ? null : await planCodes(b.plan_codes),
+      b.description === undefined ? null : str(b.description, { field: 'Description', max: 300 }), req.auth.name]);
+  if (!r.rowCount) throw notFound('Flag not found');
+  invalidateFlags();
+  res.json(r.rows[0]);
+});
+
+router.delete('/flags/:key', async (req, res) => {
+  const r = await adminPool.query('DELETE FROM feature_flags WHERE key = $1', [flagKey(req.params.key)]);
+  if (!r.rowCount) throw notFound('Flag not found');
+  invalidateFlags();
+  res.status(204).end();
+});
+
+// Turn a flag on or off for one business, whatever its plan or the default.
+router.put('/flags/:key/tenants/:tenantId', async (req, res) => {
+  const key = flagKey(req.params.key);
+  const tenantId = uuid(req.params.tenantId);
+  if (typeof req.body?.enabled !== 'boolean') throw badRequest('enabled must be true or false');
+  const note = str(req.body?.note, { field: 'Note', max: 200 });
+  const client = await adminPool.connect();
+  try {
+    await client.query('BEGIN');
+    const r = await client.query(
+      `INSERT INTO feature_flag_overrides (flag_key, tenant_id, enabled, note, set_by) SELECT $1, $2, $3, $4, $5
+        WHERE EXISTS (SELECT 1 FROM feature_flags WHERE key = $1) AND EXISTS (SELECT 1 FROM tenants WHERE id = $2)
+       ON CONFLICT (flag_key, tenant_id) DO UPDATE SET enabled = EXCLUDED.enabled, note = EXCLUDED.note, set_by = EXCLUDED.set_by, set_at = now()`,
+      [key, tenantId, req.body.enabled, note, req.auth.name]);
+    if (!r.rowCount) throw notFound('Flag or business not found');
+    await client.query(
+      `INSERT INTO audit_log (tenant_id, actor_name, action, entity, entity_id, details) VALUES ($1, $2, 'feature.set', 'feature', $3, $4)`,
+      [tenantId, `Platform: ${req.auth.name}`, key, { enabled: req.body.enabled, note }]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+  invalidateFlags();
+  res.json({ flag_key: key, tenant_id: tenantId, enabled: req.body.enabled });
+});
+
+router.delete('/flags/:key/tenants/:tenantId', async (req, res) => {
+  const r = await adminPool.query('DELETE FROM feature_flag_overrides WHERE flag_key = $1 AND tenant_id = $2',
+    [flagKey(req.params.key), uuid(req.params.tenantId)]);
+  if (!r.rowCount) throw notFound('No override for that business');
+  invalidateFlags();
+  res.status(204).end();
 });
 
 router.post('/tenants/:id/suspend', (req, res) => setStatus(req, res, 'suspended'));

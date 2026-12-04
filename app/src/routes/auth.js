@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { endImpersonation } from '../impersonation.js';
+import { featuresFor } from '../flags.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
@@ -429,6 +430,8 @@ router.get('/me', async (req, res) => {
     permissions: req.auth.permissions,
     is_platform_admin: req.auth.isPlatformAdmin,
     subscription_ok: req.auth.subscriptionOk,
+    // US-1304: which flagged features this business has.
+    features: await featuresFor(req.auth.tenantId, data.tenant.plan_code),
     impersonation: req.auth.impersonation
       ? { by: req.auth.impersonation.admin_name, reason: req.auth.impersonation.reason, expires_at: req.auth.impersonation.expires_at }
       : null,
