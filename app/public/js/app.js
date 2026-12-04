@@ -14,6 +14,7 @@ const ROUTES = {
   shift: { load: () => import('./views/shift.js'), label: 'Shift', perm: 'shift.operate' },
   products: { load: () => import('./views/products.js'), label: 'Products', perm: 'products.manage' },
   inventory: { load: () => import('./views/inventory.js'), label: 'Inventory', perm: 'inventory.manage' },
+  purchasing: { load: () => import('./views/purchasing.js'), label: 'Purchasing', perm: 'inventory.manage' },
   reports: { load: () => import('./views/reports.js'), label: 'Reports', perm: 'reports.view' },
   staff: { load: () => import('./views/staff.js'), label: 'Staff', perm: 'staff.manage' },
   settings: { load: () => import('./views/settings.js'), label: 'Settings', perm: null },

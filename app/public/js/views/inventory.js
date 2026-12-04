@@ -21,6 +21,7 @@ export async function render(root, [filter] = []) {
     <div class="row" style="margin-bottom:1rem">
       <input type="search" placeholder="Search name, SKU or barcode" data-q class="grow">
       <label class="checkbox"><input type="checkbox" data-low ${lowOnly ? 'checked' : ''}> Low stock only</label>
+      <a class="btn" href="#/purchasing">Purchase orders</a>
     </div>
     <div data-table><div class="empty">Loading…</div></div>`;
   const $ = (s) => root.querySelector(s);

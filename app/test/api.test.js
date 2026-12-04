@@ -234,6 +234,76 @@ test('inventory: sales and refunds move stock, overselling is refused, adjustmen
   await assert.rejects(withTenant(A.id, (c) => c.query('UPDATE stock_movements SET change = 1')), /permission denied/);
 });
 
+// ---------------------------------------------------------------- US-604 purchasing
+
+test('purchase orders: draft, send, partial and full receiving update stock and cost', async () => {
+  const api = (path, method = 'GET', body) => call(path, { token: A.token, method, body });
+  const sup = await api('/purchasing/suppliers', 'POST', { name: 'Acme Supplies', email: `supplier-${run}@example.test` });
+  assert.equal(sup.status, 201, JSON.stringify(sup.data));
+  assert.equal((await api('/purchasing/suppliers', 'POST', { name: 'Acme Supplies' })).status, 409);
+
+  const products = (await api(`/products?store_id=${A.store}`)).data;
+  const widget = products.find((p) => p.sku === 'W-1');
+  const gadget = products.find((p) => p.sku === 'G-1');
+  const service = await api('/products', 'POST', { name: 'Gift wrap', sku: 'SVC-1', price: '1', track_stock: false });
+  const order = (lines) => ({ supplier_id: sup.data.id, store_id: A.store, expected_on: '2030-01-31', lines });
+
+  assert.equal((await api('/purchasing/orders', 'POST', order([{ product_id: service.data.id, qty: 1, unit_cost: '1' }]))).status, 400,
+    'untracked products cannot be ordered');
+  const draft = await api('/purchasing/orders', 'POST', order([
+    { product_id: widget.id, qty: 10, unit_cost: '6.00' }, { product_id: gadget.id, qty: 5, unit_cost: '2.00' }]));
+  assert.equal(draft.status, 201, JSON.stringify(draft.data));
+  assert.equal(draft.data.status, 'draft');
+  assert.equal(draft.data.po_number, 'PO-0001');
+  assert.equal(draft.data.total_cents, 7000);
+  const id = draft.data.id;
+
+  assert.equal((await api(`/purchasing/orders/${id}/receive`, 'POST', { lines: [{ line_id: draft.data.lines[0].id, qty: 1 }] })).status, 409,
+    'a draft cannot be received');
+  const edited = await api(`/purchasing/orders/${id}`, 'PUT', order([
+    { product_id: widget.id, qty: 20, unit_cost: '6.00' }, { product_id: gadget.id, qty: 5, unit_cost: '2.00' }]));
+  assert.equal(edited.data.total_cents, 13000);
+
+  const sent = await api(`/purchasing/orders/${id}/send`, 'POST');
+  assert.equal(sent.data.status, 'sent');
+  assert.ok(outbox.some((m) => m.to === `supplier-${run}@example.test` && m.subject.includes('PO-0001')), 'supplier is emailed');
+  assert.equal((await api(`/purchasing/orders/${id}`, 'PUT', order([{ product_id: widget.id, qty: 1, unit_cost: '1' }]))).status, 409);
+
+  const wLine = sent.data.lines.find((l) => l.product_id === widget.id);
+  const gLine = sent.data.lines.find((l) => l.product_id === gadget.id);
+  const part = await api(`/purchasing/orders/${id}/receive`, 'POST', { lines: [{ line_id: wLine.id, qty: 10, unit_cost: '7.00' }], note: 'DN-1' });
+  assert.equal(part.status, 200, JSON.stringify(part.data));
+  assert.equal(part.data.status, 'partially_received');
+  const widgetNow = (await api(`/products?store_id=${A.store}`)).data.find((p) => p.sku === 'W-1');
+  assert.equal(widgetNow.stock_qty, widget.stock_qty + 10);
+  // Weighted average: (on hand x old cost + received x invoice cost) / new on hand.
+  assert.equal(widgetNow.cost_cents, Math.round((widget.stock_qty * 400 + 10 * 700) / (widget.stock_qty + 10)));
+
+  assert.equal((await api(`/purchasing/orders/${id}/receive`, 'POST', { lines: [{ line_id: wLine.id, qty: 11 }] })).status, 400,
+    'cannot receive more than is due');
+  const full = await api(`/purchasing/orders/${id}/receive`, 'POST', { lines: [{ line_id: wLine.id, qty: 10 }, { line_id: gLine.id, qty: 5 }] });
+  assert.equal(full.data.status, 'received');
+  assert.equal((await api(`/purchasing/orders/${id}/close`, 'POST')).status, 409);
+
+  const moves = (await api(`/inventory/movements?product_id=${gadget.id}`)).data;
+  assert.equal(moves[0].reason, 'received');
+  assert.equal(moves[0].change, 5);
+  assert.match(moves[0].note, /PO-0001/);
+
+  // Another sent order can be closed when the rest will not come.
+  const second = await api('/purchasing/orders', 'POST', order([{ product_id: gadget.id, qty: 3, unit_cost: '2' }]));
+  assert.equal(second.data.po_number, 'PO-0002');
+  await api(`/purchasing/orders/${second.data.id}/send`, 'POST');
+  assert.equal((await api(`/purchasing/orders/${second.data.id}/close`, 'POST', { reason: 'Discontinued' })).data.status, 'closed');
+  assert.equal((await api('/purchasing/orders?status=open')).data.length, 0);
+
+  // Isolation and access.
+  assert.equal((await call(`/purchasing/orders/${id}`, { token: B.token })).status, 404);
+  assert.equal((await call('/purchasing/suppliers', { token: B.token })).data.length, 0);
+  const cashier = (await call('/auth/pin', { token: A.token, method: 'POST', body: { pin: '4321' } })).data.token;
+  assert.equal((await call('/purchasing/orders', { token: cashier })).status, 403);
+});
+
 test('shift close computes expected cash and variance', async () => {
   const cur = await call(`/shifts/current?register_id=${A.register}`, { token: A.token });
   // float 100.00 + 33.00 + 5.50 (two widget sales, net of change) - 11.00 refund

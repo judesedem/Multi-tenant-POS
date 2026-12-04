@@ -12,7 +12,7 @@ import { config } from './config.js';
  * Returns { before, after, crossedReorderPoint }.
  */
 export async function moveStock(client, { storeId, product, change, reason, saleId = null, memberId = null,
-  note = '', allowNegative = false }) {
+  note = '', allowNegative = false, purchaseOrderId = null }) {
   const level = (await client.query(
     `INSERT INTO stock_levels (tenant_id, store_id, product_id, qty) VALUES (current_tenant_id(), $1, $2, $3)
      ON CONFLICT (tenant_id, store_id, product_id) DO UPDATE SET qty = stock_levels.qty + EXCLUDED.qty, updated_at = now()
@@ -24,9 +24,10 @@ export async function moveStock(client, { storeId, product, change, reason, sale
     throw conflict(before > 0 ? `Only ${before} of "${label}" left in stock` : `"${label}" is out of stock`);
   }
   await client.query(
-    `INSERT INTO stock_movements (tenant_id, store_id, product_id, change, qty_after, reason, note, sale_id, member_id)
-     VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8)`,
-    [storeId, product.id, change, after, reason, note, saleId, memberId]);
+    `INSERT INTO stock_movements (tenant_id, store_id, product_id, change, qty_after, reason, note, sale_id, member_id,
+                                  purchase_order_id)
+     VALUES (current_tenant_id(), $1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [storeId, product.id, change, after, reason, note, saleId, memberId, purchaseOrderId]);
   const rp = product.reorder_point;
   return { before, after, crossedReorderPoint: rp != null && before > rp && after <= rp };
 }
