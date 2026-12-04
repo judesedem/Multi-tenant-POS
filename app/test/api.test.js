@@ -12,6 +12,7 @@ import { acquirer, capturePending } from '../src/acquirer.js';
 import { deliverDue, checkUrl } from '../src/webhooks.js';
 import { deliverCampaigns } from '../src/campaigns.js';
 import { smsOutbox } from '../src/sms.js';
+import { forecastDays, backtest, trendFactor, staffingGuide, stockCover } from '../src/forecast.js';
 import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gateway } from '../src/billing.js';
 import bcrypt from 'bcryptjs';
 import { computeMetrics, reconciliation } from '../src/metrics.js';
@@ -83,8 +84,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -2102,4 +2103,88 @@ test('campaigns: segments by last visit and spend, consenting customers only, de
   const cashier = (await pinSwitch(G, '7777')).data.token;
   assert.equal((await call('/campaigns', { token: cashier })).status, 403);
   assert.equal((await call(`/campaigns/${sms.id}`, { token: A.token })).status, 404);
+});
+
+// ---------------------------------------------------------------- US-806 store comparison & forecast
+
+test('forecast maths: same weekday average, capped trend, backtest, staffing and stock cover', () => {
+  const day = (i) => new Date(Date.UTC(2026, 0, 5) + i * 86_400_000).toISOString().slice(0, 10); // 2026-01-05 is a Monday
+  const flat = Array.from({ length: 56 }, (_, i) => ({ day: day(i), net_cents: i % 7 === 0 ? 10000 : 5000, transactions: i % 7 === 0 ? 20 : 10 }));
+  assert.equal(trendFactor(flat), 1);
+  const f = forecastDays(flat, { start: day(56), horizon: 7 });
+  assert.deepEqual(f.days.map((d) => d.net_cents), [10000, 5000, 5000, 5000, 5000, 5000, 5000]);
+  assert.equal(f.days[0].transactions, 20);
+  assert.equal(f.days[0].low_cents, 10000, 'no spread when every Monday was the same');
+  assert.equal(backtest([...flat, ...Array.from({ length: 7 }, (_, i) => ({ day: day(56 + i), net_cents: i === 0 ? 10000 : 5000, transactions: 1 }))]).accuracy_pct, 100);
+
+  // Sales doubled over the last four weeks: the trend is capped at +25%, applied at half weight.
+  const growing = flat.map((r, i) => (i >= 28 ? { ...r, net_cents: r.net_cents * 2 } : r));
+  assert.equal(trendFactor(growing), 1.125);
+  // Recent weeks weigh more: weights 5..8 on the doubled Mondays out of 1..8.
+  const monday = forecastDays(growing, { start: day(56), horizon: 1 }).days[0].net_cents;
+  assert.equal(monday, Math.round(((10000 * 10 + 20000 * 26) / 36) * 1.125));
+
+  const staff = staffingGuide([{ weekday: 1, hour: 12, transactions: 240 }, { weekday: 1, hour: 9, transactions: 2 }], { weeks: 8, perStaffHour: 20 });
+  assert.deepEqual(staff[1].hours, [{ hour: 12, expected_transactions: 30, staff: 2 }], 'quiet hours below half a sale are left out');
+  assert.equal(staff[1].peak.hour, 12);
+
+  const [p] = stockCover([{ id: 'x', qty: 10, incoming: 0, sold: 28, reorder_point: 5 }], { horizon: 14 });
+  assert.deepEqual([p.daily_rate, p.days_of_cover, p.runs_out, p.forecast_units, p.suggested_order], [1, 10, true, 14, 9]);
+});
+
+test('store comparison and forecast: same metrics per store against the previous period; forecast from history', async () => {
+  const H = { slug: `test-h-${run}`, email: `owner-h-${run}@example.test` };
+  await signup(H);
+  await adminPool.query("UPDATE tenants SET plan_code = 'growth' WHERE id = $1", [H.id]);
+  const api = (path, method = 'GET', body, token = H.token) => call(path, { token, method, body });
+  const east = (await api('/stores', 'POST', { name: 'East' })).data.id;
+  await api('/inventory/adjustments', 'POST', { store_id: H.store, product_id: H.product, reason: 'received', qty: 500 });
+  assert.equal((await api('/shifts/open', 'POST', { register_id: H.register, opening_float_cents: 0 })).status, 201);
+  const sell = async (qty, daysAgo, store = H.store) => {
+    const r = await api('/sales', 'POST', { register_id: H.register, idempotency_key: crypto.randomUUID(),
+      lines: [{ product_id: H.product, qty }], payments: [{ method: 'cash', amount_cents: qty * 1100 }] });
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    await adminPool.query("UPDATE sales SET sold_at = date_trunc('day', now()) + interval '12 hours' - make_interval(days => $2), store_id = $3 WHERE id = $1",
+      [r.data.id, daysAgo, store]);
+  };
+  // Eight weeks of history: one sale of 2 a day at the main store, and East sells 1 on its days.
+  for (let d = 1; d <= 63; d++) await sell(2, d);
+  for (let d = 1; d <= 14; d += 2) await sell(1, d, east);
+  await sell(1, 20, east);
+
+  await adminPool.query("UPDATE shifts SET opened_at = now() - interval '3 days' WHERE register_id = $1", [H.register]);
+  const today = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10); // a full week, ending yesterday
+  const from = new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
+  const r = (await api(`/reports/stores?from=${from}&to=${today}`)).data;
+  assert.equal(r.stores.length, 2);
+  const [main, e] = r.stores;
+  assert.equal(main.rank, 1);
+  assert.equal(main.transactions, 7);
+  assert.equal(main.net_cents, 7 * 2200);
+  assert.equal(main.avg_basket_cents, 2200);
+  assert.equal(main.items_per_sale, 2);
+  assert.equal(main.margin_pct, 60, '(10 − 4) / 10 per widget');
+  assert.equal(main.change_pct.net_cents, 0, 'the same as the week before');
+  assert.equal(e.transactions, 4);
+  assert.equal(e.share_pct, Math.round((1000 * 4 * 1100) / (7 * 2200 + 4 * 1100)) / 10);
+  assert.equal(e.change_pct.transactions, Math.round((1000 * (4 - 3)) / 3) / 10);
+  assert.ok(main.shift_hours > 0, 'shift hours count toward sales per shift hour');
+  const csv = await fetch(`${base}/api/reports/stores?from=${from}&to=${today}&format=csv`, { headers: { Authorization: `Bearer ${H.token}` } });
+  assert.match(await csv.text(), /^rank,store,net_sales,change_pct,share_pct/);
+
+  const f = (await api(`/reports/forecast?store_id=${H.store}&days=7`)).data;
+  assert.equal(f.days.length, 7);
+  assert.ok(f.days.every((d) => d.net_cents === 2200 && d.transactions === 1), JSON.stringify(f.days));
+  assert.equal(f.trend_pct, 0);
+  assert.equal(f.accuracy.accuracy_pct, 100);
+  assert.equal(f.total_net_cents, 7 * 2200);
+  assert.equal(f.staffing.find((g) => g.weekday === new Date().getUTCDay()).hours[0].hour, 12);
+  const widget = f.stock.find((p) => p.id === H.product);
+  assert.equal(widget.daily_rate, 2);
+  assert.equal(widget.forecast_units, 14);
+  assert.equal((await api('/reports/forecast?days=28')).data.days.length, 28, 'all stores');
+
+  const cashier = await api('/staff', 'POST', { email: `cashier-h-${run}@example.test`, full_name: 'Hal Cashier', role: 'cashier', pin: '8888' });
+  assert.equal(cashier.status, 201);
+  assert.equal((await call('/reports/stores', { token: (await pinSwitch(H, '8888')).data.token })).status, 403);
 });

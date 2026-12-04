@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { requirePermission } from '../auth.js';
 import { badRequest, date, tx, uuid } from '../http.js';
 import { settlementReport } from '../settlements.js';
+import { addDays, backtest, forecastDays, staffingGuide, stockCover, WEEKDAYS } from '../forecast.js';
 
 const router = Router();
 router.use(requirePermission('reports.view'));
@@ -190,6 +191,130 @@ router.get('/settlements', async (req, res) => {
   const { from, to } = filters(req);
   const rows = await tx(req, (c) => settlementReport(c, from, to));
   send(req, res, rows, `settlements-${from}-to-${to}`);
+});
+
+// ---------------------------------------------------------------- US-806 store comparison & forecast
+
+/** The same metrics for every store over a tenant-local date range. */
+export async function storeMetrics(c, from, to) {
+  const rows = (await c.query(
+    `WITH t AS (SELECT timezone FROM tenants),
+     r AS (SELECT ($1::date)::timestamp AT TIME ZONE t.timezone AS start_at, ($2::date + 1)::timestamp AT TIME ZONE t.timezone AS end_at FROM t),
+     s AS (SELECT s.* FROM sales s, r WHERE s.sold_at >= r.start_at AND s.sold_at < r.end_at)
+     SELECT st.id AS store_id, st.name,
+            coalesce(sum(s.total_cents), 0)::bigint AS net_cents,
+            count(s.id) FILTER (WHERE s.kind = 'sale')::int AS transactions,
+            count(s.id) FILTER (WHERE s.kind = 'refund')::int AS refunds,
+            coalesce(-sum(s.total_cents) FILTER (WHERE s.kind = 'refund'), 0)::bigint AS refunds_cents,
+            coalesce(sum(s.total_cents) FILTER (WHERE s.kind = 'sale'), 0)::bigint AS sales_cents,
+            coalesce(sum(s.discount_cents), 0)::bigint AS discount_cents,
+            count(s.id) FILTER (WHERE s.kind = 'sale' AND s.customer_id IS NOT NULL)::int AS with_customer,
+            count(DISTINCT (s.sold_at AT TIME ZONE (SELECT timezone FROM t))::date)::int AS days_traded,
+            (SELECT coalesce(sum(l.qty), 0) FROM sale_lines l JOIN s s2 ON s2.id = l.sale_id WHERE s2.store_id = st.id AND s2.kind = 'sale')::int AS items,
+            (SELECT coalesce(sum(l.total_cents - l.tax_cents - l.unit_cost_cents * l.qty), 0) FROM sale_lines l JOIN s s2 ON s2.id = l.sale_id WHERE s2.store_id = st.id)::bigint AS profit_cents,
+            (SELECT coalesce(sum(l.total_cents - l.tax_cents), 0) FROM sale_lines l JOIN s s2 ON s2.id = l.sale_id WHERE s2.store_id = st.id)::bigint AS revenue_ex_tax_cents,
+            (SELECT coalesce(sum(extract(epoch FROM least(coalesce(sh.closed_at, now()), r.end_at) - greatest(sh.opened_at, r.start_at))), 0) / 3600
+               FROM shifts sh JOIN registers rg ON rg.id = sh.register_id, r
+              WHERE rg.store_id = st.id AND sh.opened_at < r.end_at AND coalesce(sh.closed_at, now()) > r.start_at)::float8 AS shift_hours
+       FROM stores st LEFT JOIN s ON s.store_id = st.id
+      GROUP BY st.id, st.name ORDER BY st.name`, [from, to])).rows;
+  return rows.map((r) => {
+    const n = (k) => Number(r[k]);
+    const out = { store_id: r.store_id, name: r.name, net_cents: n('net_cents'), transactions: r.transactions, refunds: r.refunds,
+      refunds_cents: n('refunds_cents'), discount_cents: n('discount_cents'), items: r.items, days_traded: r.days_traded,
+      profit_cents: n('profit_cents'), shift_hours: Math.round(r.shift_hours * 10) / 10 };
+    out.avg_basket_cents = r.transactions ? Math.round(n('sales_cents') / r.transactions) : 0;
+    out.items_per_sale = r.transactions ? Math.round((10 * r.items) / r.transactions) / 10 : 0;
+    out.margin_pct = n('revenue_ex_tax_cents') ? Math.round((1000 * n('profit_cents')) / n('revenue_ex_tax_cents')) / 10 : null;
+    out.refund_rate_pct = r.transactions ? Math.round((1000 * r.refunds) / r.transactions) / 10 : 0;
+    out.customer_pct = r.transactions ? Math.round((1000 * r.with_customer) / r.transactions) / 10 : 0;
+    out.sales_per_shift_hour_cents = out.shift_hours >= 0.1 ? Math.round(out.net_cents / out.shift_hours) : null;
+    out.sales_per_day_cents = r.days_traded ? Math.round(out.net_cents / r.days_traded) : 0;
+    return out;
+  });
+}
+
+const COMPARED = ['net_cents', 'transactions', 'avg_basket_cents', 'items_per_sale', 'profit_cents', 'margin_pct', 'refund_rate_pct',
+  'customer_pct', 'sales_per_shift_hour_cents', 'sales_per_day_cents'];
+const pctChange = (a, b) => (a == null || b == null || !b ? null : Math.round((1000 * (a - b)) / Math.abs(b)) / 10);
+
+router.get('/stores', async (req, res) => {
+  const { from, to } = filters(req);
+  const len = Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000) + 1;
+  const prev = { from: addDays(from, -len), to: addDays(from, -1) };
+  const { now, before } = await tx(req, async (c) => ({ now: await storeMetrics(c, from, to), before: await storeMetrics(c, prev.from, prev.to) }));
+  const total = now.reduce((s, r) => s + r.net_cents, 0);
+  const stores = now.map((r) => {
+    const p = before.find((b) => b.store_id === r.store_id);
+    return { ...r, share_pct: total ? Math.round((1000 * r.net_cents) / total) / 10 : 0, previous: p,
+      change_pct: Object.fromEntries(COMPARED.map((k) => [k, pctChange(r[k], p?.[k])])) };
+  }).sort((a, b) => b.net_cents - a.net_cents).map((r, i) => ({ ...r, rank: i + 1 }));
+  if (req.query.format === 'csv') {
+    return send(req, res, stores.map((r) => ({ rank: r.rank, store: r.name, net_sales: (r.net_cents / 100).toFixed(2),
+      change_pct: r.change_pct.net_cents ?? '', share_pct: r.share_pct, transactions: r.transactions, avg_basket: (r.avg_basket_cents / 100).toFixed(2),
+      items_per_sale: r.items_per_sale, gross_profit: (r.profit_cents / 100).toFixed(2), margin_pct: r.margin_pct ?? '', refund_rate_pct: r.refund_rate_pct,
+      customer_pct: r.customer_pct, shift_hours: r.shift_hours,
+      sales_per_shift_hour: r.sales_per_shift_hour_cents == null ? '' : (r.sales_per_shift_hour_cents / 100).toFixed(2) })),
+    `store-comparison-${from}-to-${to}`);
+  }
+  res.json({ from, to, previous: prev, total_net_cents: total, stores });
+});
+
+// Forecast for one store (or all): daily sales, a staffing guide and stock cover.
+router.get('/forecast', async (req, res) => {
+  const storeId = req.query.store_id ? uuid(req.query.store_id, 'store_id') : null;
+  const horizon = Math.min(28, Math.max(7, Number(req.query.days) || 14));
+  const perStaffHour = Math.min(200, Math.max(1, Number(req.query.per_staff_hour) || 20));
+  const WEEKS = 8;
+  const out = await tx(req, async (c) => {
+    const today = (await c.query('SELECT (now() AT TIME ZONE timezone)::date::text AS d FROM tenants')).rows[0].d;
+    // History: the 9 weeks before today, plus the week before that for the accuracy check.
+    const history = (await c.query(
+      `SELECT d::date::text AS day, coalesce(x.net_cents, 0)::int AS net_cents, coalesce(x.n, 0)::int AS transactions
+         FROM generate_series($1::date - ${WEEKS * 7 + 7}, $1::date - 1, '1 day') d
+         LEFT JOIN (
+           SELECT (s.sold_at AT TIME ZONE t.timezone)::date AS day, sum(s.total_cents) AS net_cents, count(*) FILTER (WHERE s.kind = 'sale') AS n
+             FROM sales s CROSS JOIN (SELECT timezone FROM tenants) t
+            WHERE s.sold_at >= ($1::date - ${WEEKS * 7 + 8})::timestamp AT TIME ZONE t.timezone AND ($2::uuid IS NULL OR s.store_id = $2)
+            GROUP BY 1) x ON x.day = d::date
+        ORDER BY d`, [today, storeId])).rows;
+    const recent = history.slice(-WEEKS * 7);
+    const fc = forecastDays(recent, { start: today, horizon, weeks: WEEKS });
+    const hourly = (await c.query(
+      `SELECT extract(dow FROM s.sold_at AT TIME ZONE t.timezone)::int AS weekday, extract(hour FROM s.sold_at AT TIME ZONE t.timezone)::int AS hour,
+              count(*)::int AS transactions
+         FROM sales s CROSS JOIN (SELECT timezone FROM tenants) t
+        WHERE s.kind = 'sale' AND (s.sold_at AT TIME ZONE t.timezone)::date BETWEEN $1::date - ${WEEKS * 7} AND $1::date - 1
+          AND ($2::uuid IS NULL OR s.store_id = $2)
+        GROUP BY 1, 2`, [today, storeId])).rows;
+    let stock = [];
+    if (storeId) {
+      const products = (await c.query(
+        `SELECT p.id, p.name, p.variant_name, p.sku, p.reorder_point, coalesce(sl.qty, 0) AS qty,
+                coalesce((SELECT sum(l.qty_sent) FROM stock_transfer_lines l JOIN stock_transfers tr ON tr.id = l.transfer_id
+                           WHERE tr.status = 'in_transit' AND tr.to_store_id = $1 AND l.product_id = p.id), 0)::int AS incoming,
+                coalesce((SELECT sum(l.qty) FROM sale_lines l JOIN sales s ON s.id = l.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
+                           WHERE l.product_id = p.id AND s.store_id = $1
+                             AND (s.sold_at AT TIME ZONE t.timezone)::date BETWEEN $2::date - 28 AND $2::date - 1), 0)::int AS sold
+           FROM products p LEFT JOIN stock_levels sl ON sl.product_id = p.id AND sl.store_id = $1
+          WHERE p.track_stock AND p.active AND NOT EXISTS (SELECT 1 FROM products v WHERE v.parent_id = p.id)`, [storeId, today])).rows;
+      stock = stockCover(products.filter((p) => p.sold > 0), { horizon, trend: fc.trend });
+    }
+    return { today, history: recent, full: history, ...fc, hourly, stock };
+  });
+  res.json({
+    store_id: storeId,
+    horizon,
+    method: `Same weekday over the last ${WEEKS} weeks, recent weeks weighted more, adjusted by the 4-week trend`,
+    trend_pct: Math.round((out.trend - 1) * 1000) / 10,
+    history: out.history.slice(-28),
+    days: out.days,
+    total_net_cents: out.days.reduce((s, d) => s + d.net_cents, 0),
+    accuracy: backtest(out.full, { days: 7, weeks: WEEKS }),
+    staffing: staffingGuide(out.hourly, { weeks: WEEKS, perStaffHour, trend: out.trend }).map((g) => ({ ...g, name: WEEKDAYS[g.weekday] })),
+    per_staff_hour: perStaffHour,
+    stock: out.stock,
+  });
 });
 
 export default router;
