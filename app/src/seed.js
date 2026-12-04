@@ -1105,6 +1105,30 @@ export async function seed({ resetFirst = false } = {}) {
             '[{"group":"POS-Managers","role":"manager"},{"group":"POS-Cashiers","role":"cashier"},{"group":"Finance","role":"accountant"}]', NULL, false
        FROM tenants WHERE slug = 'healthplus'`, [encryptSecret('demo-client-secret')]);
 
+  // US-502: Kofi's front till takes cards on a paired Stripe terminal. Today's
+  // card sales there were approved by the gateway; one card was declined.
+  await adminPool.query(`
+    WITH r AS (SELECT r.id, r.store_id, r.tenant_id FROM registers r JOIN tenants t ON t.id = r.tenant_id
+                WHERE t.slug = 'kofis-corner' ORDER BY r.created_at LIMIT 1),
+         term AS (INSERT INTO card_terminals (tenant_id, register_id, store_id, terminal_ref, label)
+                  SELECT tenant_id, id, store_id, 'tmr_' || encode(gen_random_bytes(9), 'hex'), 'Front counter terminal' FROM r RETURNING *),
+         pays AS (SELECT p.id, p.amount_cents, p.sale_id, s.sold_at, row_number() OVER (ORDER BY s.sold_at) AS n
+                    FROM payments p JOIN sales s ON s.id = p.sale_id JOIN r ON r.id = s.register_id
+                   WHERE p.method = 'card' AND s.sold_at > now() - interval '1 day' AND p.capture_status IS DISTINCT FROM 'pending'),
+         pi AS (INSERT INTO card_payment_intents (tenant_id, store_id, register_id, terminal_id, gateway_ref, amount_cents, currency, status,
+                                                  card_brand, card_last4, payment_method, sale_id, created_at, updated_at)
+                SELECT term.tenant_id, term.store_id, term.register_id, term.id, 'pi_' || encode(gen_random_bytes(12), 'hex'), pays.amount_cents,
+                       'GHS', 'succeeded', (ARRAY['visa', 'mastercard'])[1 + pays.n % 2], lpad((1000 + pays.n * 37 % 9000)::text, 4, '0'),
+                       'pm_' || encode(gen_random_bytes(12), 'hex'), pays.sale_id, pays.sold_at, pays.sold_at
+                  FROM pays CROSS JOIN term RETURNING id, sale_id, gateway_ref, card_brand, card_last4)
+    UPDATE payments p SET intent_id = pi.id, reference = pi.gateway_ref, card_brand = pi.card_brand, card_last4 = pi.card_last4
+      FROM pi WHERE p.sale_id = pi.sale_id AND p.method = 'card'`);
+  await adminPool.query(`
+    INSERT INTO card_payment_intents (tenant_id, store_id, register_id, terminal_id, gateway_ref, amount_cents, currency, status, failure_reason, created_at, updated_at)
+    SELECT t.tenant_id, t.store_id, t.register_id, t.id, 'pi_' || encode(gen_random_bytes(12), 'hex'), 4513, 'GHS', 'failed',
+           'The card was declined (insufficient funds)', now() - interval '2 hours', now() - interval '2 hours'
+      FROM card_terminals t JOIN tenants x ON x.id = t.tenant_id WHERE x.slug = 'kofis-corner'`);
+
   // US-1404: first daily backup of every business, each to its own region's storage.
   await runBackups();
 

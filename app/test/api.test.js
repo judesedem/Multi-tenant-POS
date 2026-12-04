@@ -30,6 +30,7 @@ import { withinLimit } from '../src/routes/storeCatalog.js';
 import jwt from 'jsonwebtoken';
 import { roleFor } from '../src/sso.js';
 import { backupStore, backupTenant, runBackups } from '../src/regions.js';
+import { gateway as cardGateway, signWebhook as signCardWebhook, verifyWebhook as verifyCardWebhook, refundOrphans } from '../src/cardGateway.js';
 
 const run = crypto.randomBytes(3).toString('hex');
 const A = { slug: `test-a-${run}`, email: `owner-a-${run}@example.test` };
@@ -92,8 +93,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -2954,4 +2955,93 @@ test('data regions: pinned at creation, other regions sent elsewhere, backups on
   const adminEmail = `padmin-${run}@example.test`;
   const admin = (await call('/auth/login', { method: 'POST', body: { email: adminEmail, password: 'admin-pass-1' } })).data.token;
   if (admin) assert.equal((await call('/platform/tenants', { token: admin })).data.tenants.find((t) => t.slug === O.slug).region_code, 'eu-central');
+});
+
+// ---------------------------------------------------------------- US-502 card payments via gateway
+
+test('card webhook signatures: timestamped HMAC, rejected when altered or stale', () => {
+  const raw = '{"type":"payment_intent.succeeded"}';
+  assert.equal(verifyCardWebhook(raw, signCardWebhook(raw)), true);
+  assert.equal(verifyCardWebhook(raw.replace('succeeded', 'failed'), signCardWebhook(raw)), false);
+  assert.equal(verifyCardWebhook(raw, signCardWebhook(raw, Math.floor(Date.now() / 1000) - 600)), false);
+  assert.equal(verifyCardWebhook(raw, 'garbage'), false);
+});
+
+test('card payments: terminal paired to a register, gateway-approved intents only, declines make no sale', async () => {
+  const Q = { slug: `test-q-${run}`, email: `owner-q-${run}@example.test` };
+  await signup(Q);
+  const api = (path, method = 'GET', body) => call(path, { token: Q.token, method, body });
+  cardGateway.webhookUrl = `${base}/api/card-webhooks/stripe`;
+  assert.equal((await api('/shifts/open', 'POST', { register_id: Q.register, opening_float_cents: 0 })).status, 201);
+  const sell = (payments) => api('/sales', 'POST', { register_id: Q.register, idempotency_key: crypto.randomUUID(),
+    lines: [{ product_id: Q.product, qty: 1 }], payments });
+  // Without a terminal: a standalone card machine, recorded as before.
+  assert.equal((await sell([{ method: 'card', amount_cents: 1100 }])).status, 201);
+
+  assert.equal((await api('/card-payments/terminals', 'POST', { register_id: Q.register, registration_code: 'bad code' })).status, 400);
+  const term = await api('/card-payments/terminals', 'POST', { register_id: Q.register, registration_code: 'sepia-cerulean-aqua' });
+  assert.equal(term.status, 201, JSON.stringify(term.data));
+  assert.match(term.data.terminal_ref, /^tmr_/);
+  assert.equal((await api('/card-payments/terminals', 'POST', { register_id: Q.register, registration_code: 'one-two-three' })).status, 409);
+
+  // Now cards must go through the terminal.
+  const before = (await adminPool.query('SELECT count(*)::int AS n FROM sales WHERE tenant_id = $1', [Q.id])).rows[0].n;
+  assert.equal((await sell([{ method: 'card', amount_cents: 1100 }])).status, 402);
+  // Approved: the gateway's signed webhook marks it succeeded.
+  const pi = await api('/card-payments/intents', 'POST', { register_id: Q.register, amount_cents: 1100 });
+  assert.equal(pi.status, 201);
+  assert.equal(pi.data.status, 'processing');
+  assert.equal((await sell([{ method: 'card', amount_cents: 1100, intent_id: pi.data.id }])).status, 402, 'not approved yet');
+  const approved = await api(`/card-payments/intents/${pi.data.id}/simulate`, 'POST', { outcome: 'approve', brand: 'mastercard', last4: '5454' });
+  assert.equal(approved.data.status, 'succeeded', JSON.stringify(approved.data));
+  assert.equal(approved.data.card_last4, '5454');
+  assert.equal((await sell([{ method: 'card', amount_cents: 1000, intent_id: pi.data.id }, { method: 'cash', amount_cents: 100 }])).status, 400, 'amount must match');
+  const ok = await sell([{ method: 'card', amount_cents: 1100, intent_id: pi.data.id }]);
+  assert.equal(ok.status, 201, JSON.stringify(ok.data));
+  const pay = ok.data.payments.find((p) => p.method === 'card');
+  assert.equal(pay.card_brand, 'mastercard');
+  assert.equal(pay.card_last4, '5454');
+  assert.match(pay.reference, /^pi_/);
+  assert.equal((await sell([{ method: 'card', amount_cents: 1100, intent_id: pi.data.id }])).status, 409, 'one payment, one sale');
+
+  // Declined: no sale.
+  const d = await api('/card-payments/intents', 'POST', { register_id: Q.register, amount_cents: 1100 });
+  const declined = await api(`/card-payments/intents/${d.data.id}/simulate`, 'POST', { outcome: 'decline' });
+  assert.equal(declined.data.status, 'failed');
+  assert.match(declined.data.failure_reason, /declined/);
+  const refused = await sell([{ method: 'card', amount_cents: 1100, intent_id: d.data.id }]);
+  assert.equal(refused.status, 402);
+  assert.match(refused.data.error, /not approved/);
+  // Cancelled at the till.
+  const c = await api('/card-payments/intents', 'POST', { register_id: Q.register, amount_cents: 500 });
+  assert.equal((await api(`/card-payments/intents/${c.data.id}/cancel`, 'POST')).data.status, 'canceled');
+  assert.equal((await api(`/card-payments/intents/${c.data.id}/simulate`, 'POST', {})).status, 409);
+  // Gateway down: the till is told, nothing is charged.
+  cardGateway.down = true;
+  assert.equal((await api('/card-payments/intents', 'POST', { register_id: Q.register, amount_cents: 500 })).status, 502);
+  cardGateway.down = false;
+  // A webhook that is not from the gateway is refused.
+  const forged = JSON.stringify({ type: 'payment_intent.succeeded', data: { object: { id: 'pi_x', status: 'succeeded' } } });
+  assert.equal((await fetch(`${base}/api/card-webhooks/stripe`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Stripe-Signature': 't=1,v1=00' }, body: forged })).status, 400);
+  // Only one sale came from all of that (the approved one).
+  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM sales WHERE tenant_id = $1', [Q.id])).rows[0].n, before + 1);
+
+  // Charged but never used for a sale: refunded automatically.
+  const orphan = await api('/card-payments/intents', 'POST', { register_id: Q.register, amount_cents: 700 });
+  await api(`/card-payments/intents/${orphan.data.id}/simulate`, 'POST', { outcome: 'approve' });
+  await adminPool.query("UPDATE card_payment_intents SET updated_at = now() - interval '1 hour' WHERE id = $1", [orphan.data.id]);
+  assert.ok(await refundOrphans() >= 1);
+  assert.equal((await api(`/card-payments/intents/${orphan.data.id}`)).data.status, 'refunded');
+  assert.ok(cardGateway.refunds.some((r) => r.amount === 700));
+  // A missed webhook: the till asks the gateway directly.
+  const missed = await api('/card-payments/intents', 'POST', { register_id: Q.register, amount_cents: 1100 });
+  const url = cardGateway.webhookUrl;
+  cardGateway.webhookUrl = null;
+  await api(`/card-payments/intents/${missed.data.id}/simulate`, 'POST', { outcome: 'approve' });
+  cardGateway.webhookUrl = url;
+  assert.equal((await api(`/card-payments/intents/${missed.data.id}`)).data.status, 'processing');
+  assert.equal((await api(`/card-payments/intents/${missed.data.id}?sync=1`)).data.status, 'succeeded');
+  // Offline sales are still recorded and captured later (US-903).
+  const off = await sell([{ method: 'card', amount_cents: 1100, offline_card: true }]);
+  assert.equal(off.status, 402, 'online sale without the terminal is refused');
 });

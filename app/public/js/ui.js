@@ -179,7 +179,8 @@ export function receiptHtml(sale) {
     <div class="r big"><span>TOTAL</span><span>${money(sale.total_cents, cur)}</span></div>
     <hr>
     ${(sale.payments || []).map((p) => `
-      <div class="r"><span>${esc(methodName(p.method))}${p.reference && !p.reference.startsWith('REFUND') ? ` ${esc(p.reference)}` : ''}${
+      <div class="r"><span>${esc(methodName(p.method))}${p.card_last4 ? ` ${esc(String(p.card_brand || '').toUpperCase())} •••• ${esc(p.card_last4)}`
+        : p.reference && !p.reference.startsWith('REFUND') ? ` ${esc(p.reference)}` : ''}${
         p.method === 'card' && (sale.offline_pending || p.capture_status === 'pending') ? ' (charged when online)' : p.capture_status === 'failed' ? ' (NOT CHARGED)' : ''}</span><span>${money(p.amount_cents, cur)}</span></div>
       ${p.change_cents ? `<div class="r"><span>Change</span><span>${money(p.change_cents, cur)}</span></div>` : ''}`).join('')}
     ${sale.note && isRefund ? `<div>Reason: ${esc(sale.note)}</div>` : ''}

@@ -42,6 +42,9 @@ export async function render(root) {
     toast('Offline: using the saved product list', '');
   }
   const byId = new Map(products.map((p) => [p.id, p]));
+  // US-502: a card terminal paired to this register takes the card payments.
+  let cardTerminal = null;
+  api('/card-payments/terminals').then((ts) => { cardTerminal = ts.find((t) => t.register_id === register.id) || null; }).catch(() => {});
   const categories = [...new Map(products.filter((p) => p.category_id)
     .map((p) => [p.category_id, { id: p.category_id, name: p.category_name, color: p.category_color }])).values()];
 
@@ -621,6 +624,12 @@ export async function render(root) {
           <p class="small" data-momo-status></p>
           <label class="checkbox small ${momoRequests ? '' : 'hidden'}"><input type="checkbox" data-momo-manual ${momoRequests ? '' : 'checked'}> Already paid another way (e.g. to the shop's number): type the reference instead</label>
         </div>
+        <div class="stack hidden" data-cardterm style="margin-top:.5rem">
+          <button class="btn primary" data-card-send>Send to card terminal</button>
+          <p class="small" data-card-status role="status"></p>
+          <div class="row small hidden" data-card-sim><span class="muted">Demo terminal:</span>
+            <button class="btn sm" data-sim="approve">Tap card</button><button class="btn sm" data-sim="decline">Decline</button></div>
+        </div>
         <label class="field hidden" data-ref-wrap style="margin-top:.5rem"><span>Reference (optional; type DECLINE to simulate a decline)</span>
           <input type="text" data-ref></label>
         <p class="muted small" data-change></p>
@@ -641,7 +650,9 @@ export async function render(root) {
           el.querySelector('[data-amount-label]').textContent = method === 'cash' ? 'Cash received' : 'Amount';
           const manualMomo = el.querySelector('[data-momo-manual]').checked;
           el.querySelector('[data-momo]').classList.toggle('hidden', method !== 'mobile_money');
-          el.querySelector('[data-ref-wrap]').classList.toggle('hidden', method === 'cash' || (method === 'mobile_money' && !manualMomo));
+          el.querySelector('[data-cardterm]').classList.toggle('hidden', !(method === 'card' && cardTerminal));
+          el.querySelector('[data-ref-wrap]').classList.toggle('hidden', method === 'cash' || (method === 'mobile_money' && !manualMomo)
+            || (method === 'card' && Boolean(cardTerminal)));
           el.querySelector('[data-quick]').innerHTML = method === 'cash'
             ? [rem, ...quick.filter((q) => q > rem)].slice(0, 5).map((c) => `<button class="btn sm" data-qc="${c}">${money(c)}</button>`).join('') : '';
           amount.value = fromCents(rem);
@@ -703,7 +714,47 @@ export async function render(root) {
             status.innerHTML = `<span class="error-text">${esc(err.network ? 'Mobile money needs a connection. If the customer has paid, tick the box below and type the reference.' : err.message)}</span>`;
           } finally { e.target.disabled = false; }
         });
+        // US-502: the terminal takes the card; the gateway confirms; only then is it a tender.
+        const cardWaiting = () => method === 'card' && Boolean(cardTerminal);
+        let cardIntent = null;
+        el.querySelector('[data-card-sim]').addEventListener('click', async (e) => {
+          const o = e.target.closest('[data-sim]')?.dataset.sim;
+          if (o && cardIntent) await api(`/card-payments/intents/${cardIntent}/simulate`, { method: 'POST', body: { outcome: o } }).catch(errorToast);
+        });
+        el.querySelector('[data-card-send]').addEventListener('click', async (e) => {
+          const status = el.querySelector('[data-card-status]');
+          const amt = Math.min(toCents(amount.value), remaining());
+          if (!(amt > 0)) return toast('Enter the card amount', 'error');
+          e.target.disabled = true;
+          try {
+            let r = await api('/card-payments/intents', { method: 'POST', body: { register_id: register.id, amount_cents: amt } });
+            cardIntent = r.id;
+            status.textContent = `Ask the customer to tap, insert or swipe their card for ${money(amt)} on ${cardTerminal.label}…`;
+            el.querySelector('[data-card-sim]').classList.toggle('hidden', !r.simulated);
+            const started = Date.now();
+            while (r.status === 'processing' && el.isConnected && Date.now() - started < 3 * 60_000) {
+              await new Promise((ok) => setTimeout(ok, 1000));
+              r = await api(`/card-payments/intents/${r.id}${Date.now() - started > 20_000 ? '?sync=1' : ''}`);
+            }
+            if (!el.isConnected) return;
+            el.querySelector('[data-card-sim]').classList.add('hidden');
+            if (r.status === 'succeeded') {
+              tenders.push({ method: 'card', amount_cents: r.amount_cents, reference: `${r.card_brand.toUpperCase()} •••• ${r.card_last4}`, intent_id: r.id });
+              status.textContent = '';
+              toast(`Card approved: ${money(r.amount_cents)}`, 'ok');
+              draw();
+              if (remaining() <= 0) el.querySelector('[data-complete]').click();
+            } else {
+              if (r.status === 'processing') await api(`/card-payments/intents/${r.id}/cancel`, { method: 'POST' }).catch(() => {});
+              status.innerHTML = `<span class="error-text">${esc(r.status === 'processing' ? 'No card was presented. Try again or take another payment method.'
+                : r.failure_reason || 'The card was not approved')}</span>`;
+            }
+          } catch (err) {
+            status.innerHTML = `<span class="error-text">${esc(err.network ? 'The card terminal needs a connection. Take cash, or try again.' : err.message)}</span>`;
+          } finally { e.target.disabled = false; cardIntent = null; }
+        });
         el.querySelector('[data-add]').addEventListener('click', () => {
+          if (cardWaiting()) return toast('Send the card payment to the terminal', 'error');
           if (momoWaiting()) return toast('Send the payment request to the customer\'s phone', 'error');
           const t = current();
           if (!(t.amount_cents > 0)) return toast('Enter an amount', 'error');
@@ -715,6 +766,7 @@ export async function render(root) {
         el.querySelector('[data-complete]').addEventListener('click', async (e) => {
           const t = current();
           if (momoWaiting() && t.amount_cents > 0) return toast('Send the payment request to the customer\'s phone', 'error');
+          if (cardWaiting() && t.amount_cents > 0 && remaining() > 0) return toast('Send the card payment to the terminal', 'error');
           const all = t.amount_cents > 0 ? [...tenders, t] : [...tenders];
           const settled = settlePayments(b.total_cents, all);
           if (settled.balance_cents > 0) return toast(`Still due: ${money(settled.balance_cents)}`, 'error');
