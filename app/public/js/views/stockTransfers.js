@@ -3,6 +3,7 @@
 import { api } from '../api.js';
 import { state, currentRegister } from '../state.js';
 import { esc, money, modal, toast, errorToast, fmtDateTime, confirmDialog } from '../ui.js';
+import { helpLink } from '../help.js';
 
 const STATUS = { draft: ['Draft', ''], in_transit: ['In transit', 'warn'], received: ['Received', 'ok'], cancelled: ['Cancelled', ''] };
 const label = (p) => (p.variant_name ? `${p.name} (${p.variant_name})` : p.name);
@@ -17,7 +18,7 @@ export async function render(root, [id] = []) {
   if (id) return detail(root, id);
   let status = '';
   root.innerHTML = `
-    <div class="row between"><h1>Stock transfers</h1>
+    <div class="row between"><h1>Stock transfers ${helpLink('stock-transfers', 'How transfers work')}</h1>
       <div class="row"><select data-status aria-label="Status"><option value="">All transfers</option>
         ${Object.entries(STATUS).map(([k, [l]]) => `<option value="${k}">${l}</option>`).join('')}</select>
         <a class="btn" href="#/inventory">Inventory</a><button class="btn primary" data-new>New transfer</button></div>

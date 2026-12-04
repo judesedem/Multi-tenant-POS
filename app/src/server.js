@@ -41,6 +41,7 @@ import ecommerceRoutes, { orderWebhook } from './routes/ecommerce.js';
 import { syncAllShops } from './ecommerce.js';
 import domainRoutes, { branding } from './routes/domains.js';
 import { runDomainJobs } from './domains.js';
+import helpRoutes from './routes/help.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
 import { tx } from './http.js';
@@ -99,6 +100,8 @@ export function createApp() {
 
   app.use('/api/auth', authRoutes);
   app.use('/api/platform', authenticate, platformRoutes);
+  // US-1305: help is for everyone signed in, platform admins included.
+  app.use('/api/help', authenticate, helpRoutes);
   app.use('/api', authenticate, requireTenant);
   app.use('/api', settingsRoutes);
   app.use('/api/products', productRoutes);

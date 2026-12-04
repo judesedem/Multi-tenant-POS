@@ -2,6 +2,7 @@
 import { api } from '../api.js';
 import { state, currentRegister } from '../state.js';
 import { esc, money, modal, toast, errorToast, formValues, fmtDateTime } from '../ui.js';
+import { helpLink } from '../help.js';
 
 const REASON_LABELS = { opening: 'Opening stock', sale: 'Sale', refund: 'Refund', transfer_out: 'Transfer out', transfer_in: 'Transfer in', online_order: 'Online order' };
 
@@ -13,7 +14,7 @@ export async function render(root, [filter] = []) {
   let data = null;
 
   root.innerHTML = `
-    <div class="row between"><h1>Inventory</h1>
+    <div class="row between"><h1>Inventory ${helpLink('stock-adjustments', 'Stock help')}</h1>
       ${stores.length > 1 ? `<label class="field"><span class="sr-only">Store</span><select data-store>
         ${stores.map((s) => `<option value="${s.id}" ${s.id === storeId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>` : ''}
     </div>

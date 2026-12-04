@@ -4,6 +4,7 @@
 import { api, download } from '../api.js';
 import { state, currentRegister } from '../state.js';
 import { esc, money, modal, toast, errorToast, formValues, fmtDateTime, confirmDialog } from '../ui.js';
+import { helpLink } from '../help.js';
 
 const STATUS = { counting: ['In progress', 'warn'], completed: ['Completed', 'ok'], cancelled: ['Cancelled', ''] };
 
@@ -12,7 +13,7 @@ export async function render(root, [id] = []) {
   const stores = state.me.stores;
   let storeId = currentRegister()?.store_id || stores[0]?.id;
   root.innerHTML = `
-    <div class="row between"><h1>Stock counts</h1>
+    <div class="row between"><h1>Stock counts ${helpLink('stock-counts', 'How counts work')}</h1>
       <div class="row">
         ${stores.length > 1 ? `<label class="field"><span class="sr-only">Store</span><select data-store>
           ${stores.map((s) => `<option value="${s.id}" ${s.id === storeId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>` : ''}

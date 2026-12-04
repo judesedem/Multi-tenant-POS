@@ -2451,3 +2451,57 @@ test('custom domains: DNS TXT verification, automatic TLS with renewal, branded 
   assert.equal((await api('/staff', 'POST', { email: `cashier-k-${run}@example.test`, full_name: 'Kay Cashier', role: 'cashier', pin: '9393' })).status, 201);
   assert.equal((await call('/domains', { token: (await pinSwitch(K, '9393')).data.token })).status, 403);
 });
+
+// ---------------------------------------------------------------- US-1305 help centre
+
+test('help centre: searchable from the app, context links per screen, articles managed by platform admins', async () => {
+  const adminEmail = `padmin-${run}@example.test`;
+  await adminPool.query(`INSERT INTO users (email, password_hash, full_name, is_platform_admin, email_verified_at)
+                         VALUES ($1, $2, 'Test Admin', true, now()) ON CONFLICT (email) DO NOTHING`, [adminEmail, await bcrypt.hash('admin-pass-1', 4)]);
+  const admin = (await call('/auth/login', { method: 'POST', body: { email: adminEmail, password: 'admin-pass-1' } })).data.token;
+  const help = (path, token = A.token, method = 'GET', body) => call(`/help${path}`, { token, method, body });
+
+  assert.equal((await call('/help')).status, 401, 'signed-in users only');
+  // Context: the articles for a screen.
+  const inv = (await help('?context=stock-counts')).data.map((a) => a.slug);
+  assert.deepEqual(inv, ['stock-counts']);
+  // Search by word start, with the current screen's articles first.
+  const found = (await help('?q=refu')).data;
+  assert.equal(found[0].slug, 'refunds');
+  assert.match(found[0].snippet, /\*\*Refund/i);
+  const stock = (await help(`?q=${encodeURIComponent('stock')}&context=stock-transfers`)).data;
+  assert.equal(stock[0].slug, 'stock-transfers');
+  assert.ok(stock.length > 3);
+  assert.deepEqual((await help('?q=zzzzqqq')).data, []);
+  // Platform admins can read help too.
+  assert.equal((await help('?q=vat', admin)).status, 200);
+
+  const art = (await help('/stock-counts')).data;
+  assert.match(art.body, /## Starting a count/);
+  assert.ok(art.related.some((r) => r.slug === 'stock-adjustments'));
+  assert.equal((await help('/stock-counts/feedback', A.token, 'POST', { helpful: true })).status, 204);
+  assert.equal((await help('/stock-counts/feedback', A.token, 'POST', {})).status, 400);
+
+  // Managing articles: platform only; drafts stay hidden; the app role cannot write them.
+  const slug = `test-${run}`;
+  const p = (path, method = 'GET', body) => call(`/platform/help${path}`, { token: admin, method, body });
+  assert.notEqual((await call('/platform/help', { token: A.token })).status, 200);
+  assert.equal((await p('', 'POST', { slug, title: 'Gift cards explained', summary: 'Selling and redeeming', body: 'Sell a **gift card** at the till.',
+    contexts: ['pos', 'not-a-screen'], published: false })).status, 201);
+  assert.equal((await p('', 'POST', { slug, title: 'x', body: 'y' })).status, 409);
+  assert.equal((await p('', 'POST', { slug: 'Bad Slug!', title: 'x', body: 'y' })).status, 400);
+  assert.equal((await help(`/${slug}`)).status, 404, 'a draft is not visible');
+  assert.deepEqual((await help('?q=gift')).data.map((a) => a.slug), []);
+  assert.equal((await p(`/${slug}`, 'PUT', { title: 'Gift cards explained', summary: 'Selling and redeeming', body: 'Sell a **gift card** at the till.',
+    contexts: ['pos'], published: true })).status, 200);
+  assert.deepEqual((await help('?q=gift')).data.map((a) => a.slug), [slug]);
+  assert.ok((await help('?context=pos')).data.some((a) => a.slug === slug));
+  await help(`/${slug}`);
+  const listed = (await p('')).data.articles.find((a) => a.slug === slug);
+  assert.deepEqual([listed.views, listed.contexts, listed.updated_by], [1, ['pos'], 'Test Admin']);
+  const ours = (await p('')).data.articles.find((a) => a.slug === 'stock-counts');
+  assert.ok(ours.helpful_yes >= 1);
+  await assert.rejects(appPool.query("UPDATE help_articles SET title = 'x'"), /permission denied/);
+  assert.equal((await p(`/${slug}`, 'DELETE')).status, 204);
+  assert.equal((await help(`/${slug}`)).status, 404);
+});
