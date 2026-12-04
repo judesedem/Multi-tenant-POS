@@ -3,7 +3,7 @@ import { api } from '../api.js';
 import { state, currentRegister } from '../state.js';
 import { esc, money, modal, toast, errorToast, formValues, fmtDateTime } from '../ui.js';
 
-const REASON_LABELS = { opening: 'Opening stock', sale: 'Sale', refund: 'Refund' };
+const REASON_LABELS = { opening: 'Opening stock', sale: 'Sale', refund: 'Refund', transfer_out: 'Transfer out', transfer_in: 'Transfer in' };
 
 export async function render(root, [filter] = []) {
   const stores = state.me.stores;
@@ -22,6 +22,7 @@ export async function render(root, [filter] = []) {
       <input type="search" placeholder="Search name, SKU or barcode" data-q class="grow">
       <label class="checkbox"><input type="checkbox" data-low ${lowOnly ? 'checked' : ''}> Low stock only</label>
       <a class="btn" href="#/stock-counts">Stock counts</a>
+      <a class="btn" href="#/stock-transfers">Transfers</a>
       <a class="btn" href="#/purchasing">Purchase orders</a>
     </div>
     <div data-table><div class="empty">Loading…</div></div>`;
@@ -45,15 +46,18 @@ export async function render(root, [filter] = []) {
       <div class="kpi"><div class="label">Items tracked</div><div class="value">${t.items}</div></div>
       <div class="kpi"><div class="label">At or below reorder point</div><div class="value ${t.low ? 'text-warn' : ''}">${t.low}</div></div>
       <div class="kpi"><div class="label">Out of stock</div><div class="value ${t.out ? 'text-danger' : ''}">${t.out}</div></div>
-      <div class="kpi"><div class="label">Stock value at cost</div><div class="value">${money(t.value_cents)}</div></div>`;
+      <div class="kpi"><div class="label">Stock value at cost</div><div class="value">${money(t.value_cents)}</div></div>
+      ${t.incoming || t.outgoing ? `<div class="kpi"><div class="label">In transit</div><div class="value">${t.incoming} in · ${t.outgoing} out</div>
+        <div class="muted small"><a href="#/stock-transfers">Not sellable until received</a></div></div>` : ''}`;
     $('[data-table]').innerHTML = data.rows.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>Product</th><th>SKU</th><th>Category</th><th class="num">On hand</th><th class="num">Reorder at</th>
+      <thead><tr><th>Product</th><th>SKU</th><th>Category</th><th class="num">On hand</th><th class="num">In transit</th><th class="num">Reorder at</th>
         <th class="num">Reorder qty</th><th class="num">Value</th><th></th></tr></thead>
       <tbody>${data.rows.map((r) => `<tr>
         <td><b>${esc(r.name)}</b>${r.variant_name ? ` <span class="badge">${esc(r.variant_name)}</span>` : ''}</td>
         <td>${esc(r.sku)}</td><td>${esc(r.category_name || '')}</td>
         <td class="num">${r.qty <= 0 ? `<span class="badge danger">${r.qty}</span>`
           : r.low ? `<span class="badge warn">${r.qty} · low</span>` : r.qty}</td>
+        <td class="num muted">${r.incoming ? `<span title="On its way here">+${r.incoming}</span>` : ''}${r.incoming && r.outgoing ? ' / ' : ''}${r.outgoing ? `<span title="Sent, not yet received">−${r.outgoing}</span>` : ''}${r.incoming || r.outgoing ? '' : '—'}</td>
         <td class="num muted">${r.reorder_point ?? '—'}</td><td class="num muted">${r.reorder_qty ?? '—'}</td>
         <td class="num">${money(Math.max(r.qty, 0) * r.cost_cents)}</td>
         <td class="row end nowrap"><button class="btn sm" data-adjust="${r.id}">Adjust</button>
