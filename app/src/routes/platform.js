@@ -3,6 +3,7 @@
 import { Router } from 'express';
 import { adminPool } from '../db.js';
 import { requirePlatformAdmin } from '../auth.js';
+import { tenantHealth, tenantDetail } from '../observability.js';
 import { HttpError, badRequest, notFound, str, uuid } from '../http.js';
 import { parseSchedule, retrySchedule, runDunning } from '../billing.js';
 import { computeMetrics, metricsSummary, reconciliation } from '../metrics.js';
@@ -319,6 +320,19 @@ router.post('/compliance', async (req, res) => {
     `INSERT INTO compliance_attestations (kind, completed_at, completed_by, result, evidence_url, notes) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
     [b.kind, when, req.auth.name, b.result === 'failed' ? 'failed' : 'passed', String(b.evidence_url || '').slice(0, 500), String(b.notes || '').slice(0, 2000)])).rows[0];
   res.status(201).json(row);
+});
+
+// ---------------------------------------------------------------- health (US-1303)
+
+router.get('/health', async (req, res) => {
+  const minutes = Math.min(Math.max(Number(req.query.minutes) || 60, 5), 24 * 60);
+  res.json({ minutes, tenants: await tenantHealth(minutes) });
+});
+router.get('/health/:tenantId', async (req, res) => {
+  const minutes = Math.min(Math.max(Number(req.query.minutes) || 60, 5), 24 * 60);
+  const t = (await adminPool.query('SELECT id, slug, name FROM tenants WHERE id = $1', [uuid(req.params.tenantId)])).rows[0];
+  if (!t) throw notFound('Business not found');
+  res.json({ tenant: t, minutes, ...(await tenantDetail(t.id, minutes)) });
 });
 
 export default router;

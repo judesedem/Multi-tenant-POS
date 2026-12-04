@@ -31,6 +31,7 @@ import jwt from 'jsonwebtoken';
 import { roleFor } from '../src/sso.js';
 import { backupStore, backupTenant, runBackups } from '../src/regions.js';
 import { luhn, findPans, maskPans } from '../src/pci.js';
+import { record as recordMetric, flushMetrics, captureError, fingerprint, percentile } from '../src/observability.js';
 import { gateway as cardGateway, signWebhook as signCardWebhook, verifyWebhook as verifyCardWebhook, refundOrphans } from '../src/cardGateway.js';
 
 const run = crypto.randomBytes(3).toString('hex');
@@ -3123,5 +3124,63 @@ test('card numbers: refused everywhere, never stored, masked in logs; SAQ A trac
   assert.equal(after.overdue, false);
   assert.equal((await call('/platform/compliance', { token: A.token })).status, 403);
   await adminPool.query('DELETE FROM compliance_attestations WHERE id = $1', [rec.data.id]);
+});
+
+// ---------------------------------------------------------------- US-1303 per-tenant metrics and errors
+
+test('observability maths: percentiles from latency buckets, error fingerprints group repeats', () => {
+  assert.equal(percentile([0, 0, 0, 0, 0, 0, 0, 0, 0], 0.95), null);
+  assert.equal(percentile([90, 5, 0, 0, 5, 0, 0, 0, 0], 0.5), 25);
+  assert.equal(percentile([90, 5, 0, 0, 5, 0, 0, 0, 0], 0.95), 50);
+  assert.equal(percentile([90, 5, 0, 0, 5, 0, 0, 0, 0], 0.99), 500);
+  const a = fingerprint(new Error('Sale 4f1c2e3a-0000-4000-8000-000000000001 failed after 12 tries'), 'POST /api/sales');
+  const b = fingerprint(new Error('Sale 9a9a9a9a-0000-4000-8000-000000000002 failed after 3 tries'), 'POST /api/sales');
+  assert.equal(a, b);
+  assert.notEqual(a, fingerprint(new Error('Something else'), 'POST /api/sales'));
+});
+
+test('per-tenant health: requests and errors tagged with the business, latency, sync backlog, alerts', async () => {
+  const api = (path, opts = {}) => fetch(`${base}/api${path}`, { headers: { Authorization: `Bearer ${A.token}`, ...opts.headers } });
+  const r = await api('/products', { headers: { 'X-Request-Id': 'trace-abc-123' } });
+  assert.equal(r.headers.get('x-request-id'), 'trace-abc-123');
+  assert.match((await api('/sales')).headers.get('x-request-id'), /^[0-9a-f-]{36}$/);
+  for (let i = 0; i < 3; i++) await api(`/sales?kind=sale&n=${i}`);
+
+  // A burst of server errors and slow responses for business B, and a sync backlog.
+  for (let i = 0; i < 25; i++) recordMetric({ tenantId: B.id, route: 'POST /api/sales', status: i < 5 ? 500 : 201, ms: i < 3 ? 4000 : 40 });
+  await captureError(Object.assign(new Error('Payment gateway timed out after 30000 ms'), { stack: 'Error: x\n    at charge (/app/src/cardGateway.js:10:5)' }),
+    { method: 'POST', route: { path: '/' }, baseUrl: '/api/sales', path: '/', auth: { tenantId: B.id, memberId: null }, id: 'req-b-1' }, 500);
+  await captureError(Object.assign(new Error('Payment gateway timed out after 31000 ms'), { stack: 'Error: x\n    at charge (/app/src/cardGateway.js:10:9)' }),
+    { method: 'POST', route: { path: '/' }, baseUrl: '/api/sales', path: '/', auth: { tenantId: B.id }, id: 'req-b-2' }, 500);
+  await adminPool.query('UPDATE registers SET queued_sales = 30 WHERE id = $1', [B.register]);
+  await flushMetrics();
+
+  const admin = (await call('/auth/login', { method: 'POST', body: { email: `padmin-${run}@example.test`, password: 'admin-pass-1' } })).data.token;
+  assert.equal((await call('/platform/health', { token: A.token })).status, 403);
+  const h = (await call('/platform/health?minutes=15', { token: admin })).data;
+  const a = h.tenants.find((t) => t.tenant_id === A.id);
+  assert.ok(a.requests >= 5, JSON.stringify(a));
+  assert.ok(a.p50_ms !== null);
+  const b = h.tenants.find((t) => t.tenant_id === B.id);
+  assert.ok(b.requests >= 25);
+  assert.ok(b.errors_5xx >= 5);
+  assert.ok(b.error_rate_pct >= 5);
+  assert.equal(b.sync_backlog, 30);
+  assert.ok(b.alerts.some((x) => x.startsWith('error rate')), JSON.stringify(b.alerts));
+  assert.ok(b.alerts.some((x) => x.includes('waiting to sync')));
+  assert.equal(h.tenants.indexOf(b) < h.tenants.indexOf(a), true, 'businesses with errors first');
+
+  const d = (await call(`/platform/health/${B.id}?minutes=15`, { token: admin })).data;
+  assert.equal(d.series.length, 15);
+  assert.ok(d.series.reduce((t, s) => t + s.requests, 0) >= 25);
+  assert.equal(d.routes[0].route, 'POST /api/sales');
+  const grouped = d.errors.find((e) => e.message.startsWith('Payment gateway timed out'));
+  assert.equal(grouped.occurrences, 2, 'same error, one group');
+  assert.equal(grouped.last_request_id, 'req-b-2');
+  assert.equal(d.registers.find((x) => x.queued_sales === 30).queued_sales, 30);
+  // Requests are grouped by route pattern, not by id.
+  const ad = (await call(`/platform/health/${A.id}?minutes=15`, { token: admin })).data;
+  assert.ok(ad.routes.some((x) => x.route === 'GET /api/sales'), JSON.stringify(ad.routes.map((x) => x.route)));
+  await adminPool.query('UPDATE registers SET queued_sales = 0 WHERE id = $1', [B.register]);
 });
 
