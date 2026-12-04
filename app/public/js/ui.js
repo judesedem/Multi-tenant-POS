@@ -147,52 +147,75 @@ export function statusBadge(text, kind) {
 }
 
 /** Renders a receipt for printing and on-screen display (US-407). */
-export function receiptHtml(sale) {
+/**
+ * US-1005: the receipt as rows, rendered as HTML for the browser's print
+ * dialog and sent as-is to the hardware helper, which prints it in ESC/POS.
+ * Row shapes: { c: centred, big }, { l, r, big } (left and right), { t: text }, { hr: true }.
+ */
+export function receiptDoc(sale) {
   const t = state.me.tenant;
   const cur = t.currency;
   const isRefund = sale.kind === 'refund';
-  const lines = sale.lines.map((l) => `
-    <div>${esc(l.name)}</div>
-    ${(l.modifiers || []).map((m) => `<div>&nbsp;&nbsp;+ ${esc(m.name)}${m.price_cents ? ` (${money(m.price_cents, cur)})` : ''}</div>`).join('')}
-    <div class="r"><span>&nbsp;&nbsp;${l.qty} x ${money(l.unit_price_cents, cur)}</span><span>${money(l.qty * l.unit_price_cents, cur)}</span></div>
-    ${l.discount_cents ? `<div class="r"><span>&nbsp;&nbsp;Discount</span><span>-${money(Math.abs(l.discount_cents), cur)}</span></div>` : ''}`).join('');
+  const rows = [{ c: t.receipt_header || t.name, big: true }];
+  if (t.address) rows.push({ c: t.address });
+  if (t.phone) rows.push({ c: t.phone });
+  rows.push({ hr: true }, { l: isRefund ? 'REFUND' : 'Receipt', r: sale.receipt_no }, { l: fmtDateTime(sale.sold_at), r: sale.register_name || '' },
+    { t: `Served by ${sale.cashier_name || ''}` });
+  if (sale.customer_name) rows.push({ t: `Customer: ${sale.customer_name}` });
+  if (sale.offline_pending) rows.push({ c: 'OFFLINE: will sync when connected', bold: true });
+  rows.push({ hr: true });
+  for (const l of sale.lines) {
+    rows.push({ t: l.name });
+    for (const m of l.modifiers || []) rows.push({ t: `  + ${m.name}${m.price_cents ? ` (${money(m.price_cents, cur)})` : ''}` });
+    rows.push({ l: `  ${l.qty} x ${money(l.unit_price_cents, cur)}`, r: money(l.qty * l.unit_price_cents, cur) });
+    if (l.discount_cents) rows.push({ l: '  Discount', r: `-${money(Math.abs(l.discount_cents), cur)}` });
+  }
   const taxes = {};
   for (const l of sale.lines) {
     const key = `${l.tax_name || 'Tax'} ${(Number(l.tax_rate) * 100).toFixed(2).replace(/\.?0+$/, '')}%${l.tax_inclusive ? ' incl.' : ''}`;
     taxes[key] = (taxes[key] || 0) + l.tax_cents;
   }
-  return `<div class="receipt">
-    <div class="c big">${esc(t.receipt_header || t.name)}</div>
-    ${t.address ? `<div class="c">${esc(t.address)}</div>` : ''}
-    ${t.phone ? `<div class="c">${esc(t.phone)}</div>` : ''}
-    <hr>
-    <div class="r"><span>${isRefund ? 'REFUND' : 'Receipt'}</span><span>${esc(sale.receipt_no)}</span></div>
-    <div class="r"><span>${esc(fmtDateTime(sale.sold_at))}</span><span>${esc(sale.register_name || '')}</span></div>
-    <div>Served by ${esc(sale.cashier_name || '')}</div>
-    ${sale.customer_name ? `<div>Customer: ${esc(sale.customer_name)}</div>` : ''}
-    ${sale.offline_pending ? '<div class="c"><b>OFFLINE: will sync when connected</b></div>' : ''}
-    <hr>${lines}<hr>
-    <div class="r"><span>Subtotal</span><span>${money(sale.subtotal_cents, cur)}</span></div>
-    ${sale.loyalty_discount_cents ? `<div class="r"><span>Points redeemed (${sale.points_redeemed})</span><span>-${money(sale.loyalty_discount_cents, cur)}</span></div>` : ''}
-    ${Math.abs(sale.discount_cents) - (sale.loyalty_discount_cents || 0) ? `<div class="r"><span>Discounts</span><span>-${money(Math.abs(sale.discount_cents) - (sale.loyalty_discount_cents || 0), cur)}</span></div>` : ''}
-    ${Object.entries(taxes).filter(([, v]) => v).map(([k, v]) => `<div class="r"><span>${esc(k)}</span><span>${money(v, cur)}</span></div>`).join('')}
-    <div class="r big"><span>TOTAL</span><span>${money(sale.total_cents, cur)}</span></div>
-    <hr>
-    ${(sale.payments || []).map((p) => `
-      <div class="r"><span>${esc(methodName(p.method))}${p.card_last4 ? ` ${esc(String(p.card_brand || '').toUpperCase())} •••• ${esc(p.card_last4)}`
-        : p.reference && !p.reference.startsWith('REFUND') ? ` ${esc(p.reference)}` : ''}${
-        p.method === 'card' && (sale.offline_pending || p.capture_status === 'pending') ? ' (charged when online)' : p.capture_status === 'failed' ? ' (NOT CHARGED)' : ''}</span><span>${money(p.amount_cents, cur)}</span></div>
-      ${p.change_cents ? `<div class="r"><span>Change</span><span>${money(p.change_cents, cur)}</span></div>` : ''}`).join('')}
-    ${sale.note && isRefund ? `<div>Reason: ${esc(sale.note)}</div>` : ''}
-    ${sale.customer_name && (sale.points_earned || sale.customer_points != null) ? `<hr>
-      ${sale.points_earned ? `<div class="r"><span>Points earned</span><span>${sale.points_earned}</span></div>` : ''}
-      ${sale.customer_points != null ? `<div class="r"><span>Points balance</span><span>${sale.customer_points}</span></div>` : ''}` : ''}
-    <hr>
-    <div class="c">${esc(t.receipt_footer || '')}</div>
-  </div>`;
+  rows.push({ hr: true }, { l: 'Subtotal', r: money(sale.subtotal_cents, cur) });
+  if (sale.loyalty_discount_cents) rows.push({ l: `Points redeemed (${sale.points_redeemed})`, r: `-${money(sale.loyalty_discount_cents, cur)}` });
+  const otherDiscounts = Math.abs(sale.discount_cents) - (sale.loyalty_discount_cents || 0);
+  if (otherDiscounts) rows.push({ l: 'Discounts', r: `-${money(otherDiscounts, cur)}` });
+  for (const [k, v] of Object.entries(taxes)) if (v) rows.push({ l: k, r: money(v, cur) });
+  rows.push({ l: 'TOTAL', r: money(sale.total_cents, cur), big: true }, { hr: true });
+  for (const p of sale.payments || []) {
+    const detail = p.card_last4 ? ` ${String(p.card_brand || '').toUpperCase()} **** ${p.card_last4}`
+      : p.reference && !p.reference.startsWith('REFUND') ? ` ${p.reference}` : '';
+    const note = p.method === 'card' && (sale.offline_pending || p.capture_status === 'pending') ? ' (charged when online)'
+      : p.capture_status === 'failed' ? ' (NOT CHARGED)' : '';
+    rows.push({ l: `${methodName(p.method)}${detail}${note}`, r: money(p.amount_cents, cur) });
+    if (p.change_cents) rows.push({ l: 'Change', r: money(p.change_cents, cur) });
+  }
+  if (sale.note && isRefund) rows.push({ t: `Reason: ${sale.note}` });
+  if (sale.customer_name && (sale.points_earned || sale.customer_points != null)) {
+    rows.push({ hr: true });
+    if (sale.points_earned) rows.push({ l: 'Points earned', r: String(sale.points_earned) });
+    if (sale.customer_points != null) rows.push({ l: 'Points balance', r: String(sale.customer_points) });
+  }
+  rows.push({ hr: true });
+  if (t.receipt_footer) rows.push({ c: t.receipt_footer });
+  return rows;
 }
 
-export function printReceipt(sale) {
+export function receiptHtml(sale) {
+  return `<div class="receipt">${receiptDoc(sale).map((row) => {
+    if (row.hr) return '<hr>';
+    if (row.c !== undefined) return `<div class="c${row.big ? ' big' : ''}">${row.bold ? `<b>${esc(row.c)}</b>` : esc(row.c)}</div>`;
+    if (row.l !== undefined) return `<div class="r${row.big ? ' big' : ''}"><span>${esc(row.l).replace(/^ +/, (m) => '&nbsp;'.repeat(m.length))}</span><span>${esc(row.r)}</span></div>`;
+    return `<div>${esc(row.t).replace(/^ +/, (m) => '&nbsp;'.repeat(m.length))}</div>`;
+  }).join('\n')}</div>`;
+}
+
+/**
+ * Prints on the receipt printer through the local hardware helper when one is
+ * connected (no print dialog); otherwise through the browser's print dialog.
+ */
+export async function printReceipt(sale, { openDrawer = false } = {}) {
+  const { hardware } = await import('./hardware.js');
+  if (await hardware.printReceipt(receiptDoc(sale), { openDrawer })) return;
   const area = document.getElementById('print-area');
   area.innerHTML = receiptHtml(sale);
   window.print();

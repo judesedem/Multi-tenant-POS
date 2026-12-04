@@ -8,6 +8,7 @@ import { domainsTab } from './domains.js';
 import { ssoTab } from './ssoSettings.js';
 import { dataRegionTab } from './dataRegion.js';
 import { cardTerminalsTab } from './cardTerminals.js';
+import { hardwareTab } from './hardwareSettings.js';
 import { esc, money, fmtDate, fmtDateTime, modal, toast, errorToast, formValues, statusBadge, confirmDialog } from '../ui.js';
 
 export async function render(root) {
@@ -28,13 +29,13 @@ export async function render(root) {
   // US-106: a closed business only has this tab.
   if (t.closed_at) sections.splice(0, sections.length, ['data', 'Your data & account']);
   if (can('audit.view')) sections.push(['audit', 'Audit log']);
-  sections.push(['device', 'This device']);
+  sections.push(['hardware', 'Hardware'], ['device', 'This device']);
 
   root.innerHTML = `<h1>Settings</h1>
     <div class="chips" style="margin-bottom:1rem">${sections.map(([k, l], i) => `<button class="chip ${i ? '' : 'active'}" data-tab="${k}">${l}</button>`).join('')}</div>
     <div data-body></div>`;
   const body = root.querySelector('[data-body]');
-  const tabs = { profile, stores, loyalty, apikeys, webhooks, accounting: accountingTab, ecommerce: ecommerceTab, domains: domainsTab, sso: ssoTab, region: dataRegionTab, cards: cardTerminalsTab, billing, audit, device, data };
+  const tabs = { profile, stores, loyalty, apikeys, webhooks, accounting: accountingTab, ecommerce: ecommerceTab, domains: domainsTab, sso: ssoTab, region: dataRegionTab, cards: cardTerminalsTab, hardware: hardwareTab, billing, audit, device, data };
 
   async function show(name) {
     root.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));

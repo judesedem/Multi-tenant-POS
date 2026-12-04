@@ -12,6 +12,7 @@ COPY package.json ./
 COPY db ./db
 COPY src ./src
 COPY public ./public
+COPY helper ./helper
 COPY test ./test
 USER node
 EXPOSE 8080

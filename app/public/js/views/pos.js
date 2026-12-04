@@ -1,5 +1,6 @@
 // The till (EP-04, EP-05, EP-09): scan / tap / search, basket, discounts,
 // hold & recall, void, split tenders, receipts, and offline selling.
+import { hardware } from '../hardware.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '/shared/calc.js';
 import { api, enqueueSale } from '../api.js';
 import { pickModifiers } from '../modifierPicker.js';
@@ -45,6 +46,8 @@ export async function render(root) {
   // US-502: a card terminal paired to this register takes the card payments.
   let cardTerminal = null;
   api('/card-payments/terminals').then((ts) => { cardTerminal = ts.find((t) => t.register_id === register.id) || null; }).catch(() => {});
+  // US-1005: find the hardware helper and its devices; report them for support.
+  hardware.report(register.id).catch(() => {});
   const categories = [...new Map(products.filter((p) => p.category_id)
     .map((p) => [p.category_id, { id: p.category_id, name: p.category_name, color: p.category_color }])).values()];
 
@@ -167,6 +170,9 @@ export async function render(root) {
 
   function drawBasket() {
     const b = priced();
+    // US-1005: the customer display shows the last item and the total.
+    const lastLine = b.lines.at(-1);
+    hardware.showCustomer(b.lines.length ? [lastLine ? `${lastLine.qty} x ${lastLine.name}` : '', `TOTAL ${money(b.total_cents)}`] : ['Welcome', '']);
     const lines = $('[data-lines]');
     lines.innerHTML = b.lines.length ? b.lines.map((l, i) => `
       <div class="bline" data-line="${i}">
@@ -857,6 +863,12 @@ export async function render(root) {
 
   function showReceipt(sale) {
     const change = (sale.payments || []).reduce((s, p) => s + (p.change_cents || 0), 0);
+    // US-1005: cash sales open the drawer; receipts print by themselves when chosen on this device.
+    const cash = (sale.payments || []).some((p) => p.method === 'cash');
+    const prefs = hardware.prefs();
+    hardware.showCustomer([change ? `CHANGE ${money(change)}` : 'Thank you!', `TOTAL ${money(sale.total_cents)}`]);
+    if (prefs.auto_print) printReceipt(sale, { openDrawer: cash && prefs.drawer_on_cash });
+    else if (cash && prefs.drawer_on_cash) hardware.openDrawer();
     modal({
       title: change ? `Change due: ${money(change)}` : 'Sale complete',
       body: receiptHtml(sale),

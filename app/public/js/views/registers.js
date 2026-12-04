@@ -34,12 +34,14 @@ export async function render(root) {
         <div class="kpi"><div class="label">Offline sales waiting on devices</div><div class="value ${queued ? 'text-warn' : ''}">${queued}</div></div>
       </div>
       <div class="table-wrap"><table>
-        <thead><tr><th>Register</th><th>Store</th><th>Status</th><th>Last report</th><th>Shift</th><th class="num">Offline sales waiting</th></tr></thead>
+        <thead><tr><th>Register</th><th>Store</th><th>Status</th><th>Last report</th><th>Shift</th><th>Hardware</th><th class="num">Offline sales waiting</th></tr></thead>
         <tbody>${d.registers.map((r) => `<tr>
           <td><b>${esc(r.name)}</b></td><td>${esc(r.store_name)}</td>
           <td>${statusBadge(STATUS[r.status][0], STATUS[r.status][1])}</td>
           <td>${r.last_seen_at ? `${since(r.silent_seconds)}<div class="muted small">${esc(r.last_seen_by_name || '')}</div>` : '<span class="muted">—</span>'}</td>
           <td>${r.shift_id ? `Open since ${esc(fmtDateTime(r.shift_opened_at))}<div class="muted small">${esc(r.shift_opened_by || '')}</div>` : '<span class="muted">Closed</span>'}</td>
+          <td class="small">${r.hardware ? (r.hardware.devices.length ? r.hardware.devices.map((d) => `${esc(d.kind)}: ${esc(d.model || d.name)}${d.supported ? '' : ' <span class="badge warn">unlisted</span>'}`).join('<br>')
+            : '<span class="muted">Helper running, no devices</span>') : '<span class="muted">No helper</span>'}</td>
           <td class="num">${r.queued_sales || ''}</td></tr>`).join('')}</tbody></table></div>
       ${can('settings.manage') ? `<form class="row card" data-silence style="margin-top:1rem;align-items:flex-end">
         <label class="field"><span>Alert when a register with an open shift is silent for (minutes)</span>

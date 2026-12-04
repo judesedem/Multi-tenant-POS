@@ -1129,6 +1129,16 @@ export async function seed({ resetFirst = false } = {}) {
            'The card was declined (insufficient funds)', now() - interval '2 hours', now() - interval '2 hours'
       FROM card_terminals t JOIN tenants x ON x.id = t.tenant_id WHERE x.slug = 'kofis-corner'`);
 
+  // US-1005: Kofi's front till runs the hardware helper with an Epson receipt
+  // printer (and its cash drawer) and a Honeywell scanner; the second till has no helper.
+  await adminPool.query(`
+    UPDATE registers r SET hardware_reported_at = now() - interval '5 minutes', hardware = $1
+      FROM (SELECT r.id FROM registers r JOIN tenants t ON t.id = r.tenant_id WHERE t.slug = 'kofis-corner' ORDER BY r.created_at LIMIT 1) f
+     WHERE r.id = f.id`, [{ helper_version: '1.0.0', devices: [
+    { id: 'usb:lp0', kind: 'printer', name: 'EPSON TM-T20III', model: 'Epson TM-T20, TM-T82, TM-T88 and TM-m30 series', connection: 'USB', supported: true },
+    { id: 'hid:1-3', kind: 'scanner', name: 'Honeywell Voyager 1250g', model: 'Zebra (Symbol), Honeywell, Datalogic and any USB or Bluetooth scanner in keyboard (HID) mode', connection: 'USB (keyboard mode)', supported: true },
+  ] }]);
+
   // US-1404: first daily backup of every business, each to its own region's storage.
   await runBackups();
 

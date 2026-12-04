@@ -34,6 +34,9 @@ import { readSecret, weakSecret } from '../src/secrets.js';
 import { config, dbSsl } from '../src/config.js';
 import { encryptBackup, decryptBackup, masterKey } from '../src/backupCrypto.js';
 import pg from 'pg';
+import net from 'node:net';
+import { SUPPORTED_HARDWARE, matchUsb } from '../public/shared/hardware.js';
+import { createHelper, detectDevices, discoverNetwork, encodeReceipt, layout, toAscii, encodeDisplay, CMD } from '../helper/tillcloud-helper.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -3379,4 +3382,139 @@ test('point-in-time recovery: WAL archived continuously, 7-day window from base 
   } finally {
     await adminPool.query('DELETE FROM pitr_base_backups WHERE label = $1', [label]);
   }
+});
+
+// ---------------------------------------------------------------- US-1005 hardware plug and play
+
+test('hardware: supported list, devices found by themselves, ESC/POS receipts, drawer, display, test print', async () => {
+  // ESC/POS encoding of the app's receipt rows.
+  const doc = [{ c: 'Kofi’s Corner', big: true }, { hr: true }, { l: '2 x GH₵ 5.00', r: 'GH₵ 10.00' }, { t: 'Café crème' }, { l: 'TOTAL', r: 'GHS 10.00', big: true }];
+  const lines = layout(doc, 32);
+  assert.equal(lines[0].text, "Kofi's Corner");
+  assert.equal(lines[1].text, '-'.repeat(32));
+  assert.equal(lines[2].text.length, 32);
+  assert.match(lines[2].text, /^2 x GHC 5\.00 +GHC 10\.00$/);
+  assert.equal(lines[3].text, 'Cafe creme');
+  assert.equal(lines[4].text.length, 16, 'double-width rows use half the columns');
+  assert.equal(toAscii('naïve → ok'), 'naive ? ok');
+  const bytes = encodeReceipt(doc, { columns: 32, openDrawer: true });
+  assert.deepEqual([...bytes.subarray(0, 2)], CMD.init);
+  assert.ok(bytes.includes(Buffer.from(CMD.drawer)), 'drawer kick included for cash sales');
+  assert.deepEqual([...bytes.subarray(-4)], CMD.cut);
+  assert.ok(bytes.includes(Buffer.from('Cafe creme\n')));
+  assert.equal(encodeDisplay(['Hello', 'TOTAL 10.00']).subarray(3).toString('latin1'), 'Hello'.padEnd(20) + 'TOTAL 10.00'.padEnd(20));
+  assert.equal(matchUsb('04B8', 'printer').name.startsWith('Epson'), true);
+
+  // Detection from the system's device tree (a fake /sys and /dev here).
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hw-'));
+  const sys = path.join(root, 'sys');
+  const dev = path.join(root, 'dev');
+  const usbDev = (name, vendor, product, label) => {
+    const d = path.join(sys, 'bus/usb/devices', name);
+    fs.mkdirSync(path.join(d, `${name}:1.0`), { recursive: true });
+    fs.writeFileSync(path.join(d, 'idVendor'), `${vendor}\n`);
+    fs.writeFileSync(path.join(d, 'idProduct'), `${product}\n`);
+    fs.writeFileSync(path.join(d, 'product'), `${label}\n`);
+    return path.join(d, `${name}:1.0`);
+  };
+  const link = (cls, entry, target) => { fs.mkdirSync(path.join(sys, 'class', cls, entry), { recursive: true }); fs.symlinkSync(target, path.join(sys, 'class', cls, entry, 'device')); };
+  link('usbmisc', 'lp0', usbDev('1-1', '04b8', '0e28', 'TM-T20III'));
+  link('usbmisc', 'lp1', usbDev('1-4', '9999', '0001', 'Cheap printer'));
+  const serial = path.join(usbDev('1-2', '0403', '6001', 'FT232R USB UART'), 'ttyUSB0');
+  fs.mkdirSync(serial);
+  link('tty', 'ttyUSB0', serial);
+  usbDev('1-3', '0c2e', '0b61', 'Voyager 1250g');
+  fs.mkdirSync(path.join(dev, 'usb'), { recursive: true });
+  for (const f of ['usb/lp0', 'usb/lp1', 'ttyUSB0']) fs.writeFileSync(path.join(dev, f), '');
+
+  const found = detectDevices({ sysRoot: sys, devRoot: dev, supported: SUPPORTED_HARDWARE });
+  const byId = Object.fromEntries(found.map((d) => [d.id, d]));
+  assert.equal(byId['usb:lp0'].supported, true);
+  assert.match(byId['usb:lp0'].model, /Epson/);
+  assert.equal(byId['usb:lp0'].drawer, true, 'the drawer is driven through the printer');
+  assert.equal(byId['usb:lp1'].supported, false, 'an unlisted printer is still usable, flagged');
+  assert.equal(byId['usb:lp1'].columns, 32);
+  assert.equal(byId['serial:ttyUSB0'].kind, 'display');
+  assert.equal(found.find((d) => d.kind === 'scanner').name, 'Voyager 1250g');
+
+  // A network receipt printer (raw port 9100), found by discovery.
+  const received = [];
+  const printer = net.createServer((sock) => { const chunks = []; sock.on('data', (c) => chunks.push(c)); sock.on('close', () => { if (chunks.length) received.push(Buffer.concat(chunks)); }); });
+  await new Promise((r) => printer.listen(0, '127.0.0.1', r));
+  const pport = printer.address().port;
+  assert.deepEqual(await discoverNetwork({ hosts: ['127.0.0.1'], port: pport }), [{ host: '127.0.0.1', port: pport }]);
+
+  const origin = 'http://tillcloud.test';
+  const helper = createHelper({ supported: SUPPORTED_HARDWARE, origins: [origin], detect: { sysRoot: sys, devRoot: dev } });
+  await new Promise((r) => helper.server.listen(0, '127.0.0.1', r));
+  const hu = `http://127.0.0.1:${helper.server.address().port}`;
+  const post = (p, body, headers = { Origin: origin }) => fetch(`${hu}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  try {
+    const st = await (await fetch(`${hu}/status`, { headers: { Origin: origin } })).json();
+    assert.ok(st.devices.some((d) => d.id === 'usb:lp0'));
+    assert.equal(st.devices[0].path, undefined, 'device paths stay on the computer');
+    // Only the TillCloud web app may use the hardware.
+    assert.equal((await post('/drawer', {}, { Origin: 'https://evil.example' })).status, 403);
+    assert.equal((await post('/drawer', {}, {})).status, 403);
+    const pre = await fetch(`${hu}/print`, { method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Private-Network': 'true' } });
+    assert.equal(pre.headers.get('access-control-allow-private-network'), 'true');
+    assert.equal(pre.headers.get('access-control-allow-origin'), origin);
+
+    // Test print on the USB printer: written to its device file.
+    const tp = await (await post('/test-print', { printer: 'usb:lp0', info: { business: 'Kofi’s Corner', register: 'Front till' } })).json();
+    assert.equal(tp.ok, true, JSON.stringify(tp));
+    const usbOut = fs.readFileSync(path.join(dev, 'usb/lp0'));
+    assert.ok(usbOut.includes(Buffer.from('TillCloud test print')));
+    assert.ok(usbOut.includes(Buffer.from("Kofi's Corner")));
+
+    // Network printers appear after a scan; a receipt and a drawer kick go to them.
+    const rs = await (await post('/rescan', { network: true, hosts: ['127.0.0.1'], port: pport })).json();
+    const netId = `net:127.0.0.1:${pport}`;
+    assert.ok(rs.devices.some((d) => d.id === netId));
+    const pr = await post('/print', { printer: netId, doc, open_drawer: true });
+    assert.equal(pr.status, 200);
+    await post('/drawer', { printer: netId });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(received[0].includes(Buffer.from('Cafe creme')));
+    assert.ok(received[0].includes(Buffer.from(CMD.drawer)));
+    assert.deepEqual([...received[1]], CMD.drawer);
+    assert.equal((await post('/print', { printer: netId, doc: 'nope' })).status, 400);
+
+    // The customer display: the pole display and the second-screen page both update.
+    const es = await fetch(`${hu}/display/events`);
+    const reader = es.body.getReader();
+    await reader.read();
+    await post('/display', { lines: ['1 x Milo 400g', 'TOTAL GHS 32.50'] });
+    const ev = new TextDecoder().decode((await reader.read()).value);
+    assert.match(ev, /Milo 400g/);
+    await reader.cancel();
+    assert.ok(fs.readFileSync(path.join(dev, 'ttyUSB0')).includes(Buffer.from('1 x Milo 400g')));
+    assert.match(await (await fetch(`${hu}/display`)).text(), /Customer display/);
+    // A printer that cannot be reached gives a clear error, not a hang.
+    printer.close();
+    const gone = await post('/print', { printer: netId, doc });
+    assert.equal(gone.status, 502);
+  } finally {
+    helper.server.close();
+    printer.close();
+    fs.rmSync(root, { recursive: true });
+  }
+
+  // The app: supported list, the helper download set up for this deployment, the register's report.
+  const pub = (await call('/public/hardware')).data;
+  assert.ok(pub.supported.some((h) => h.kind === 'drawer'));
+  assert.equal(pub.helper.port, 9101);
+  const dl = await fetch(`${base}${'/api/public/hardware/tillcloud-helper.mjs'}`);
+  assert.match(dl.headers.get('content-disposition'), /tillcloud-helper\.mjs/);
+  const src = await dl.text();
+  assert.ok(!src.includes('/*SUPPORTED_HARDWARE*/') && src.includes('"usb_vendors"'));
+  assert.ok(src.includes(`const ORIGIN = ${JSON.stringify(new URL(config.appUrl).origin)}`));
+
+  const report = await call(`/registers/${A.register}/hardware`, { method: 'POST', token: A.token, body: { helper_version: '1.0.0', devices: [
+    { id: 'usb:lp0', kind: 'printer', name: 'TM-T20III', model: 'Epson', connection: 'USB', supported: true, path: '/dev/usb/lp0' }] } });
+  assert.equal(report.status, 200);
+  assert.equal(report.data.devices[0].path, undefined);
+  const reg = (await call('/registers/status', { token: A.token })).data.registers.find((r) => r.id === A.register);
+  assert.equal(reg.hardware.devices[0].name, 'TM-T20III');
+  assert.equal((await call(`/registers/${A.register}/hardware`, { method: 'POST', token: A.token, body: { devices: 'x' } })).status, 400);
 });
