@@ -103,9 +103,10 @@ const GROUPS = {
   payment: { key: 'p.method', label: 'p.method', lines: false, payments: true },
 };
 
-router.get('/sales', async (req, res) => {
-  const { from, to, storeId } = filters(req);
-  const group = GROUPS[req.query.group] ? req.query.group : 'product';
+export const SALES_GROUPS = Object.keys(GROUPS);
+
+/** Sales grouped one way over a tenant-local date range (also used by scheduled emails, US-805). */
+export async function salesReport(c, { from, to, storeId = null, group = 'product' }) {
   const g = GROUPS[group];
   let sql;
   if (g.lines) {
@@ -136,14 +137,19 @@ router.get('/sales', async (req, res) => {
              CROSS JOIN (SELECT timezone FROM tenants) t
             WHERE ${RANGE} GROUP BY ${g.key} ORDER BY ${group === 'day' ? g.key : 'net_cents DESC'}`;
   }
-  const rows = await tx(req, async (c) => (await c.query(sql, [from, to, storeId])).rows);
+  return (await c.query(sql, [from, to, storeId])).rows;
+}
+
+router.get('/sales', async (req, res) => {
+  const { from, to, storeId } = filters(req);
+  const group = GROUPS[req.query.group] ? req.query.group : 'product';
+  const rows = await tx(req, (c) => salesReport(c, { from, to, storeId, group }));
   send(req, res, rows, `sales-by-${group}-${from}-to-${to}`);
 });
 
 // US-803: tax collected by rate. Net of refunds, so it matches receipts exactly.
-router.get('/tax', async (req, res) => {
-  const { from, to, storeId } = filters(req);
-  const rows = await tx(req, async (c) => (await c.query(
+export async function taxReport(c, { from, to, storeId = null }) {
+  return (await c.query(
     `SELECT coalesce(nullif(l.tax_name, ''), 'No tax') AS label, (l.tax_rate * 100)::numeric(6,2) AS rate_pct,
             l.tax_inclusive AS inclusive,
             sum(l.total_cents - l.tax_cents)::int AS taxable_cents,
@@ -151,12 +157,16 @@ router.get('/tax', async (req, res) => {
             sum(l.total_cents)::int AS gross_cents
        FROM sale_lines l JOIN sales s ON s.id = l.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
       WHERE ${RANGE}
-      GROUP BY 1, 2, 3 ORDER BY 1`, [from, to, storeId])).rows);
+      GROUP BY 1, 2, 3 ORDER BY 1`, [from, to, storeId])).rows;
+}
+
+router.get('/tax', async (req, res) => {
+  const { from, to, storeId } = filters(req);
+  const rows = await tx(req, (c) => taxReport(c, { from, to, storeId }));
   send(req, res, rows, `tax-${from}-to-${to}`);
 });
 
-function send(req, res, rows, name) {
-  if (req.query.format !== 'csv') return res.json(rows);
+export function reportCsv(rows) {
   const cols = rows.length ? Object.keys(rows[0]) : ['label'];
   const cell = (v) => {
     const s = v == null ? '' : String(v);
@@ -164,7 +174,12 @@ function send(req, res, rows, name) {
     const safe = /^[=+\-@]/.test(s) && !/^-?\d/.test(s) ? `'${s}` : s;
     return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
   };
-  const body = [cols.join(','), ...rows.map((r) => cols.map((c) => cell(r[c])).join(','))].join('\n');
+  return [cols.join(','), ...rows.map((r) => cols.map((c) => cell(r[c])).join(','))].join('\n');
+}
+
+function send(req, res, rows, name) {
+  if (req.query.format !== 'csv') return res.json(rows);
+  const body = reportCsv(rows);
   res.set('Content-Type', 'text/csv; charset=utf-8');
   res.set('Content-Disposition', `attachment; filename="${name}.csv"`);
   res.send(body);

@@ -1,7 +1,7 @@
 // Dashboard and reports (US-801, US-802, US-803, US-804).
 import { api, download } from '../api.js';
 import { state, can } from '../state.js';
-import { esc, money, localToday, errorToast, methodName } from '../ui.js';
+import { esc, money, localToday, errorToast, methodName, toast, fmtDateTime, statusBadge, confirmDialog } from '../ui.js';
 
 export async function render(root) {
   const stores = state.me.stores;
@@ -29,7 +29,8 @@ export async function render(root) {
       <div data-report style="margin-top:1rem"></div>
     </div>
     <div class="card" style="margin-top:1rem" data-settle-card></div>
-    <div class="card" style="margin-top:1rem" data-momo-card></div>`;
+    <div class="card" style="margin-top:1rem" data-momo-card></div>
+    ${state.me.features?.scheduled_reports ? '<div class="card" style="margin-top:1rem" data-schedules></div>' : ''}`;
   const $ = (s) => root.querySelector(s);
   const storeId = () => $('[data-store]')?.value || '';
 
@@ -118,6 +119,7 @@ export async function render(root) {
     download(reportPath('csv'), `${f.get('group')}-${f.get('from')}-to-${f.get('to')}.csv`).catch(errorToast);
   });
   $('[data-store]')?.addEventListener('change', () => { dash().catch(errorToast); report().catch(errorToast); });
+  if ($('[data-schedules]')) schedules($('[data-schedules]')).catch(errorToast);
   await dash();
   await report();
   await settlements($('[data-settle-card]'));
@@ -265,4 +267,70 @@ function compact(cents) {
 }
 function shortDate(iso) {
   return new Date(`${iso}T12:00:00Z`).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+
+// US-805: report emails on a schedule, sent to the person who set them up.
+const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const when = (s) => `${s.frequency === 'daily' ? 'Every day' : s.frequency === 'weekly' ? `Every ${DAYS[s.weekday - 1]}`
+  : `Monthly on day ${s.day_of_month}`} at ${String(s.hour).padStart(2, '0')}:00`;
+
+async function schedules(el) {
+  const d = await api('/report-schedules');
+  const stores = state.me.stores;
+  const label = (k) => d.reports.find((r) => r.key === k)?.label || k;
+  el.innerHTML = `<h2>Scheduled emails</h2>
+    <p class="muted small">Get a report by email without signing in. It covers the day, week or month just ended and is sent to ${esc(state.me.user.name)}.
+      Every email has a link to stop it.</p>
+    ${d.schedules.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>Report</th><th>When</th><th>Format</th><th>Store</th><th>Next</th><th>Last sent</th><th></th></tr></thead>
+      <tbody>${d.schedules.map((s) => `<tr class="${s.active ? '' : 'muted'}">
+        <td>${esc(label(s.report))}</td><td>${esc(when(s))}</td><td>${s.format.toUpperCase()}</td><td>${esc(s.store_name || 'All stores')}</td>
+        <td class="nowrap">${s.active ? esc(fmtDateTime(s.next_run_at)) : statusBadge('Stopped', '')}</td>
+        <td class="nowrap">${s.last_sent_at ? esc(fmtDateTime(s.last_sent_at)) : '<span class="muted">Not yet</span>'}
+          ${s.last_error ? `<div class="small text-danger">${esc(s.last_error)}</div>` : ''}</td>
+        <td class="nowrap"><button class="btn sm" data-send="${s.id}">Send now</button>
+          <button class="btn sm" data-toggle="${s.id}">${s.active ? 'Stop' : 'Restart'}</button>
+          <button class="btn sm danger" data-del="${s.id}">Delete</button></td></tr>`).join('')}</tbody></table></div>`
+      : '<p class="muted">No scheduled emails yet.</p>'}
+    <form class="row" data-new style="margin-top:.75rem;align-items:flex-end;flex-wrap:wrap">
+      <label class="field"><span>Report</span><select name="report">${d.reports.map((r) => `<option value="${r.key}">${esc(r.label)}</option>`).join('')}</select></label>
+      <label class="field"><span>How often</span><select name="frequency"><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option></select></label>
+      <label class="field" data-weekday hidden><span>On</span><select name="weekday">${DAYS.map((x, i) => `<option value="${i + 1}">${x}</option>`).join('')}</select></label>
+      <label class="field" data-mday hidden><span>Day of month</span><input type="number" name="day_of_month" min="1" max="28" value="1" style="max-width:6rem"></label>
+      <label class="field"><span>At</span><select name="hour">${Array.from({ length: 24 }, (_, h) => `<option value="${h}" ${h === 7 ? 'selected' : ''}>${String(h).padStart(2, '0')}:00</option>`).join('')}</select></label>
+      <label class="field"><span>As</span><select name="format"><option value="pdf">PDF</option><option value="csv">CSV</option></select></label>
+      ${stores.length > 1 ? `<label class="field"><span>Store</span><select name="store_id"><option value="">All stores</option>
+        ${stores.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></label>` : ''}
+      <button class="btn primary">Add</button></form>`;
+  const f = el.querySelector('[data-new]');
+  const sync = () => {
+    el.querySelector('[data-weekday]').hidden = f.frequency.value !== 'weekly';
+    el.querySelector('[data-mday]').hidden = f.frequency.value !== 'monthly';
+  };
+  f.frequency.addEventListener('change', sync);
+  const body = (x) => ({ report: x.report, frequency: x.frequency, weekday: Number(x.weekday) || null, day_of_month: Number(x.day_of_month) || null,
+    hour: Number(x.hour), format: x.format, store_id: x.store_id || null });
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/report-schedules', { method: 'POST', body: body({ report: f.report.value, frequency: f.frequency.value, weekday: f.weekday.value,
+        day_of_month: f.day_of_month.value, hour: f.hour.value, format: f.format.value, store_id: f.store_id?.value }) });
+      toast('Scheduled', 'ok');
+      schedules(el).catch(errorToast);
+    } catch (err) { errorToast(err); }
+  });
+  el.querySelectorAll('[data-send]').forEach((b) => b.addEventListener('click', async () => {
+    b.disabled = true;
+    try { const r = await api(`/report-schedules/${b.dataset.send}/send`, { method: 'POST' }); toast(`Sent ${r.filename}`, 'ok'); }
+    catch (err) { errorToast(err); } finally { b.disabled = false; }
+  }));
+  el.querySelectorAll('[data-toggle]').forEach((b) => b.addEventListener('click', async () => {
+    const s = d.schedules.find((x) => x.id === b.dataset.toggle);
+    try { await api(`/report-schedules/${s.id}`, { method: 'PUT', body: { ...body(s), active: !s.active } }); schedules(el).catch(errorToast); }
+    catch (err) { errorToast(err); }
+  }));
+  el.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => {
+    if (!(await confirmDialog('Delete this scheduled email?', '', { danger: true, confirmText: 'Delete' }))) return;
+    try { await api(`/report-schedules/${b.dataset.del}`, { method: 'DELETE' }); schedules(el).catch(errorToast); } catch (err) { errorToast(err); }
+  }));
 }

@@ -29,6 +29,8 @@ import { renewSubscriptions, runDunning } from './billing.js';
 import { recordMetrics } from './metrics.js';
 import dataRequestRoutes, { dataRequestHousekeeping } from './routes/dataRequests.js';
 import accountRoutes, { purgeClosedAccounts } from './routes/account.js';
+import reportScheduleRoutes, { unsubscribe } from './routes/reportSchedules.js';
+import { runScheduledReports } from './scheduledReports.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
 import { tx } from './http.js';
@@ -55,6 +57,9 @@ export function createApp() {
   });
 
   app.post('/api/webhooks/momo', momoWebhook);
+  // US-805: the unsubscribe link in report emails works without signing in.
+  app.get('/api/report-unsubscribe/:token', unsubscribe);
+  app.post('/api/report-unsubscribe/:token', unsubscribe);
   // US-904: background heartbeat; accepted on a locked screen and not counted as activity.
   app.post('/api/registers/:id/heartbeat', authenticateBackground, requireTenant, heartbeat);
   // US-1001: the public REST API, by API key only, with each key's permissions
@@ -95,6 +100,7 @@ export function createApp() {
   app.use('/api/webhook-endpoints', requireFeature('webhooks'), webhookRoutes);
   app.use('/api/data-requests', dataRequestRoutes);
   app.use('/api/account', accountRoutes);
+  app.use('/api/report-schedules', requireFeature('scheduled_reports'), reportScheduleRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
   app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));
@@ -119,6 +125,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   setInterval(() => checkSilentRegisters().catch((err) => console.error('[registers] check failed', err)), 60_000).unref();
   // US-903: capture offline card payments once the gateway can be reached.
   setInterval(() => capturePending().catch((err) => console.error('[cards] capture failed', err)), 30_000).unref();
+  // US-805: scheduled report emails.
+  setInterval(() => runScheduledReports().catch((err) => console.error('[reports] schedule run failed', err)), 300_000).unref();
   // US-1002: send queued webhook events.
   setInterval(() => deliverDue().catch((err) => console.error('[webhooks] delivery failed', err)), 5_000).unref();
   // US-1104/1105/1106: renew subscriptions, end cancelled ones, retry failed
