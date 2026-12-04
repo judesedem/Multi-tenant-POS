@@ -75,6 +75,7 @@ Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yes
 | Plans with enforced limits, subscription checkout, invoices | US-1101, 1102 |
 | Plan upgrades and downgrades prorated by the days left in the period (upgrade charged now, downgrade left as account credit used by later invoices), preview before paying, downgrade blocked with a clear message when usage is over the new plan's limits, cancel at period end (and undo), hourly renewal job | US-1104 |
 | Dunning: a declined renewal makes the subscription past due (tills keep selling), retries on a schedule the platform team sets (default days 1, 3, 7 after the first failure), emails the business after each failure with the date it will be suspended, lets the owner pay the unpaid invoice from Settings, and suspends the business after the last failed retry; platform console lists failed payments with retry-now and recovered revenue | US-1105 |
+| SaaS metrics for the platform team (Metrics page): MRR and its trend, ARR, paying businesses and average revenue each, new and churned businesses, logo and revenue churn, trial conversion, cash collected; computed from subscription invoices into a daily table by the hourly job (recompute on demand), with a table view of the chart; reconciliation of paid invoices against the payment provider's own charge records, flagging anything on one side only | US-1106 |
 | Append-only audit log | US-1201 |
 | Platform console: tenants, MRR, suspend and reactivate | US-105, 1301 |
 

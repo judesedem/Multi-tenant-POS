@@ -5,6 +5,7 @@ import { adminPool } from '../db.js';
 import { requirePlatformAdmin } from '../auth.js';
 import { notFound, str, uuid } from '../http.js';
 import { parseSchedule, retrySchedule, runDunning } from '../billing.js';
+import { computeMetrics, metricsSummary, reconciliation } from '../metrics.js';
 
 const router = Router();
 router.use(requirePlatformAdmin);
@@ -79,6 +80,25 @@ router.post('/invoices/:id/retry', async (req, res) => {
   const r = await runDunning(new Date(), { invoiceId: id });
   if (!r.recovered && !r.retrying && !r.suspended) throw notFound('No failed invoice for an active business with that id');
   res.json(r);
+});
+
+// ---------------------------------------------------------------- SaaS metrics (US-1106)
+
+const span = (v, def) => Math.min(365, Math.max(7, Number.parseInt(v, 10) || def));
+
+router.get('/metrics', async (req, res) => {
+  res.json(await metricsSummary(span(req.query.days, 90)));
+});
+
+// Recomputes the last 180 days now (normally done by the hourly job).
+router.post('/metrics/refresh', async (_req, res) => {
+  const to = new Date().toISOString().slice(0, 10);
+  const from = new Date(Date.now() - 179 * 86_400_000).toISOString().slice(0, 10);
+  res.json({ days: await computeMetrics(from, to) });
+});
+
+router.get('/reconciliation', async (req, res) => {
+  res.json(await reconciliation(span(req.query.days, 30)));
 });
 
 router.post('/tenants/:id/suspend', (req, res) => setStatus(req, res, 'suspended'));

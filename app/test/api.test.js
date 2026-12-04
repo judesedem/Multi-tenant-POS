@@ -12,6 +12,7 @@ import { acquirer, capturePending } from '../src/acquirer.js';
 import { deliverDue, checkUrl } from '../src/webhooks.js';
 import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gateway } from '../src/billing.js';
 import bcrypt from 'bcryptjs';
+import { computeMetrics, reconciliation } from '../src/metrics.js';
 import http from 'node:http';
 
 const run = crypto.randomBytes(3).toString('hex');
@@ -75,6 +76,7 @@ before(async () => {
 });
 
 after(async () => {
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`]]);
   await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
@@ -1401,5 +1403,67 @@ test('dunning: failed renewal is retried on schedule, reminded, recovered or end
     await adminPool.query('UPDATE platform_settings SET dunning_retry_days = $1', [original]);
     await adminPool.query(`UPDATE tenants SET status = 'active', subscription_status = 'trialing', trial_ends_at = now() + interval '14 days',
                                               past_due_since = NULL WHERE id = $1`, [A.id]);
+  }
+});
+
+test('SaaS metrics: MRR, new, churn and trial conversion from invoices; reconciliation with the provider', async () => {
+  const api = (path, method = 'GET', body, token = A.token) => call(path, { token, method, body });
+  const today = (await adminPool.query('SELECT current_date::text AS d')).rows[0].d;
+  const row = async (day) => {
+    await computeMetrics(day, day);
+    return (await adminPool.query('SELECT * FROM saas_metrics_daily WHERE day = $1', [day])).rows[0];
+  };
+  await adminPool.query('DELETE FROM subscription_invoices WHERE tenant_id = $1', [A.id]);
+  await adminPool.query(`UPDATE tenants SET subscription_status = 'trialing', account_credit_cents = 0,
+                                trial_ends_at = date_trunc('day', now()) + interval '23 hours 59 minutes' WHERE id = $1`, [A.id]);
+  let periodEnd;
+  try {
+    assert.equal((await api('/platform/metrics')).status, 403, 'platform only');
+    const r0 = await row(today);
+    assert.equal((await api('/billing/subscribe', 'POST', { plan_code: 'growth' })).status, 200);
+    const r1 = await row(today);
+    assert.equal(r1.mrr_cents - r0.mrr_cents, 7900);
+    assert.equal(r1.paying_businesses - r0.paying_businesses, 1);
+    assert.equal(r1.new_subscriptions - r0.new_subscriptions, 1);
+    assert.equal(r1.collected_cents - r0.collected_cents, 7900);
+    assert.equal(r1.trials_converted - r0.trials_converted, 1, 'the trial ending today converted');
+    assert.equal(r1.trials_ended, r0.trials_ended);
+
+    // Our invoice and the provider's charge agree...
+    const inv = (await adminPool.query("SELECT * FROM subscription_invoices WHERE tenant_id = $1 AND kind = 'new'", [A.id])).rows[0];
+    let rec = await reconciliation(7);
+    assert.ok(!rec.unmatched.some((u) => u.reference === inv.reference));
+    // ...until the provider has a charge we never recorded.
+    const orphan = `MOCK-SUB-T${run.toUpperCase()}`;
+    await adminPool.query('INSERT INTO gateway_charges (reference, tenant_id, amount_cents) VALUES ($1, $2, 2900)', [orphan, A.id]);
+    rec = await reconciliation(7);
+    assert.equal(rec.reconciled, false);
+    assert.equal(rec.unmatched.find((u) => u.reference === orphan)?.kind, 'charge_without_invoice');
+    assert.ok(rec.days.find((d) => d.day === today).matches === false);
+
+    // Cancelled: the business churns on the day its paid period ends.
+    periodEnd = (await adminPool.query('SELECT period_end::text AS d FROM subscription_invoices WHERE id = $1', [inv.id])).rows[0].d;
+    const withA = await row(periodEnd);
+    await adminPool.query("UPDATE subscription_invoices SET status = 'uncollectible' WHERE id = $1", [inv.id]);
+    const withoutA = await row(periodEnd);
+    assert.equal(withA.churned - withoutA.churned, 1);
+    assert.equal(withA.churned_mrr_cents - withoutA.churned_mrr_cents, 7900);
+
+    // The dashboard API.
+    const adminEmail = `padmin-${run}@example.test`;
+    const admin = (await call('/auth/login', { method: 'POST', body: { email: adminEmail, password: 'admin-pass-1' } })).data.token;
+    await computeMetrics(today, today);
+    const m = (await call('/platform/metrics?days=30', { token: admin })).data;
+    assert.equal(m.summary.as_of, today);
+    assert.equal(m.summary.arr_cents, m.summary.mrr_cents * 12);
+    assert.ok(m.rows.length >= 1 && m.rows.length <= 30);
+    const r = (await call('/platform/reconciliation', { token: admin })).data;
+    assert.ok(r.unmatched.some((u) => u.reference === orphan));
+  } finally {
+    await adminPool.query('DELETE FROM saas_metrics_daily WHERE day > current_date');
+    await adminPool.query(`UPDATE tenants SET subscription_status = 'trialing', trial_ends_at = now() + interval '14 days' WHERE id = $1`, [A.id]);
+    await adminPool.query('DELETE FROM subscription_invoices WHERE tenant_id = $1', [A.id]);
+    await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id = $1', [A.id]);
+    await computeMetrics(today, today);
   }
 });

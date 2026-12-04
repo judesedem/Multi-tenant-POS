@@ -10,6 +10,7 @@ import { adminPool, withAdmin, closePools } from './db.js';
 import { migrate } from './migrate.js';
 import { provisionTenant } from './provision.js';
 import { encryptSecret } from './mfa.js';
+import { computeMetrics } from './metrics.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned } from '../public/shared/calc.js';
 
 export const DEMO_PASSWORD = 'password123';
@@ -177,7 +178,7 @@ const LOYALTY = {
 const PLATFORM_ADMIN = { name: 'Platform Admin', email: 'admin@tillcloud.test', password: 'admin12345' };
 
 async function reset() {
-  await adminPool.query(`TRUNCATE momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
+  await adminPool.query(`TRUNCATE gateway_charges, saas_metrics_daily, momo_webhook_events, momo_requests, table_order_items, kitchen_tickets, table_orders, dining_tables, product_modifier_groups, modifiers, modifier_groups, price_list_items, price_lists, loyalty_ledger, customer_consent_events, customers, sessions, mfa_recovery_codes, roles, purchase_order_lines, purchase_orders, suppliers, stock_movements, stock_levels, password_resets, email_verifications, audit_log, subscription_invoices, held_baskets, cash_movements, payments, sale_lines,
     sales, shifts, products, categories, tax_rates, registers, stores, memberships, tenants, users CASCADE`);
 }
 
@@ -820,6 +821,17 @@ export async function seed({ resetFirst = false } = {}) {
     console.log(`[seed] ${r.slug}: ${r.sales} sales, ${r.refunds} refunds, ${r.products} products, ` +
       `${r.registers} registers, ${r.staff} staff, ${r.stocked} stock levels, ${r.orders} purchase orders (${((Date.now() - started) / 1000).toFixed(1)}s)`);
   }
+
+  // US-1106: the payment provider's record of every subscription charge, plus
+  // one charge that has no paid invoice (the app failed after charging), which
+  // the reconciliation report flags. Then 180 days of daily metrics.
+  await adminPool.query(`INSERT INTO gateway_charges (reference, tenant_id, amount_cents, description, created_at)
+    SELECT reference, tenant_id, amount_cents, kind || ' ' || plan_code, paid_at FROM subscription_invoices
+     WHERE status = 'paid' AND amount_cents > 0`);
+  await adminPool.query(`INSERT INTO gateway_charges (reference, tenant_id, amount_cents, description, created_at)
+    SELECT 'MOCK-SUB-0RPHAN01', id, 7900, 'renewal growth', now() - interval '6 days' FROM tenants WHERE slug = 'ama-cafe'`);
+  const today = new Date().toISOString().slice(0, 10);
+  await computeMetrics(new Date(Date.now() - 179 * 86_400_000).toISOString().slice(0, 10), today);
 
   console.log(`
 Demo logins (password for every staff account: ${DEMO_PASSWORD})

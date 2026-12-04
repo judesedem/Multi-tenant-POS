@@ -26,6 +26,7 @@ const ROUTES = {
   staff: { load: () => import('./views/staff.js'), label: 'Staff', perm: 'staff.manage' },
   settings: { load: () => import('./views/settings.js'), label: 'Settings', perm: null },
   platform: { load: () => import('./views/platform.js'), label: 'Platform', platform: true },
+  metrics: { load: () => import('./views/metrics.js'), label: 'Metrics', platform: true },
   // My account: two-factor sign-in and sessions. Reached from the name in the top bar.
   account: { load: () => import('./views/account.js'), both: true },
 };

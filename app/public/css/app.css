@@ -192,6 +192,9 @@ tr.clickable:hover td { background: #f8fafb; }
 .chart .axis { stroke: var(--line); }
 .chart .grid { stroke: #eef1f4; }
 .chart text { fill: var(--muted); font-size: 11px; }
+.chart .line { fill: none; stroke: var(--brand); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .crosshair { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; pointer-events: none; }
+.chart .dot { fill: var(--brand); stroke: var(--surface); stroke-width: 2; pointer-events: none; }
 .tooltip {
   position: absolute; pointer-events: none; background: var(--ink); color: #fff; padding: .4rem .6rem;
   border-radius: 6px; font-size: .8rem; white-space: nowrap; transform: translate(-50%, -110%); z-index: 2;

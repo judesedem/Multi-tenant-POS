@@ -5,7 +5,7 @@
 //
 // Payments go through a simulated gateway (no card is charged in this build).
 import crypto from 'node:crypto';
-import { withAdmin } from './db.js';
+import { adminPool, withAdmin } from './db.js';
 import { HttpError, badRequest } from './http.js';
 import { config } from './config.js';
 import { sendMail } from './mailer.js';
@@ -66,13 +66,18 @@ export function overLimits(plan, used) {
   });
 }
 
-// Simulated payment provider. Tests can make it decline.
+// Simulated payment provider. Tests can make it decline. Its own ledger
+// (gateway_charges) is written outside our transactions, as a real
+// provider's would be, so reconciliation (US-1106) can compare the two.
 export const gateway = {
   decline: false,
-  async charge(amountCents) {
+  async charge(amountCents, { tenantId = null, description = '' } = {}) {
     if (amountCents <= 0) return { ok: true, reference: null };
     if (gateway.decline) return { ok: false, error: 'Card declined' };
-    return { ok: true, reference: `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}` };
+    const reference = `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    await adminPool.query('INSERT INTO gateway_charges (reference, tenant_id, amount_cents, description) VALUES ($1, $2, $3, $4)',
+      [reference, tenantId, amountCents, description]);
+    return { ok: true, reference };
   },
 };
 
@@ -121,7 +126,7 @@ export async function changePlan(client, code, now = new Date()) {
   const change = previewChange(tenant, plans, code, await usage(client), now);
   if (change.kind === 'same') throw badRequest(`You are already on ${change.plan.name}`);
   if (change.blocked.length) throw new HttpError(409, change.blocked.join(' '), { blocked: change.blocked });
-  const charge = await gateway.charge(change.amount_due_cents);
+  const charge = await gateway.charge(change.amount_due_cents, { tenantId: tenant.id, description: `${change.kind} ${code}` });
   if (!charge.ok) throw new HttpError(402, `Payment failed: ${charge.error}. Your plan has not changed.`);
   const inv = await invoice(client, { tenant, plan: change.plan, kind: change.kind === 'new' ? 'new' : 'proration', lines: change.lines,
     subtotal: change.subtotal_cents, credit: change.credit_applied_cents, start: now, end: change.period_end, charge });
@@ -157,7 +162,7 @@ export async function renewSubscriptions(now = new Date()) {
       const start = new Date(t.current_period_end) < new Date(now - 31 * DAY) ? now : new Date(t.current_period_end);
       const end = addMonth(start);
       const credit = Math.min(t.account_credit_cents, t.price_cents);
-      const charge = await gateway.charge(t.price_cents - credit);
+      const charge = await gateway.charge(t.price_cents - credit, { tenantId: t.id, description: `renewal ${t.plan_code}` });
       const retryAt = charge.ok ? null : new Date(now.getTime() + schedule[0] * DAY);
       const inv = await invoice(client, { tenant: t, plan: { code: t.plan_code }, kind: 'renewal', subtotal: t.price_cents,
         credit, start, end, charge, retryAt,
@@ -259,7 +264,7 @@ export async function runDunning(now = new Date(), { invoiceId = null } = {}) {
         ORDER BY i.next_retry_at FOR UPDATE OF i SKIP LOCKED`, [now, invoiceId])).rows;
     const counts = { recovered: 0, retrying: 0, suspended: 0 };
     for (const inv of due) {
-      const charge = await gateway.charge(inv.amount_cents);
+      const charge = await gateway.charge(inv.amount_cents, { tenantId: inv.tenant_id, description: `retry ${inv.id}` });
       if (charge.ok) {
         await recovered(client, inv, charge.reference);
         mails.push({ tenantId: inv.tenant_id, inv, recovered: true });
@@ -302,7 +307,7 @@ export const sendRecoveredMail = (inv) => remind({ tenantId: inv.tenant_id, inv,
 export async function payInvoice(client, id, actor) {
   const inv = (await client.query("SELECT * FROM subscription_invoices WHERE id = $1 FOR UPDATE", [id])).rows[0];
   if (!inv || inv.status !== 'failed') throw badRequest('There is no unpaid invoice with that id');
-  const charge = await gateway.charge(inv.amount_cents);
+  const charge = await gateway.charge(inv.amount_cents, { tenantId: inv.tenant_id, description: `paid by business ${inv.id}` });
   if (!charge.ok) {
     await client.query('UPDATE subscription_invoices SET last_error = $2 WHERE id = $1', [id, charge.error]);
     throw new HttpError(402, `Payment failed: ${charge.error}. Try another card.`);
