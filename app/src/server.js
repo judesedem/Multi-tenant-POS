@@ -39,6 +39,8 @@ import accountingRoutes from './routes/accounting.js';
 import { autoPost } from './accounting.js';
 import ecommerceRoutes, { orderWebhook } from './routes/ecommerce.js';
 import { syncAllShops } from './ecommerce.js';
+import domainRoutes, { branding } from './routes/domains.js';
+import { runDomainJobs } from './domains.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
 import { tx } from './http.js';
@@ -73,6 +75,8 @@ export function createApp() {
   app.post('/api/campaign-unsubscribe/:token', campaignUnsubscribe);
   // US-1004: online store order webhook (verified by signature).
   app.post('/api/ecommerce-webhooks/:domain/orders', orderWebhook);
+  // US-107: branding for the sign-in page on a custom domain.
+  app.get('/api/public/branding', branding);
   // US-904: background heartbeat; accepted on a locked screen and not counted as activity.
   app.post('/api/registers/:id/heartbeat', authenticateBackground, requireTenant, heartbeat);
   // US-1001: the public REST API, by API key only, with each key's permissions
@@ -107,6 +111,7 @@ export function createApp() {
   app.use('/api/campaigns', campaignRoutes);
   app.use('/api/accounting', accountingRoutes);
   app.use('/api/ecommerce', ecommerceRoutes);
+  app.use('/api/domains', requireFeature('custom_domains'), domainRoutes);
   app.use('/api/purchasing', purchasingRoutes);
   app.use('/api/customers', customerRoutes);
   app.use('/api/price-lists', priceListRoutes);
@@ -144,6 +149,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   // US-903: capture offline card payments once the gateway can be reached.
   setInterval(() => capturePending().catch((err) => console.error('[cards] capture failed', err)), 30_000).unref();
   // US-805: scheduled report emails.
+  setInterval(() => runDomainJobs().catch((err) => console.error('[domains] job failed', err)), 600_000).unref();
   setInterval(() => syncAllShops().catch((err) => console.error('[ecommerce] sync failed', err)), 300_000).unref();
   setInterval(() => autoPost().catch((err) => console.error('[accounting] auto-post failed', err)), 3_600_000).unref();
   setInterval(() => deliverCampaigns().catch((err) => console.error('[campaigns] delivery failed', err)), 15_000).unref();
