@@ -48,6 +48,7 @@ Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yes
 | Self-serve sign-up wizard (resumable) with email confirmation before first login, business profile, 14-day trial, password reset by email | US-101, 102, 104, 1103 |
 | Tenant isolation with PostgreSQL RLS, plus automated cross-tenant tests | US-103 |
 | Roles (owner, manager, cashier, accountant, read-only), staff invites, till PIN with lockout, manager PIN approvals | US-201, 202, 204, 205 |
+| Custom roles: owners build roles from the permission list with their own discount limit; changes apply immediately; managers cannot hand out permissions they lack; Kofi's and Ama's have an example "Supervisor" role | US-203 |
 | Two-factor sign-in with an authenticator app and one-time recovery codes; owners can require it for owners and managers | US-206 |
 | Server-side sessions: devices lock after the business's idle time (default 15 minutes) and unlock with a staff PIN; see and sign out your own devices; owners sign staff out of every device; a password reset signs out everywhere | US-207 |
 | Stores, registers, products, variants, categories, tax rates (inclusive or exclusive), CSV import with dry run | US-301, 302, 303, 304, 307 |

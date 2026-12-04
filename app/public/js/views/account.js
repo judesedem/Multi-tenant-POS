@@ -20,7 +20,7 @@ export async function render(root) {
   root.innerHTML = `
     <h1>My account</h1>
     ${state.me.mfa_setup_required ? `<div class="banner warn" style="margin-bottom:1rem;border-radius:var(--radius)">
-      <b>${esc(state.me.tenant.name)}</b> requires two-factor sign-in for owners and managers. Turn it on below to continue.</div>` : ''}
+      <b>${esc(state.me.tenant.name)}</b> requires two-factor sign-in for your role. Turn it on below to continue.</div>` : ''}
     <div class="grid-2">
       <div class="card stack" data-mfa></div>
       ${tenantScope && can('settings.manage') ? '<form class="card stack" data-rules></form>' : ''}
@@ -152,7 +152,7 @@ export async function render(root) {
     form.innerHTML = `
       <h2>Sign-in rules for ${esc(t.name)}</h2>
       <label class="checkbox"><input type="checkbox" name="require_mfa" ${t.require_mfa ? 'checked' : ''}>
-        Owners and managers must use two-factor sign-in</label>
+        Owners, managers and anyone else who can approve, manage staff, settings or billing must use two-factor sign-in</label>
       <p class="muted small">Anyone affected who has not set it up is asked to do so the next time they use TillCloud.
         Staff PINs at the till still work, so keep PINs private.</p>
       <label class="field"><span>Lock a device after this many minutes without use</span>

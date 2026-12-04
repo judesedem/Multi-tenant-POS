@@ -11,7 +11,7 @@ import { decryptSecret, encryptSecret, hashRecoveryCode, newRecoveryCodes, newSe
   base32 } from '../mfa.js';
 import { HttpError, badRequest, audit } from '../http.js';
 import { provisionTenant } from '../provision.js';
-import { permissionsFor } from '../permissions.js';
+import { SENSITIVE_BUILTIN_ROLES, SENSITIVE_PERMISSIONS } from '../permissions.js';
 
 const router = Router();
 const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 10);
@@ -66,8 +66,8 @@ router.post('/login', async (req, res) => {
   if (!user.email_verified_at) throw unverified();
 
   const { rows } = await adminPool.query(
-    `SELECT m.id AS member_id, m.tenant_id, m.user_id, m.role, t.slug, t.name, t.status
-       FROM memberships m JOIN tenants t ON t.id = m.tenant_id
+    `SELECT m.id AS member_id, m.tenant_id, m.user_id, coalesce(r.name, m.role) AS role, t.slug, t.name, t.status
+       FROM memberships m JOIN tenants t ON t.id = m.tenant_id LEFT JOIN roles r ON r.id = m.role_id
       WHERE m.user_id = $1 AND m.active ORDER BY t.name`,
     [user.id],
   );
@@ -359,7 +359,9 @@ router.post('/mfa/disable', async (req, res) => {
   await withAdmin(async (client) => {
     const enforced = (await client.query(
       `SELECT t.name FROM memberships m JOIN tenants t ON t.id = m.tenant_id
-        WHERE m.user_id = $1 AND m.active AND t.require_mfa AND m.role IN ('owner', 'manager') LIMIT 1`, [req.auth.userId])).rows[0];
+        WHERE m.user_id = $1 AND m.active AND t.require_mfa
+          AND (m.role = ANY($2::text[]) OR EXISTS (SELECT 1 FROM roles r WHERE r.id = m.role_id AND r.permissions && $3::text[]))
+        LIMIT 1`, [req.auth.userId, SENSITIVE_BUILTIN_ROLES, SENSITIVE_PERMISSIONS])).rows[0];
     if (enforced) throw new HttpError(409, `${enforced.name} requires two-factor sign-in for your role, so it cannot be turned off.`);
     const user = await confirmIdentity(client, req.auth.userId, req.body);
     await client.query(
@@ -407,9 +409,10 @@ router.get('/me', async (req, res) => {
   res.json({
     scope: 'tenant',
     user: { id: req.auth.userId, member_id: req.auth.memberId, name: req.auth.name, role: req.auth.role,
+      role_id: req.auth.roleId, role_name: req.auth.roleName, discount_limit_pct: req.auth.discountLimitPct,
       mfa_enabled: req.auth.mfaEnabled },
     mfa_setup_required: req.auth.mfaSetupRequired,
-    permissions: permissionsFor(req.auth.role),
+    permissions: req.auth.permissions,
     is_platform_admin: req.auth.isPlatformAdmin,
     subscription_ok: req.auth.subscriptionOk,
     ...data,

@@ -25,13 +25,34 @@ export const ROLES = {
   readonly: ['reports.view'],
 };
 
-// Largest discount (percent of a line) a role may give without approval (US-403).
+// Largest discount (percent of a line) a built-in role may give without
+// approval (US-403); custom roles carry their own limit.
 export const DISCOUNT_LIMIT_PCT = { owner: 100, manager: 100, cashier: 10, accountant: 0, readonly: 0 };
+
+export const BUILTIN_ROLES = Object.keys(ROLES);
 
 export function permissionsFor(role) {
   return ROLES[role] || [];
 }
 
-export function can(role, permission) {
-  return permissionsFor(role).includes(permission);
+/** Built-in roles that include a permission (for SQL: role = ANY($n)). */
+export function builtinRolesWith(permission) {
+  return BUILTIN_ROLES.filter((r) => ROLES[r].includes(permission));
 }
+
+/**
+ * SQL condition: membership `alias` has `permission`, through a built-in role
+ * or a custom role. `p` is the placeholder number for the permission and
+ * `p + 1` for the list of built-in roles; pass both from sqlHasPermissionParams.
+ */
+export function sqlHasPermission(alias, p) {
+  return `(${alias}.role = ANY($${p + 1}::text[]) OR EXISTS (
+    SELECT 1 FROM roles r WHERE r.id = ${alias}.role_id AND $${p}::text = ANY(r.permissions)))`;
+}
+export const sqlHasPermissionParams = (permission) => [permission, builtinRolesWith(permission)];
+
+// US-206: anyone who can manage people, settings or money, or approve
+// overrides, counts as a manager for "require two-factor sign-in".
+export const SENSITIVE_PERMISSIONS = ['staff.manage', 'settings.manage', 'billing.manage', 'approve'];
+export const needsMfa = (permissions) => permissions.some((p) => SENSITIVE_PERMISSIONS.includes(p));
+export const SENSITIVE_BUILTIN_ROLES = BUILTIN_ROLES.filter((r) => needsMfa(ROLES[r]));

@@ -408,6 +408,66 @@ test('sign-up: no session until the email is confirmed; the link works once', as
   assert.equal((await call('/auth/login', { method: 'POST', body: { email, password: 'password123' } })).status, 200);
 });
 
+// ---------------------------------------------------------------- US-203 custom roles
+
+test('custom roles: owner defines them, changes apply at once, no privilege escalation', async () => {
+  const owner = (await call('/auth/login', { method: 'POST', body: { email: C.email, password: 'password123' } })).data.token;
+  const api = (path, method = 'GET', body, token = owner) => call(path, { token, method, body });
+
+  const builtin = await api('/roles', 'POST', { name: 'Manager', permissions: ['pos.sell'] });
+  assert.equal(builtin.status, 400, 'built-in names are reserved');
+  assert.equal((await api('/roles', 'POST', { name: 'Odd', permissions: ['launch.rockets'] })).status, 400);
+  const role = await api('/roles', 'POST', { name: 'Stock clerk', description: 'Back room',
+    permissions: ['inventory.manage', 'products.manage'], discount_limit_pct: 0 });
+  assert.equal(role.status, 201, JSON.stringify(role.data));
+  assert.equal((await api('/roles', 'POST', { name: 'stock CLERK', permissions: ['pos.sell'] })).status, 409);
+
+  const added = await api('/staff', 'POST', { full_name: 'Kim Clerk', email: `clerk-c-${run}@example.test`, role_id: role.data.id, pin: '1357' });
+  assert.equal(added.status, 201, JSON.stringify(added.data));
+  const clerk = (await call('/auth/login', { method: 'POST', body: { email: `clerk-c-${run}@example.test`, password: added.data.temp_password } })).data.token;
+  const me = await api('/auth/me', 'GET', undefined, clerk);
+  assert.equal(me.data.user.role_name, 'Stock clerk');
+  assert.deepEqual(me.data.permissions, ['inventory.manage', 'products.manage']);
+  assert.equal((await api('/products', 'GET', undefined, clerk)).status, 200);
+  assert.equal((await api('/sales', 'GET', undefined, clerk)).status, 403);
+
+  // Editing the role changes what its holders can do on their next request.
+  const edited = await api(`/roles/${role.data.id}`, 'PUT', { name: 'Stock clerk', permissions: ['inventory.manage', 'sales.view'] });
+  assert.equal(edited.status, 200);
+  assert.equal((await api('/sales', 'GET', undefined, clerk)).status, 200);
+  assert.equal((await api('/products', 'POST', { name: 'X', sku: 'X-1', price: '1' }, clerk)).status, 403);
+
+  // A custom role that includes "approve" makes its holder a PIN approver.
+  const sup = await api('/roles', 'POST', { name: 'Supervisor', permissions: ['approve', 'pos.sell', 'sales.view'], discount_limit_pct: 30 });
+  const supStaff = await api('/staff', 'POST', { full_name: 'Sue Supervisor', email: `sup-c-${run}@example.test`, role_id: sup.data.id, pin: '8642' });
+  assert.equal(supStaff.status, 201);
+  const approvers = await withTenant((await api('/auth/me')).data.tenant.id, async (c) => (await c.query(
+    `SELECT m.id FROM memberships m WHERE m.pin_hash IS NOT NULL AND (m.role = ANY($2::text[]) OR EXISTS (
+       SELECT 1 FROM roles r WHERE r.id = m.role_id AND $1 = ANY(r.permissions)))`, ['approve', ['owner', 'manager']])).rows);
+  assert.ok(approvers.some((a) => a.id === supStaff.data.id));
+
+  // Only owners manage roles; a manager cannot hand out permissions they lack.
+  const mgrAdd = await api('/staff', 'POST', { full_name: 'Mo Manager', email: `mgr2-c-${run}@example.test`, role: 'manager' });
+  const mgr = (await call('/auth/login', { method: 'POST', body: { email: `mgr2-c-${run}@example.test`, password: mgrAdd.data.temp_password } })).data.token;
+  assert.equal((await api('/roles', 'POST', { name: 'Mine', permissions: ['pos.sell'] }, mgr)).status, 403);
+  const boss = await api('/roles', 'POST', { name: 'Back office', permissions: ['settings.manage', 'reports.view'] });
+  const escalate = await api('/staff', 'POST', { full_name: 'Pat', email: `pat-c-${run}@example.test`, role_id: boss.data.id }, mgr);
+  assert.equal(escalate.status, 403);
+  assert.match(escalate.data.error, /Change business settings/);
+  const clerkRow = (await api('/staff')).data.find((x) => x.email === `clerk-c-${run}@example.test`);
+  assert.equal((await api(`/staff/${clerkRow.id}`, 'PUT', { role_id: boss.data.id }, mgr)).status, 403);
+  assert.equal((await api(`/staff/${clerkRow.id}`, 'PUT', { role: 'cashier' }, mgr)).status, 200, 'managers can still assign roles within their own permissions');
+
+  // A role in use cannot be deleted.
+  assert.equal((await api(`/roles/${sup.data.id}`, 'DELETE')).status, 409);
+  assert.equal((await api(`/roles/${role.data.id}`, 'DELETE')).status, 204);
+
+  // Free the plan's user slots for the tests that follow.
+  for (const x of (await api('/staff')).data.filter((m) => /^(clerk|sup|mgr2)-c-/.test(m.email))) {
+    assert.equal((await api(`/staff/${x.id}`, 'PUT', { active: false })).status, 200);
+  }
+});
+
 // ---------------------------------------------------------------- US-207 sessions
 
 test('sessions: sign out, owner revokes a staff member, idle lock unlocks only with a PIN', async () => {

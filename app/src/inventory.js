@@ -3,6 +3,7 @@
 import { conflict } from './http.js';
 import { sendMail } from './mailer.js';
 import { config } from './config.js';
+import { sqlHasPermission, sqlHasPermissionParams } from './permissions.js';
 
 /**
  * Changes stock of one product in one store, inside the caller's tenant-bound
@@ -55,9 +56,9 @@ export async function sendLowStockAlert(recipients, storeName, items) {
   }
 }
 
-/** Owners and managers of the current tenant who should hear about low stock. */
+/** Everyone in the current tenant who manages stock (built-in or custom role). */
 export async function alertRecipients(client) {
   return (await client.query(
     `SELECT u.email, u.full_name FROM memberships m JOIN users u ON u.id = m.user_id
-      WHERE m.active AND m.role IN ('owner', 'manager')`)).rows;
+      WHERE m.active AND ${sqlHasPermission('m', 1)}`, sqlHasPermissionParams('inventory.manage'))).rows;
 }

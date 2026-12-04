@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { adminPool, withAdmin } from '../db.js';
 import { requirePermission, revokeSessions } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, notFound, str, tx, uuid, int } from '../http.js';
-import { ROLES } from '../permissions.js';
+import { DISCOUNT_LIMIT_PCT, PERMISSIONS, ROLES, permissionsFor } from '../permissions.js';
 
 const router = Router();
 
@@ -164,9 +164,10 @@ router.post('/categories', requirePermission('products.manage'), async (req, res
 
 router.get('/staff', requirePermission('staff.manage'), async (req, res) => {
   const rows = await tx(req, async (c) => (await c.query(
-    `SELECT m.id, m.role, m.active, (m.pin_hash IS NOT NULL) AS has_pin, m.created_at, u.full_name, u.email,
-            (u.totp_enabled_at IS NOT NULL) AS mfa_enabled
-       FROM memberships m JOIN users u ON u.id = m.user_id ORDER BY m.active DESC, u.full_name`)).rows);
+    `SELECT m.id, m.role, m.role_id, coalesce(r.name, m.role) AS role_name, m.active, (m.pin_hash IS NOT NULL) AS has_pin,
+            m.created_at, u.full_name, u.email, (u.totp_enabled_at IS NOT NULL) AS mfa_enabled
+       FROM memberships m JOIN users u ON u.id = m.user_id LEFT JOIN roles r ON r.id = m.role_id
+      ORDER BY m.active DESC, u.full_name`)).rows);
   // Sessions are kept away from the app role, so they are counted here.
   const counts = new Map((await adminPool.query(
     `SELECT member_id, count(*)::int AS n FROM sessions
@@ -179,9 +180,10 @@ router.get('/staff', requirePermission('staff.manage'), async (req, res) => {
 router.post('/staff/:id/revoke-sessions', requirePermission('staff.manage'), async (req, res) => {
   const id = uuid(req.params.id);
   const member = await tx(req, async (c) => {
-    const m = (await c.query('SELECT id, role FROM memberships WHERE id = $1', [id])).rows[0];
+    const m = (await c.query('SELECT id, role, role_id FROM memberships WHERE id = $1', [id])).rows[0];
     if (!m) throw notFound('Staff member not found');
     if (m.role === 'owner' && req.auth.role !== 'owner') throw new HttpError(403, 'Only an owner can sign out another owner');
+    checkWithinOwnPermissions(req, await currentPermissions(c, m), 'sign out someone who has');
     return m;
   });
   const r = await revokeSessions('member_id = $1 AND tenant_id = $2', [member.id, req.auth.tenantId], 'revoked by staff manager');
@@ -197,9 +199,38 @@ async function pinInUse(client, pin, exceptMemberId) {
   return false;
 }
 
-function checkRoleChange(req, role) {
-  if (!ROLES[role]) throw badRequest('Unknown role');
-  if (role === 'owner' && req.auth.role !== 'owner') throw new HttpError(403, 'Only an owner can grant the owner role');
+/**
+ * Works out the role being assigned: a built-in name in `role`, or a custom
+ * role's id in `role_id`. Nobody but an owner can hand out permissions they do
+ * not have themselves, so a manager cannot create a more powerful account.
+ */
+async function resolveRole(client, req, body, fallback = 'cashier') {
+  let target;
+  if (body?.role_id) {
+    const r = (await client.query('SELECT id, name, permissions FROM roles WHERE id = $1', [uuid(body.role_id, 'role_id')])).rows[0];
+    if (!r) throw badRequest('Unknown role');
+    target = { role: 'custom', role_id: r.id, name: r.name, permissions: r.permissions };
+  } else {
+    const role = String(body?.role || fallback);
+    if (!ROLES[role]) throw badRequest('Unknown role');
+    target = { role, role_id: null, name: role, permissions: permissionsFor(role) };
+  }
+  if (target.role === 'owner' && req.auth.role !== 'owner') throw new HttpError(403, 'Only an owner can grant the owner role');
+  checkWithinOwnPermissions(req, target.permissions, 'give someone');
+  return target;
+}
+
+function checkWithinOwnPermissions(req, permissions, verb) {
+  if (req.auth.role === 'owner') return;
+  const extra = permissions.filter((p) => !req.auth.permissions.includes(p));
+  if (extra.length) {
+    throw new HttpError(403, `You cannot ${verb} permissions you do not have yourself: ${extra.map((p) => PERMISSIONS[p] || p).join('; ')}`);
+  }
+}
+
+async function currentPermissions(client, m) {
+  if (m.role !== 'custom') return permissionsFor(m.role);
+  return (await client.query('SELECT permissions FROM roles WHERE id = $1', [m.role_id])).rows[0]?.permissions || [];
 }
 
 /**
@@ -211,10 +242,11 @@ router.post('/staff', requirePermission('staff.manage'), async (req, res) => {
   const email = str(req.body?.email, { field: 'Email', required: true }).toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw badRequest('A valid email is required');
   const fullName = str(req.body?.full_name, { field: 'Name', required: true });
-  const role = String(req.body?.role || 'cashier');
-  checkRoleChange(req, role);
   const pin = req.body?.pin ? String(req.body.pin) : null;
   if (pin && !/^\d{4,6}$/.test(pin)) throw badRequest('PIN must be 4 to 6 digits');
+
+  // Check the role before creating a login for someone.
+  await tx(req, (client) => resolveRole(client, req, req.body));
 
   // Users are global, so the user row is written with the privileged pool; the
   // membership is then written under the tenant's RLS context.
@@ -228,14 +260,15 @@ router.post('/staff', requirePermission('staff.manage'), async (req, res) => {
   });
 
   const member = await tx(req, async (client) => {
+    const target = await resolveRole(client, req, req.body);
     await enforceLimit(client, 'users');
     if (pin && await pinInUse(client, pin)) throw conflict('That PIN is already used by someone else');
     const row = (await client.query(
-      `INSERT INTO memberships (tenant_id, user_id, role, pin_hash) VALUES (current_tenant_id(), $1, $2, $3)
-       ON CONFLICT (tenant_id, user_id) DO NOTHING RETURNING id, role`,
-      [userId, role, pin ? await bcrypt.hash(pin, 10) : null])).rows[0];
+      `INSERT INTO memberships (tenant_id, user_id, role, role_id, pin_hash) VALUES (current_tenant_id(), $1, $2, $3, $4)
+       ON CONFLICT (tenant_id, user_id) DO NOTHING RETURNING id, role, role_id`,
+      [userId, target.role, target.role_id, pin ? await bcrypt.hash(pin, 10) : null])).rows[0];
     if (!row) throw conflict('That person is already on your staff');
-    await audit(client, req, 'staff.added', 'membership', row.id, { email, role });
+    await audit(client, req, 'staff.added', 'membership', row.id, { email, role: target.name });
     return row;
   });
   res.status(201).json({ ...member, email, temp_password: tempPassword });
@@ -248,11 +281,15 @@ router.put('/staff/:id', requirePermission('staff.manage'), async (req, res) => 
     const current = (await client.query('SELECT * FROM memberships WHERE id = $1', [id])).rows[0];
     if (!current) throw notFound('Staff member not found');
     if (current.role === 'owner' && req.auth.role !== 'owner') throw new HttpError(403, 'Only an owner can change another owner');
-    let { role, active, pin_hash: pinHash } = current;
-    if (req.body?.role !== undefined && req.body.role !== role) {
-      checkRoleChange(req, req.body.role);
-      role = req.body.role;
-      changes.role = role;
+    checkWithinOwnPermissions(req, await currentPermissions(client, current), 'change someone who has');
+    let { role, role_id: roleId, active, pin_hash: pinHash } = current;
+    const wantsChange = (req.body?.role_id && req.body.role_id !== roleId)
+      || (!req.body?.role_id && req.body?.role !== undefined && req.body.role !== role);
+    if (wantsChange) {
+      const target = await resolveRole(client, req, req.body);
+      role = target.role;
+      roleId = target.role_id;
+      changes.role = target.name;
     }
     if (req.body?.active !== undefined) {
       active = Boolean(req.body.active);
@@ -269,11 +306,97 @@ router.put('/staff/:id', requirePermission('staff.manage'), async (req, res) => 
       const owners = (await client.query("SELECT count(*)::int AS n FROM memberships WHERE role = 'owner' AND active")).rows[0].n;
       if (owners <= 1) throw conflict('A business must keep at least one active owner');
     }
-    await client.query('UPDATE memberships SET role=$1, active=$2, pin_hash=$3 WHERE id=$4', [role, active, pinHash, id]);
+    await client.query('UPDATE memberships SET role=$1, role_id=$2, active=$3, pin_hash=$4 WHERE id=$5',
+      [role, roleId, active, pinHash, id]);
     await audit(client, req, 'staff.updated', 'membership', id, changes);
-    return { id, role, active };
+    return { id, role, role_id: roleId, active };
   });
   res.json(out);
+});
+
+// ---------------------------------------------------------------- custom roles (US-203)
+
+const ownerOnly = (req) => {
+  if (req.auth.role !== 'owner') throw new HttpError(403, 'Only an owner can create or change roles');
+};
+
+function roleFields(b) {
+  const name = str(b?.name, { field: 'Role name', required: true, max: 40 });
+  if (ROLES[name.toLowerCase()] || name.toLowerCase() === 'custom') throw badRequest(`"${name}" is a built-in role name. Choose another name.`);
+  if (!Array.isArray(b?.permissions) || !b.permissions.length) throw badRequest('Choose at least one permission');
+  const unknown = b.permissions.filter((p) => !PERMISSIONS[p]);
+  if (unknown.length) throw badRequest(`Unknown permission: ${unknown.join(', ')}`);
+  return {
+    name,
+    description: str(b.description, { field: 'Description', max: 200 }),
+    permissions: [...new Set(b.permissions)].sort(),
+    discount_limit_pct: int(b.discount_limit_pct ?? 0, { field: 'Discount limit', min: 0, max: 100 }),
+  };
+}
+
+const duplicateRole = (err) => {
+  if (err.code === '23505') throw conflict('A role with that name already exists');
+  throw err;
+};
+
+router.get('/roles', requirePermission('staff.manage'), async (req, res) => {
+  const custom = await tx(req, async (c) => (await c.query(
+    `SELECT r.*, (SELECT count(*)::int FROM memberships m WHERE m.role_id = r.id AND m.active) AS members
+       FROM roles r ORDER BY lower(r.name)`)).rows);
+  res.json({
+    permissions: PERMISSIONS,
+    builtin: Object.entries(ROLES).map(([name, permissions]) => ({ name, permissions, discount_limit_pct: DISCOUNT_LIMIT_PCT[name] ?? 0 })),
+    custom,
+  });
+});
+
+router.post('/roles', requirePermission('staff.manage'), async (req, res) => {
+  ownerOnly(req);
+  const f = roleFields(req.body);
+  const row = await tx(req, async (c) => {
+    const r = (await c.query(
+      `INSERT INTO roles (tenant_id, name, description, permissions, discount_limit_pct)
+       VALUES (current_tenant_id(), $1, $2, $3, $4) RETURNING *`, Object.values(f)).catch(duplicateRole)).rows[0];
+    await audit(c, req, 'role.created', 'role', r.id, f);
+    return r;
+  });
+  res.status(201).json(row);
+});
+
+router.put('/roles/:id', requirePermission('staff.manage'), async (req, res) => {
+  ownerOnly(req);
+  const id = uuid(req.params.id);
+  const f = roleFields(req.body);
+  const row = await tx(req, async (c) => {
+    const before = (await c.query('SELECT * FROM roles WHERE id = $1', [id])).rows[0];
+    if (!before) throw notFound('Role not found');
+    const r = (await c.query(
+      `UPDATE roles SET name = $1, description = $2, permissions = $3, discount_limit_pct = $4, updated_at = now()
+        WHERE id = $5 RETURNING *`, [...Object.values(f), id]).catch(duplicateRole)).rows[0];
+    await audit(c, req, 'role.updated', 'role', id, {
+      name: before.name !== f.name ? { from: before.name, to: f.name } : undefined,
+      added: f.permissions.filter((p) => !before.permissions.includes(p)),
+      removed: before.permissions.filter((p) => !f.permissions.includes(p)),
+      discount_limit_pct: before.discount_limit_pct !== f.discount_limit_pct
+        ? { from: before.discount_limit_pct, to: f.discount_limit_pct } : undefined,
+    });
+    return r;
+  });
+  res.json(row);
+});
+
+router.delete('/roles/:id', requirePermission('staff.manage'), async (req, res) => {
+  ownerOnly(req);
+  const id = uuid(req.params.id);
+  await tx(req, async (c) => {
+    const r = (await c.query('SELECT name FROM roles WHERE id = $1', [id])).rows[0];
+    if (!r) throw notFound('Role not found');
+    const n = (await c.query('SELECT count(*)::int AS n FROM memberships WHERE role_id = $1', [id])).rows[0].n;
+    if (n) throw conflict(`${n} staff member${n === 1 ? ' has' : 's have'} this role. Give them another role first.`);
+    await c.query('DELETE FROM roles WHERE id = $1', [id]);
+    await audit(c, req, 'role.deleted', 'role', id, { name: r.name });
+  });
+  res.status(204).end();
 });
 
 // ---------------------------------------------------------------- billing (US-1101..1104, mock gateway)

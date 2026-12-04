@@ -128,7 +128,7 @@ function renderShell(root, active) {
           <div class="right">
             <span class="net ${state.online ? 'online' : 'offline'}" data-net></span>
             ${!platform && reg ? `<span class="badge" title="This device">${esc(reg.name)}</span>` : ''}
-            <a class="who" href="#/account" title="My account: two-factor sign-in and devices"><b>${esc(me.user.name)}</b><span>${platform ? 'platform admin' : esc(me.user.role)}</span></a>
+            <a class="who" href="#/account" title="My account: two-factor sign-in and devices"><b>${esc(me.user.name)}</b><span>${platform ? 'platform admin' : esc(me.user.role_name || me.user.role)}</span></a>
             ${!platform ? '<button class="btn sm" data-switch title="Switch user with a PIN">Switch user</button>' : ''}
             <button class="btn sm ghost" data-signout>Sign out</button>
           </div>

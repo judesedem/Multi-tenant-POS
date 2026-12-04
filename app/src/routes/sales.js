@@ -2,7 +2,6 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { requirePermission, resolveApproval } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, int, notFound, str, tx, uuid, date } from '../http.js';
-import { DISCOUNT_LIMIT_PCT, can } from '../permissions.js';
 import { computeBasket, settlePayments } from '../../public/shared/calc.js';
 import { moveStock, sendLowStockAlert, alertRecipients } from '../inventory.js';
 
@@ -93,7 +92,7 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
     // US-403 / US-205: discounts above the role's limit need a manager's PIN.
     let approvedBy = null;
-    if (basket.max_discount_pct > (DISCOUNT_LIMIT_PCT[req.auth.role] ?? 0) + 1e-9) {
+    if (basket.max_discount_pct > req.auth.discountLimitPct + 1e-9) {
       approvedBy = await resolveApproval(client, req, b.approval_pin, `give a ${basket.max_discount_pct.toFixed(0)}% discount`);
     }
 
@@ -246,7 +245,7 @@ router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
     if (!shift) throw conflict('Open a shift on this register before refunding');
 
     // Refunds always need someone with refund + approve rights (US-205).
-    const approvedBy = can(req.auth.role, 'sales.refund')
+    const approvedBy = req.auth.permissions.includes('sales.refund')
       ? req.auth.memberId
       : await resolveApproval(client, req, b.approval_pin, 'refund a sale');
 

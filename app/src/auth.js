@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken';
 import { config } from './config.js';
 import { adminPool } from './db.js';
 import { HttpError, forbidden } from './http.js';
-import { can, permissionsFor } from './permissions.js';
+import { DISCOUNT_LIMIT_PCT, PERMISSIONS, needsMfa, permissionsFor, sqlHasPermission, sqlHasPermissionParams } from './permissions.js';
 
 export function signToken(payload) {
   return jwt.sign(payload, config.jwtSecret, { expiresIn: `${config.sessionHours}h` });
@@ -90,11 +90,13 @@ async function authenticateWith(req, _res, next, allowLocked) {
   }
 
   const { rows } = await adminPool.query(
-    `SELECT m.id AS member_id, m.role, m.active, u.id AS user_id, u.full_name, u.is_platform_admin, u.totp_enabled_at,
-            t.id AS tenant_id, t.status, t.subscription_status, t.trial_ends_at, t.require_mfa
+    `SELECT m.id AS member_id, m.role, m.role_id, m.active, u.id AS user_id, u.full_name, u.is_platform_admin, u.totp_enabled_at,
+            t.id AS tenant_id, t.status, t.subscription_status, t.trial_ends_at, t.require_mfa,
+            r.name AS custom_role_name, r.permissions AS custom_permissions, r.discount_limit_pct AS custom_discount_limit
        FROM memberships m
        JOIN users u ON u.id = m.user_id
        JOIN tenants t ON t.id = m.tenant_id
+       LEFT JOIN roles r ON r.id = m.role_id
       WHERE m.id = $1 AND t.id = $2`,
     [session.member_id, session.tenant_id],
   );
@@ -104,7 +106,12 @@ async function authenticateWith(req, _res, next, allowLocked) {
 
   // US-206: owners and managers of a business that requires two-factor
   // sign-in must set it up before doing anything else.
-  const mfaSetupRequired = m.require_mfa && ['owner', 'manager'].includes(m.role) && !m.totp_enabled_at;
+  // US-203: a custom role's permissions are read on every request, so editing
+  // the role changes what its holders can do straight away.
+  const permissions = m.role === 'custom'
+    ? (m.custom_permissions || []).filter((p) => PERMISSIONS[p])
+    : permissionsFor(m.role);
+  const mfaSetupRequired = m.require_mfa && needsMfa(permissions) && !m.totp_enabled_at;
   if (mfaSetupRequired && !MFA_SETUP_PATHS.some((p) => req.originalUrl.startsWith(p))) {
     return next(new HttpError(403, 'Your business requires two-factor sign-in. Set it up to continue.', { mfa_setup_required: true }));
   }
@@ -119,10 +126,13 @@ async function authenticateWith(req, _res, next, allowLocked) {
     userId: m.user_id,
     name: m.full_name,
     role: m.role,
+    roleId: m.role_id,
+    roleName: m.role === 'custom' ? m.custom_role_name : m.role,
+    discountLimitPct: m.role === 'custom' ? m.custom_discount_limit : (DISCOUNT_LIMIT_PCT[m.role] ?? 0),
     isPlatformAdmin: m.is_platform_admin,
     mfaEnabled: Boolean(m.totp_enabled_at),
     mfaSetupRequired,
-    permissions: permissionsFor(m.role),
+    permissions,
     subscriptionOk: m.subscription_status === 'active' || (m.subscription_status === 'trialing' && new Date(m.trial_ends_at) > new Date()),
   };
   next();
@@ -135,7 +145,7 @@ export function requireTenant(req, _res, next) {
 
 export function requirePermission(permission) {
   return (req, _res, next) => {
-    if (req.auth?.scope !== 'tenant' || !can(req.auth.role, permission)) return next(forbidden());
+    if (req.auth?.scope !== 'tenant' || !req.auth.permissions.includes(permission)) return next(forbidden());
     next();
   };
 }
@@ -151,10 +161,12 @@ export function requirePlatformAdmin(req, _res, next) {
  * enters their PIN at the till. Returns the approving membership id.
  */
 export async function resolveApproval(client, req, pin, what) {
-  if (can(req.auth.role, 'approve')) return req.auth.memberId;
+  if (req.auth.permissions.includes('approve')) return req.auth.memberId;
   if (!pin) throw new HttpError(403, `Manager approval required to ${what}`, { approval_required: true });
+  // Anyone whose role (built-in or custom) includes "approve" can approve.
   const { rows } = await client.query(
-    "SELECT id, role, pin_hash FROM memberships WHERE active AND pin_hash IS NOT NULL AND role IN ('owner', 'manager')",
+    `SELECT m.id, m.pin_hash FROM memberships m WHERE m.active AND m.pin_hash IS NOT NULL AND ${sqlHasPermission('m', 1)}`,
+    sqlHasPermissionParams('approve'),
   );
   for (const row of rows) {
     if (await bcrypt.compare(String(pin), row.pin_hash)) return row.id;
