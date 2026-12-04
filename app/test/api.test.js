@@ -14,6 +14,8 @@ import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gatew
 import bcrypt from 'bcryptjs';
 import { computeMetrics, reconciliation } from '../src/metrics.js';
 import { dataRequestHousekeeping } from '../src/routes/dataRequests.js';
+import { purgeClosedAccounts } from '../src/routes/account.js';
+import zlib from 'node:zlib';
 import http from 'node:http';
 
 const run = crypto.randomBytes(3).toString('hex');
@@ -77,8 +79,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -1667,4 +1669,88 @@ test('feature flags: override beats plan beats default, enforced on the server, 
     await adminPool.query('DELETE FROM feature_flag_overrides WHERE tenant_id = $1', [A.id]);
     await call(`/platform/flags/scheduled_reports`, { token: admin, method: 'PUT', body: {} }); // clears this server's cache
   }
+});
+
+// Reads the files out of a .zip (enough for the archives we make).
+function unzipped(buf) {
+  const files = {};
+  let at = 0;
+  while (buf.readUInt32LE(at) === 0x04034b50) {
+    const size = buf.readUInt32LE(at + 18);
+    const nameLen = buf.readUInt16LE(at + 26);
+    const extra = buf.readUInt16LE(at + 28);
+    const name = buf.toString('utf8', at + 30, at + 30 + nameLen);
+    const start = at + 30 + nameLen + extra;
+    files[name.split('/').pop()] = zlib.inflateRawSync(buf.subarray(start, start + size)).toString('utf8');
+    at = start + size;
+  }
+  return files;
+}
+
+test('account: full export as JSON and CSV, closure with a 30-day recovery window, then deletion', async () => {
+  const D = { slug: `test-d-${run}`, email: `owner-d-${run}@example.test` };
+  await signup(D);
+  const api = (path, method = 'GET', body, token = D.token) => call(path, { token, method, body });
+  assert.equal((await api('/staff', 'POST', { email: `cashier-d-${run}@example.test`, full_name: 'Dee Cashier', role: 'cashier', pin: '5555' })).status, 201);
+  const cashier = (await pinSwitch(D, '5555')).data.token;
+  await api('/customers', 'POST', { name: '=HYPERLINK("http://x")', phone: '+233 20 000 1111', force: true });
+  await api('/inventory/adjustments', 'POST', { store_id: D.store, product_id: D.product, qty: -1, reason: 'damaged' });
+  await api('/api-keys', 'POST', { name: 'Export test', permissions: ['sales.view'] });
+
+  // Export: owners only, everything except secrets.
+  assert.equal((await call('/account/export', { token: cashier })).status, 403);
+  const res = await fetch(`${base}/api/account/export?format=json`, { headers: { Authorization: `Bearer ${D.token}` } });
+  assert.match(res.headers.get('content-disposition'), new RegExp(`${D.slug}-.*\\.json`));
+  const raw = await res.text();
+  const all = JSON.parse(raw);
+  assert.equal(all.business[0].slug, D.slug);
+  assert.equal(all.products.length, 1);
+  assert.ok(all.memberships.some((m) => m.email === D.email));
+  assert.equal(all.api_keys.length, 1);
+  assert.ok(!/pin_hash|password_hash|key_hash|secret_enc/.test(raw), 'no secrets');
+  const zipRes = await fetch(`${base}/api/account/export?format=csv`, { headers: { Authorization: `Bearer ${D.token}` } });
+  assert.equal(zipRes.headers.get('content-type'), 'application/zip');
+  const files = unzipped(Buffer.from(await zipRes.arrayBuffer()));
+  assert.ok(files['sales.csv'] !== undefined && files['README.txt']);
+  assert.match(files['customers.csv'], /"'=HYPERLINK\(""http:\/\/x""\)"/, 'formulas are defused');
+  assert.match(files['stock_movements.csv'], /,-1,/, 'negative numbers stay numbers');
+
+  // Closing needs the password and the business ID.
+  assert.equal((await api('/account/close', 'POST', { confirm_slug: D.slug, password: 'wrong' })).status, 401);
+  assert.equal((await api('/account/close', 'POST', { confirm_slug: 'nope', password: 'password123' })).status, 400);
+  assert.equal((await api('/account/close', 'POST', { confirm_slug: D.slug, password: 'password123' }, cashier)).status, 403);
+  const mails = outbox.length;
+  const closed = await api('/account/close', 'POST', { confirm_slug: D.slug, password: 'password123', reason: 'Testing' });
+  assert.equal(closed.status, 200, JSON.stringify(closed.data));
+  const days = (new Date(closed.data.deletion_due_at) - Date.now()) / 86_400_000;
+  assert.ok(days > 29.9 && days <= 30);
+  assert.ok(outbox.slice(mails).some((m) => m.to === D.email && /has been closed/.test(m.subject)));
+  assert.equal((await call('/products', { token: cashier })).status, 401, 'staff are signed out');
+  assert.equal((await api('/products')).status, 403, 'the business is closed');
+  assert.equal((await api('/auth/me')).data.tenant.closed_at != null, true);
+  assert.equal((await api('/account/export')).status, 200, 'owners can still take their data');
+  assert.equal((await call('/auth/login', { method: 'POST', body: { email: D.email, password: 'password123' } })).status, 200);
+  const staffAgain = (await pinSwitch(D, '5555')).data.token;
+  if (staffAgain) assert.equal((await call('/auth/me', { token: staffAgain })).status, 403);
+
+  // Reopened within the window, everything works again.
+  assert.equal((await api('/account/reopen', 'POST')).status, 200);
+  assert.equal((await api('/products')).status, 200);
+  assert.equal((await api('/account/reopen', 'POST')).status, 409);
+
+  // Closed again and left: a reminder a week before, then permanent deletion.
+  D.token = (await call('/auth/login', { method: 'POST', body: { email: D.email, password: 'password123' } })).data.token;
+  assert.equal((await api('/account/close', 'POST', { confirm_slug: D.slug, password: 'password123' })).status, 200);
+  await adminPool.query("UPDATE tenants SET deletion_due_at = now() + interval '3 days' WHERE slug = $1", [D.slug]);
+  const before = outbox.length;
+  await purgeClosedAccounts();
+  assert.ok(outbox.slice(before).some((m) => m.to === D.email && /permanently deleted on/.test(m.subject)));
+  await adminPool.query("UPDATE tenants SET deletion_due_at = now() - interval '1 minute' WHERE slug = $1", [D.slug]);
+  const r = await purgeClosedAccounts();
+  assert.ok(r.deleted >= 1);
+  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM tenants WHERE slug = $1', [D.slug])).rows[0].n, 0);
+  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM deleted_accounts WHERE slug = $1', [D.slug])).rows[0].n, 1);
+  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM users WHERE email = ANY($1)', [[D.email, `cashier-d-${run}@example.test`]])).rows[0].n, 0,
+    'their logins are deleted too');
+  await adminPool.query('DELETE FROM deleted_accounts WHERE slug = $1', [D.slug]);
 });

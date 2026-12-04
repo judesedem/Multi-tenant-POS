@@ -1,5 +1,5 @@
 // Business profile, stores & registers, billing, audit log, this device.
-import { api, queuedSales, failedSales } from '../api.js';
+import { api, download, queuedSales, failedSales } from '../api.js';
 import { loadMe } from '../app.js';
 import { state, can, currentRegister, tenantKey, storeName } from '../state.js';
 import { esc, money, fmtDate, fmtDateTime, modal, toast, errorToast, formValues, statusBadge, confirmDialog } from '../ui.js';
@@ -14,6 +14,9 @@ export async function render(root) {
     if (state.me.features?.webhooks !== false) sections.push(['webhooks', 'Webhooks']);
   }
   if (can('billing.manage')) sections.push(['billing', 'Plan & billing']);
+  if (state.me.user.role === 'owner' && !state.me.impersonation) sections.push(['data', 'Your data & account']);
+  // US-106: a closed business only has this tab.
+  if (t.closed_at) sections.splice(0, sections.length, ['data', 'Your data & account']);
   if (can('audit.view')) sections.push(['audit', 'Audit log']);
   sections.push(['device', 'This device']);
 
@@ -21,7 +24,7 @@ export async function render(root) {
     <div class="chips" style="margin-bottom:1rem">${sections.map(([k, l], i) => `<button class="chip ${i ? '' : 'active'}" data-tab="${k}">${l}</button>`).join('')}</div>
     <div data-body></div>`;
   const body = root.querySelector('[data-body]');
-  const tabs = { profile, stores, loyalty, apikeys, webhooks, billing, audit, device };
+  const tabs = { profile, stores, loyalty, apikeys, webhooks, billing, audit, device, data };
 
   async function show(name) {
     root.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
@@ -406,6 +409,60 @@ export async function render(root) {
     el.querySelector('[data-resume]')?.addEventListener('click', async () => {
       try { await api('/billing/resume', { method: 'POST' }); toast('Your subscription will continue', 'ok'); billing(el); } catch (err) { errorToast(err); }
     });
+  }
+
+  // ---------------------------------------------------------------- your data & closing (US-106)
+  async function data(el) {
+    const closed = Boolean(t.closed_at);
+    el.innerHTML = `<div class="stack" style="max-width:760px">
+      ${closed ? `<div class="banner danger" style="border-radius:var(--radius)"><b>This business is closed.</b> Staff cannot sign in and nothing is charged.
+        It will be permanently deleted on <b>${esc(fmtDate(t.deletion_due_at))}</b>. Download your data before then, or reopen it.
+        <div style="margin-top:.5rem"><button class="btn primary" data-reopen>Reopen ${esc(t.name)}</button></div></div>` : ''}
+      <div class="card stack">
+        <h2>Download all your data</h2>
+        <p class="small">Everything in ${esc(t.name)}: products, stock, customers, sales, payments, staff, settings and the activity log.
+          Passwords, PINs and secret keys are left out. You can do this as often as you like.</p>
+        <div class="row"><button class="btn" data-export="json">Download as JSON</button>
+          <button class="btn" data-export="csv">Download as CSV files (zip)</button></div>
+      </div>
+      ${closed ? '' : `<div class="card stack" style="border-color:var(--danger)">
+        <h2>Close this business</h2>
+        <p class="small">Staff are signed out and can no longer sign in, the subscription is cancelled, and nothing more is charged.
+          For 30 days owners can still sign in to download the data or reopen the business. After that, the business and all its data
+          are permanently deleted and cannot be recovered.</p>
+        <button class="btn danger" data-close-account>Close business…</button></div>`}</div>`;
+    el.querySelectorAll('[data-export]').forEach((b) => b.addEventListener('click', async () => {
+      b.disabled = true;
+      const fmt = b.dataset.export;
+      try {
+        await download(`/account/export?format=${fmt}`, `${t.slug}-${new Date().toISOString().slice(0, 10)}${fmt === 'csv' ? '-csv.zip' : '.json'}`);
+      } catch (err) { errorToast(err); } finally { b.disabled = false; }
+    }));
+    el.querySelector('[data-reopen]')?.addEventListener('click', async () => {
+      try { await api('/account/reopen', { method: 'POST' }); toast(`${t.name} is open again`, 'ok'); location.hash = '#/settings'; location.reload(); }
+      catch (err) { errorToast(err); }
+    });
+    el.querySelector('[data-close-account]')?.addEventListener('click', () => modal({
+      title: `Close ${t.name}?`,
+      body: `<form class="stack" data-f>
+        <p>This signs everyone out and starts a 30-day countdown to permanent deletion. Download your data first if you need it.</p>
+        <label class="field"><span>Why are you leaving? (optional)</span><textarea name="reason" rows="2" maxlength="500"></textarea></label>
+        <label class="field"><span>Type the business ID <b>${esc(t.slug)}</b> to confirm</span><input name="slug" autocomplete="off" required></label>
+        <label class="field"><span>Your password</span><input name="password" type="password" autocomplete="current-password" required></label>
+        <p class="error-text" data-err></p></form>`,
+      foot: '<button class="btn" data-close>Keep my business</button><button class="btn danger" data-ok>Close business</button>',
+      onOpen: (m, close) => m.querySelector('[data-ok]').addEventListener('click', async () => {
+        const f = m.querySelector('[data-f]');
+        if (!f.reportValidity()) return;
+        try {
+          await api('/account/close', { method: 'POST', body: { confirm_slug: f.slug.value, password: f.password.value, reason: f.reason.value } });
+          close();
+          toast('Business closed', 'ok');
+          location.hash = '#/settings';
+          location.reload();
+        } catch (err) { m.querySelector('[data-err]').textContent = err.message; }
+      }),
+    }));
   }
 
   // ---------------------------------------------------------------- audit (US-1201)

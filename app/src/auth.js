@@ -100,7 +100,7 @@ async function authenticateWith(req, res, next, allowLocked, background = false)
 
   const { rows } = await adminPool.query(
     `SELECT m.id AS member_id, m.role, m.role_id, m.active, u.id AS user_id, u.full_name, u.is_platform_admin, u.totp_enabled_at,
-            t.id AS tenant_id, t.status, t.subscription_status, t.trial_ends_at, t.require_mfa,
+            t.id AS tenant_id, t.status, t.subscription_status, t.trial_ends_at, t.require_mfa, t.closed_at,
             r.name AS custom_role_name, r.permissions AS custom_permissions, r.discount_limit_pct AS custom_discount_limit
        FROM memberships m
        JOIN users u ON u.id = m.user_id
@@ -112,6 +112,14 @@ async function authenticateWith(req, res, next, allowLocked, background = false)
   const m = rows[0];
   if (!m || !m.active) return next(new HttpError(401, 'Your account is no longer active in this business'));
   if (m.status === 'suspended') return next(new HttpError(403, 'This business account is suspended. Please contact support.'));
+  // US-106: a closed business: owners may only export their data or reopen it.
+  if (m.closed_at) {
+    if (m.role !== 'owner') return next(new HttpError(403, 'This business has been closed.', { account_closed: true }));
+    const path = req.originalUrl.split('?')[0];
+    if (!['/api/account/', '/api/auth/'].some((p) => path.startsWith(p))) {
+      return next(new HttpError(403, 'This business is closed. Reopen it in Settings to use it again.', { account_closed: true }));
+    }
+  }
 
   // US-206: owners and managers of a business that requires two-factor
   // sign-in must set it up before doing anything else.

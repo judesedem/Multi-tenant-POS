@@ -259,7 +259,7 @@ export async function runDunning(now = new Date(), { invoiceId = null } = {}) {
   const out = await withAdmin(async (client) => {
     const due = (await client.query(
       `SELECT i.*, t.past_due_since FROM subscription_invoices i JOIN tenants t ON t.id = i.tenant_id
-        WHERE i.status = 'failed' AND t.status = 'active'
+        WHERE i.status = 'failed' AND t.status = 'active' AND t.closed_at IS NULL
           AND ($2::uuid IS NULL AND i.next_retry_at <= $1 OR i.id = $2)
         ORDER BY i.next_retry_at FOR UPDATE OF i SKIP LOCKED`, [now, invoiceId])).rows;
     const counts = { recovered: 0, retrying: 0, suspended: 0 };

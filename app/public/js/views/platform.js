@@ -24,7 +24,8 @@ export async function render(root) {
         <td class="num">${t.stores} / ${t.registers} / ${t.users}</td>
         <td class="num">${t.sales_30d}</td>
         <td class="small">${t.last_sale_at ? esc(fmtDateTime(t.last_sale_at)) : '<span class="muted">never</span>'}</td>
-        <td>${t.status === 'active' ? statusBadge('active', 'ok') : statusBadge('suspended', 'danger')}</td>
+        <td>${t.closed_at ? `${statusBadge('closed', 'danger')}<div class="muted small">deleted ${esc(fmtDate(t.deletion_due_at))}</div>`
+          : t.status === 'active' ? statusBadge('active', 'ok') : statusBadge('suspended', 'danger')}</td>
         <td class="nowrap">${t.status === 'active'
           ? `<button class="btn sm" data-impersonate="${t.id}" data-name="${esc(t.name)}">Sign in as…</button>
              <button class="btn sm danger" data-suspend="${t.id}" data-name="${esc(t.name)}">Suspend</button>`
