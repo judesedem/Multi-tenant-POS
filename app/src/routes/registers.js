@@ -3,7 +3,7 @@
 import { Router } from 'express';
 import { requirePermission } from '../auth.js';
 import { withAdmin } from '../db.js';
-import { audit, int, notFound, str, tx, uuid } from '../http.js';
+import { audit, badRequest, int, notFound, str, tx, uuid } from '../http.js';
 import { sendMail } from '../mailer.js';
 import { config } from '../config.js';
 import { sqlHasPermission, sqlHasPermissionParams } from '../permissions.js';
@@ -31,12 +31,34 @@ export async function heartbeat(req, res) {
   res.status(204).end();
 }
 
+// US-1005: the hardware helper's report from a till: helper version and connected devices.
+const KINDS = ['printer', 'drawer', 'display', 'scanner'];
+router.post('/:id/hardware', requirePermission('pos.sell'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const b = req.body || {};
+  if (b.devices !== undefined && !Array.isArray(b.devices)) throw badRequest('devices must be a list');
+  const devices = (b.devices || []).slice(0, 20).map((d) => ({
+    id: String(d?.id || '').slice(0, 120),
+    kind: KINDS.includes(d?.kind) ? d.kind : 'printer',
+    name: String(d?.name || '').slice(0, 120),
+    model: String(d?.model || '').slice(0, 160),
+    connection: String(d?.connection || '').slice(0, 40),
+    supported: Boolean(d?.supported),
+  }));
+  const report = { helper_version: b.helper_version ? String(b.helper_version).slice(0, 20) : null, devices };
+  await tx(req, async (c) => {
+    const r = (await c.query('UPDATE registers SET hardware = $2, hardware_reported_at = now() WHERE id = $1 AND active RETURNING id', [id, report])).rows[0];
+    if (!r) throw notFound('Register not found');
+  });
+  res.json(report);
+});
+
 // The register status page: every till, when it last reported, open shift, offline sales waiting.
 router.get('/status', requirePermission('reports.view'), async (req, res) => {
   res.json(await tx(req, async (c) => {
     const { register_silence_minutes: minutes } = (await c.query('SELECT register_silence_minutes FROM tenants')).rows[0];
     const rows = (await c.query(
-      `SELECT r.id, r.name, st.name AS store_name, r.last_seen_at, r.queued_sales, r.app_version, r.silence_alerted_at,
+      `SELECT r.id, r.name, st.name AS store_name, r.last_seen_at, r.queued_sales, r.app_version, r.silence_alerted_at, r.hardware, r.hardware_reported_at,
               extract(epoch FROM now() - r.last_seen_at)::int AS silent_seconds, u.full_name AS last_seen_by_name,
               sh.id AS shift_id, sh.opened_at AS shift_opened_at, ou.full_name AS shift_opened_by
          FROM registers r JOIN stores st ON st.id = r.store_id

@@ -1,5 +1,6 @@
 import express from 'express';
 import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { adminPool, closePools } from './db.js';
@@ -45,6 +46,7 @@ import helpRoutes from './routes/help.js';
 import headOfficeRoutes from './routes/headOffice.js';
 import storeCatalogRoutes from './routes/storeCatalog.js';
 import { listRegions, defaultRegion, runBackups } from './regions.js';
+import { SUPPORTED_HARDWARE, HELPER_VERSION, HELPER_PORT } from '../public/shared/hardware.js';
 import { lifecycle, readiness, trackInFlight, drain } from './lifecycle.js';
 import { requestMetrics, captureError, flushMetrics, pruneObservability } from './observability.js';
 import { installLogRedaction, refuseCardNumbers } from './pci.js';
@@ -88,7 +90,7 @@ export function createApp() {
     res.set('X-Frame-Options', 'DENY');
     res.set('Referrer-Policy', 'same-origin');
     res.set('Content-Security-Policy',
-      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'");
+      "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' http://127.0.0.1:9101");
     next();
   });
 
@@ -116,6 +118,16 @@ export function createApp() {
   // US-107: branding for the sign-in page on a custom domain.
   app.get('/api/public/branding', branding);
   // US-1404: the data regions a new business can choose from.
+  // US-1005: supported hardware, and the local hardware helper to download.
+  app.get('/api/public/hardware', (_req, res) => res.json({ supported: SUPPORTED_HARDWARE, helper: { version: HELPER_VERSION, port: HELPER_PORT, download: '/api/public/hardware/tillcloud-helper.mjs' } }));
+  // The download carries the supported list and this deployment's address, so it works as is.
+  app.get('/api/public/hardware/tillcloud-helper.mjs', async (_req, res) => {
+    const src = (await fs.promises.readFile(path.join(publicDir, '..', 'helper', 'tillcloud-helper.mjs'), 'utf8'))
+      .replace(/\/\*SUPPORTED_HARDWARE\*\/\[\]/, () => JSON.stringify(SUPPORTED_HARDWARE))
+      .replace(/\/\*APP_ORIGIN\*\/'[^']*'/, () => JSON.stringify(new URL(config.appUrl).origin));
+    res.set('Content-Disposition', 'attachment; filename="tillcloud-helper.mjs"');
+    res.type('text/javascript').send(src);
+  });
   app.get('/api/public/regions', async (_req, res) => res.json({ regions: await listRegions(), default: defaultRegion() }));
   // US-904: background heartbeat; accepted on a locked screen and not counted as activity.
   app.post('/api/registers/:id/heartbeat', authenticateBackground, requireTenant, heartbeat);
