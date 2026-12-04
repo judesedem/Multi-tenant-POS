@@ -89,6 +89,8 @@ async function route() {
   if (state.me?.scope === 'platform' && !def.platform && !def.anyone && !def.both) return go('platform');
   // US-206: the business requires two-factor sign-in and this person has not set it up.
   if (state.me?.mfa_setup_required && name !== 'account' && !def.public) return go('account');
+  // US-106: a closed business only has Settings (to export or reopen) and My account.
+  if (state.me?.tenant?.closed_at && !['settings', 'account'].includes(name) && !def.public) return go('settings');
   if (def.perm && !can(def.perm)) return go(defaultRoute());
 
   currentView?.destroy?.();
@@ -124,7 +126,10 @@ function renderShell(root, active) {
   const trial = !platform && me.tenant.subscription_status === 'trialing'
     ? Math.ceil((new Date(me.tenant.trial_ends_at) - Date.now()) / 86_400_000) : null;
   let banner = '';
-  if (!platform && me.impersonation) {
+  if (!platform && me.tenant.closed_at) {
+    banner = `<div class="banner danger">This business is closed and will be permanently deleted on
+      ${esc(new Date(me.tenant.deletion_due_at).toLocaleDateString())}. <a href="#/settings">Download your data or reopen it</a>.</div>`;
+  } else if (!platform && me.impersonation) {
     banner = `<div class="banner danger" data-support>Support session: you are signed in as <b>${esc(me.user.name.replace(/^.* as /, ''))}</b>
       until ${esc(new Date(me.impersonation.expires_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}. Everything you do is recorded.
       <button class="btn sm" data-end-support>End support session</button></div>`;

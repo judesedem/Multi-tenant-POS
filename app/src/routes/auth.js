@@ -68,7 +68,8 @@ router.post('/login', async (req, res) => {
   if (!user.email_verified_at) throw unverified();
 
   const { rows } = await adminPool.query(
-    `SELECT m.id AS member_id, m.tenant_id, m.user_id, coalesce(r.name, m.role) AS role, t.slug, t.name, t.status
+    `SELECT m.id AS member_id, m.tenant_id, m.user_id, coalesce(r.name, m.role) AS role, m.role AS base_role, t.slug, t.name, t.status,
+            t.closed_at
        FROM memberships m JOIN tenants t ON t.id = m.tenant_id LEFT JOIN roles r ON r.id = m.role_id
       WHERE m.user_id = $1 AND m.active ORDER BY t.name`,
     [user.id],
@@ -78,10 +79,12 @@ router.post('/login', async (req, res) => {
     const m = rows.find((r) => r.slug === slug);
     if (!m) throw new HttpError(401, 'You are not a member of that business');
     if (m.status === 'suspended') throw new HttpError(403, 'This business account is suspended. Please contact support.');
+    if (m.closed_at && m.base_role !== 'owner') throw new HttpError(403, 'This business has been closed.');
     return res.json(await finishSignIn(req, user, m));
   }
   if (rows.length === 1 && !user.is_platform_admin) {
     if (rows[0].status === 'suspended') throw new HttpError(403, 'This business account is suspended. Please contact support.');
+    if (rows[0].closed_at && rows[0].base_role !== 'owner') throw new HttpError(403, 'This business has been closed.');
     return res.json(await finishSignIn(req, user, rows[0]));
   }
   if (rows.length === 0 && user.is_platform_admin) {
@@ -405,7 +408,8 @@ router.get('/me', async (req, res) => {
     const tenant = (await client.query(
       `SELECT t.id, t.slug, t.name, t.business_type, t.currency, t.timezone, t.address, t.phone, t.receipt_header,
               t.receipt_footer, t.allow_negative_stock, t.require_mfa, t.idle_lock_minutes, t.loyalty_enabled, t.loyalty_points_per_unit,
-              t.loyalty_point_value_cents, t.loyalty_min_redeem_points, t.loyalty_max_redeem_pct, t.offline_card_limit_cents, t.status, t.plan_code, t.subscription_status, t.trial_ends_at, p.name AS plan_name
+              t.loyalty_point_value_cents, t.loyalty_min_redeem_points, t.loyalty_max_redeem_pct, t.offline_card_limit_cents, t.status, t.plan_code, t.subscription_status, t.trial_ends_at, p.name AS plan_name,
+              t.closed_at, t.deletion_due_at
          FROM tenants t JOIN plans p ON p.code = t.plan_code`,
     )).rows[0];
     // has_tables (US-409): the store uses table service, so the till shows Tables and Kitchen.
