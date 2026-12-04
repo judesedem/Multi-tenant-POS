@@ -30,6 +30,7 @@ import { withinLimit } from '../src/routes/storeCatalog.js';
 import jwt from 'jsonwebtoken';
 import { roleFor } from '../src/sso.js';
 import { backupStore, backupTenant, runBackups } from '../src/regions.js';
+import { luhn, findPans, maskPans } from '../src/pci.js';
 import { gateway as cardGateway, signWebhook as signCardWebhook, verifyWebhook as verifyCardWebhook, refundOrphans } from '../src/cardGateway.js';
 
 const run = crypto.randomBytes(3).toString('hex');
@@ -3045,3 +3046,82 @@ test('card payments: terminal paired to a register, gateway-approved intents onl
   const off = await sell([{ method: 'card', amount_cents: 1100, offline_card: true }]);
   assert.equal(off.status, 402, 'online sale without the terminal is refused');
 });
+
+// ---------------------------------------------------------------- US-1204 PCI scope
+
+test('card number detection: Luhn and scheme prefixes, masking keeps first six and last four', () => {
+  assert.equal(luhn('4242424242424242'), true);
+  assert.equal(luhn('4242424242424241'), false);
+  assert.deepEqual(findPans('pay 4111 1111 1111 1111 now').map((p) => p.digits), ['4111111111111111']);
+  assert.equal(findPans('5555-5555-5555-4444').length, 1);
+  assert.equal(findPans('amex 378282246310005').length, 1);
+  assert.equal(findPans('+233 24 412 3456').length, 0, 'phone numbers');
+  assert.equal(findPans('order 1234567890123').length, 0, 'no card prefix');
+  assert.equal(findPans('4242424242424241').length, 0, 'bad check digit');
+  assert.equal(findPans('41234567-4123-4123-8123-412345678901').length, 0, 'ids are not card numbers');
+  assert.equal(findPans('4111-1111-1111-1111').length, 1);
+  assert.equal(findPans('3782 822463 10005').length, 1, 'Amex grouping');
+  assert.equal(maskPans('card 4111111111111111 x'), 'card 411111******1111 x');
+});
+
+test('card numbers: refused everywhere, never stored, masked in logs; SAQ A tracked', async () => {
+  const api = (path, method = 'GET', body) => call(path, { token: A.token, method, body });
+  const PAN = '4111111111111111';
+  const refused = async (path, body, method = 'POST') => {
+    const r = await api(path, method, body);
+    assert.equal(r.status, 400, `${path} ${JSON.stringify(r.data)}`);
+    assert.equal(r.data.card_number_refused, true);
+  };
+  await refused('/customers', { name: `Pat ${PAN}`, phone: '0244 555 123' });
+  await refused('/customers', { name: 'Pat', phone: '0244 555 124', notes: 'card 4111-1111-1111-1111' });
+  await refused('/sales', { register_id: A.register, idempotency_key: crypto.randomUUID(), lines: [{ product_id: A.product, qty: 1 }],
+    payments: [{ method: 'card', amount_cents: 1100, reference: PAN }] });
+  await refused('/sales', { register_id: A.register, idempotency_key: crypto.randomUUID(), note: `paid with ${PAN}`, lines: [], payments: [] });
+  await refused('/products', { name: 'Gift card', sku: 'GC-1', price: '1', description: PAN });
+  await refused(`/customers?search=${PAN}`, undefined, 'GET');
+  const csv = await api('/products/import', 'POST', { csv: `name,sku,price,barcode\nCard ${PAN},X-1,1,\n`, dry_run: true });
+  assert.equal(csv.status, 400);
+  // Long numbers that are not card numbers still work: phones and barcodes.
+  const ean = '4222222222222'; // a 13-digit barcode that also passes the Luhn check
+  assert.equal(findPans(ean).length, 1);
+  const p = await api('/products', 'POST', { name: 'Pencil', sku: `PEN-${run}`, price: '1', barcode: ean });
+  assert.equal(p.status, 201, JSON.stringify(p.data));
+  assert.equal((await api(`/products?q=${ean}`)).status, 200);
+
+  // Nothing that looks like that card number anywhere in the database.
+  const cols = (await adminPool.query(
+    `SELECT table_name, column_name FROM information_schema.columns
+      WHERE table_schema = 'public' AND data_type IN ('text', 'jsonb', 'character varying')`)).rows;
+  for (const c of cols) {
+    const n = (await adminPool.query(`SELECT count(*)::int AS n FROM "${c.table_name}" WHERE "${c.column_name}"::text LIKE $1`, [`%${PAN}%`])).rows[0].n;
+    assert.equal(n, 0, `${c.table_name}.${c.column_name}`);
+  }
+
+  // Logs are masked.
+  const out = [];
+  const write = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, ...rest) => { out.push(String(chunk)); return true; };
+  try {
+    console.error(`gateway said ${PAN} was declined`);
+    console.error(new Error(`failed for 5555 5555 5555 4444`));
+  } finally {
+    process.stderr.write = write;
+  }
+  assert.ok(out.join('').includes('411111******1111'));
+  assert.ok(!out.join('').includes(PAN));
+  assert.ok(!out.join('').includes('5555 5555 5555 4444'));
+
+  // The annual SAQ A is tracked by the platform team.
+  const admin = (await call('/auth/login', { method: 'POST', body: { email: `padmin-${run}@example.test`, password: 'admin-pass-1' } })).data.token;
+  assert.ok(admin);
+  const before = (await call('/platform/compliance', { token: admin })).data.find((x) => x.kind === 'pci_saq_a');
+  assert.equal(typeof before.overdue, 'boolean');
+  assert.equal((await call('/platform/compliance', { token: admin, method: 'POST', body: { kind: 'pci_saq_a', completed_at: '2999-01-01' } })).status, 400);
+  const rec = await call('/platform/compliance', { token: admin, method: 'POST', body: { kind: 'pci_saq_a', notes: 'Gateway AOC current' } });
+  assert.equal(rec.status, 201);
+  const after = (await call('/platform/compliance', { token: admin })).data.find((x) => x.kind === 'pci_saq_a');
+  assert.equal(after.overdue, false);
+  assert.equal((await call('/platform/compliance', { token: A.token })).status, 403);
+  await adminPool.query('DELETE FROM compliance_attestations WHERE id = $1', [rec.data.id]);
+});
+

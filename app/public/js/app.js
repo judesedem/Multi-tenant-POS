@@ -38,6 +38,7 @@ const ROUTES = {
   metrics: { load: () => import('./views/metrics.js'), label: 'Metrics', platform: true },
   'help-admin': { load: () => import('./views/helpAdmin.js'), label: 'Help centre', platform: true },
   flags: { load: () => import('./views/flags.js'), label: 'Flags', platform: true },
+  compliance: { load: () => import('./views/compliance.js'), label: 'Compliance', platform: true },
   // My account: two-factor sign-in and sessions. Reached from the name in the top bar.
   account: { load: () => import('./views/account.js'), both: true },
 };

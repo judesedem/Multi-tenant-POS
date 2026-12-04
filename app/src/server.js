@@ -45,6 +45,7 @@ import helpRoutes from './routes/help.js';
 import headOfficeRoutes from './routes/headOffice.js';
 import storeCatalogRoutes from './routes/storeCatalog.js';
 import { listRegions, defaultRegion, runBackups } from './regions.js';
+import { installLogRedaction, refuseCardNumbers } from './pci.js';
 import cardPaymentRoutes, { cardWebhook } from './routes/cardPayments.js';
 import { gateway as cardGateway, refundOrphans } from './cardGateway.js';
 import ssoRoutes, { publicRouter as ssoPublicRoutes } from './routes/sso.js';
@@ -55,10 +56,13 @@ import { tx } from './http.js';
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 
 export function createApp() {
+  installLogRedaction();
   const app = express();
   app.disable('x-powered-by');
   // rawBody lets webhooks check the sender's signature over the exact bytes sent.
   app.use(express.json({ limit: '5mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
+  // US-1204: card numbers never get in.
+  app.use('/api', refuseCardNumbers);
   app.use((req, res, next) => {
     res.set('X-Content-Type-Options', 'nosniff');
     res.set('X-Frame-Options', 'DENY');
