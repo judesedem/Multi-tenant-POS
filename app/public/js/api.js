@@ -1,10 +1,13 @@
-import { state, setToken, tenantKey, restorePlatformToken } from './state.js';
+import { state, setToken, restorePlatformToken } from './state.js';
+import { outboxFor, putOutbox, deleteOutbox, reloadOutbox, failedFor, putFailed, clearFailed } from './localStore.js';
+import { newEntry, classify, afterRetry, due, nextDueIn } from '../shared/outbox.js';
 
 export class ApiError extends Error {
-  constructor(status, data) {
+  constructor(status, data, retryAfter = false) {
     super(data?.error || `Request failed (${status})`);
     this.status = status;
     this.data = data || {};
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -71,7 +74,7 @@ export async function api(path, { method = 'GET', body, raw = false, idempotency
     }
   }
   if (res.status === 403 && data.mfa_setup_required) window.dispatchEvent(new CustomEvent('pos:mfa-setup'));
-  if (!res.ok) throw new ApiError(res.status, data);
+  if (!res.ok) throw new ApiError(res.status, data, Boolean(res.headers.get('Retry-After')));
   return data;
 }
 
@@ -93,7 +96,8 @@ function setOnline(value) {
   if (state.online === value) return;
   state.online = value;
   window.dispatchEvent(new CustomEvent('pos:network', { detail: value }));
-  if (value) flushQueue();
+  // Back online: send at once rather than waiting out the backoff.
+  if (value) flushQueue({ now: true });
 }
 window.addEventListener('online', () => { ping(); });
 window.addEventListener('offline', () => setOnline(false));
@@ -108,55 +112,87 @@ export async function ping() {
   return state.online;
 }
 
-// ---------------------------------------------------------------- offline sales queue (US-901, US-902)
+// ---------------------------------------------------------------- offline sales outbox (US-901, US-902, TE-06)
+//
+// Sales rung up offline wait in the local store's outbox (IndexedDB) until the
+// server has them. Each carries its idempotency key, so a retry after a lost
+// response can never make a duplicate. Retries back off exponentially (2 s up
+// to 5 min, with jitter) and only one tab sends at a time.
 
 export function queuedSales() {
-  try { return JSON.parse(localStorage.getItem(tenantKey('queue')) || '[]'); } catch { return []; }
-}
-function saveQueue(q) {
-  localStorage.setItem(tenantKey('queue'), JSON.stringify(q));
-  window.dispatchEvent(new CustomEvent('pos:queue', { detail: q.length }));
+  return state.me?.tenant ? outboxFor(state.me.tenant.id).map((e) => e.payload) : [];
 }
 export function failedSales() {
-  try { return JSON.parse(localStorage.getItem(tenantKey('failed')) || '[]'); } catch { return []; }
+  return state.me?.tenant ? failedFor(state.me.tenant.id) : [];
+}
+export async function discardFailedSales() {
+  if (state.me?.tenant) await clearFailed(state.me.tenant.id);
 }
 
-export function enqueueSale(payload) {
-  const q = queuedSales();
-  q.push({ ...payload, offline: true });
-  saveQueue(q);
+/** Keeps a sale on this device until it syncs. Resolves once it is safely stored. */
+export async function enqueueSale(payload) {
+  await putOutbox(newEntry(payload, state.me.tenant.id));
+  window.dispatchEvent(new CustomEvent('pos:queue', { detail: queuedSales().length }));
+  scheduleFlush();
 }
 
 let flushing = false;
-/**
- * Sends queued offline sales oldest first. Each sale carries an idempotency
- * key, so a retry after a dropped response can never create a duplicate.
- */
-export async function flushQueue() {
+let timer = null;
+
+/** Sends what is due now, then sleeps until the next queued sale falls due. */
+function scheduleFlush() {
+  clearTimeout(timer);
+  timer = null;
+  const tenantId = state.me?.tenant?.id;
+  const wait = tenantId ? nextDueIn(outboxFor(tenantId)) : null;
+  if (wait === null) return;
+  // A failed attempt backs the entry off, so this does not spin while offline.
+  timer = setTimeout(() => flushQueue(), Math.max(wait, 1000));
+}
+
+/** Runs fn holding the device-wide sync lock, so two tabs never send the same outbox at once. */
+function withSyncLock(fn) {
+  if (navigator.locks?.request) return navigator.locks.request('tillcloud-sync', { ifAvailable: true }, (lock) => (lock ? fn() : null));
+  return fn();
+}
+
+/** Sends queued offline sales that are due (all of them with now), oldest first. */
+export async function flushQueue({ now = false } = {}) {
   if (flushing || !state.token || !state.me?.tenant) return;
   flushing = true;
+  const tenantId = state.me.tenant.id;
   let sent = 0;
   try {
-    let q = queuedSales();
-    while (q.length) {
-      try {
-        await api('/sales', { method: 'POST', body: q[0], idempotencyKey: q[0].idempotency_key });
-        sent++;
-      } catch (err) {
-        // Not a verdict on the sale (offline, rate limited, signed out or locked, server trouble): keep it and try later.
-        if (err.network || err.status === 429 || err.status === 401 || err.status >= 500) break;
-        // Rejected by the server (e.g. product deleted): park it for a manager.
-        const failed = failedSales();
-        failed.push({ sale: q[0], error: err.message, at: new Date().toISOString() });
-        localStorage.setItem(tenantKey('failed'), JSON.stringify(failed));
+    await withSyncLock(async () => {
+      await reloadOutbox();
+      for (const entry of due(outboxFor(tenantId), now ? Infinity : Date.now())) {
+        let verdict;
+        let error = null;
+        try {
+          await api('/sales', { method: 'POST', body: entry.payload, idempotencyKey: entry.key });
+          verdict = 'synced';
+        } catch (err) {
+          error = err.message;
+          verdict = classify({ network: err.network, status: err.status, retryAfter: err.retryAfter });
+        }
+        if (verdict === 'synced') {
+          await deleteOutbox(entry.key);
+          sent++;
+        } else if (verdict === 'park') {
+          // Refused by the server (e.g. no open shift): park it for a manager so the rest can sync.
+          await putFailed({ key: entry.key, tenant_id: tenantId, sale: entry.payload, error, at: new Date().toISOString() });
+          await deleteOutbox(entry.key);
+        } else {
+          // Not a verdict on the sale: keep it, in order, and back off.
+          await putOutbox(afterRetry(entry, error));
+          break;
+        }
       }
-      q = queuedSales().slice(1);
-      saveQueue(q);
-    }
+    });
   } finally {
     flushing = false;
+    window.dispatchEvent(new CustomEvent('pos:queue', { detail: queuedSales().length }));
+    scheduleFlush();
   }
   if (sent) window.dispatchEvent(new CustomEvent('pos:synced', { detail: sent }));
 }
-
-setInterval(() => { if (queuedSales().length) ping().then((ok) => ok && flushQueue()); }, 20_000);

@@ -117,6 +117,10 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       if (!o.available && !b.offline) throw badRequest(`${p.name} is not on the menu in this store`);
     }
 
+    // TE-06: a sale rung up offline keeps the price the till charged. If the
+    // price changed before the sale synced, the customer has already paid the
+    // old one; the difference is recorded for the manager to see.
+    const offlinePriceKept = [];
     const lines = b.lines.map((l) => {
       const p = products.get(l.product_id);
       if (!p) throw badRequest('A product in the basket no longer exists');
@@ -125,13 +129,22 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       // US-305: options chosen (oat milk, extra shot…), checked against the product's rules.
       const mods = applyModifiers(p, Array.isArray(l.modifier_ids) ? l.modifier_ids.map(String) : []);
       if (mods.error) throw badRequest(mods.error);
+      const current = Math.max(0, price.cents + mods.extra_cents);
+      let unit = current;
+      if (b.offline && l.unit_price_cents !== undefined && l.unit_price_cents !== null) {
+        const tillPrice = int(l.unit_price_cents, { field: 'Offline price', min: 0, max: 1_000_000_000 });
+        if (tillPrice !== current) {
+          offlinePriceKept.push({ product_id: p.id, sku: p.sku, till_price_cents: tillPrice, current_price_cents: current, qty });
+          unit = tillPrice;
+        }
+      }
       return {
         product_id: p.id,
         name: p.variant_name ? `${p.name} (${p.variant_name})` : p.name,
         sku: p.sku,
         category_name: p.category_name || '',
         qty,
-        unit_price_cents: Math.max(0, price.cents + mods.extra_cents),
+        unit_price_cents: unit,
         modifiers: mods.chosen.map(({ group, name, price_cents }) => ({ group, name, price_cents })),
         price_list_name: price.listId ? lists.get(price.listId) || '' : '',
         unit_cost_cents: p.cost_cents,
@@ -286,6 +299,9 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
     if (approvedBy && approvedBy !== req.auth.memberId) {
       await audit(client, req, 'sale.discount_approved', 'sale', sale.id, { approved_by: approvedBy, pct: basket.max_discount_pct });
+    }
+    if (offlinePriceKept.length) {
+      await audit(client, req, 'sale.offline_price_kept', 'sale', sale.id, { sold_at: soldAt.toISOString(), lines: offlinePriceKept });
     }
     if (b.customer_email) {
       // Stand-in for the email provider (US-407).

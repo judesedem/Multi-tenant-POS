@@ -1,5 +1,6 @@
 // Business profile, stores & registers, billing, audit log, this device.
-import { api, download, queuedSales, failedSales } from '../api.js';
+import { api, download, queuedSales, failedSales, discardFailedSales } from '../api.js';
+import { storeBackend } from '../localStore.js';
 import { loadMe } from '../app.js';
 import { state, can, currentRegister, tenantKey, storeName } from '../state.js';
 import { accountingTab } from './accounting.js';
@@ -498,6 +499,7 @@ export async function render(root) {
     el.innerHTML = `<div class="card stack" style="max-width:640px">
       <p><b>Register:</b> ${reg ? `${esc(reg.name)} (${esc(storeName(reg.store_id))})` : 'not chosen'}</p>
       <p><b>Connection:</b> ${state.online ? 'online' : 'offline'} · <b>Sales waiting to sync:</b> ${q.length} · <b>Rejected offline sales:</b> ${failed.length}</p>
+      <p class="small muted">Offline data is kept in ${storeBackend() === 'indexeddb' ? 'this browser\'s database (IndexedDB)' : storeBackend() === 'localstorage' ? 'browser local storage (IndexedDB is unavailable here)' : 'memory only: it is lost if the page is closed'}.</p>
       <p><b>Your businesses:</b> ${state.me.memberships.map((m) => `${esc(m.name)} <span class="muted small">(${esc(m.slug)})</span>`).join(', ')}</p>
       <div class="row">
         <button class="btn" data-reg>Change register</button>
@@ -509,7 +511,7 @@ export async function render(root) {
     });
     el.querySelector('[data-clear-failed]')?.addEventListener('click', async () => {
       if (!(await confirmDialog('Discard rejected sales?', 'They will be removed from this device.', { danger: true, confirmText: 'Discard' }))) return;
-      localStorage.removeItem(tenantKey('failed'));
+      await discardFailedSales();
       device(el);
     });
   }

@@ -2,6 +2,7 @@ import { api, flushQueue, queuedSales, ping } from './api.js';
 import { state, setToken, can, currentRegister, restorePlatformToken } from './state.js';
 import { esc, pinPad, toast, errorToast } from './ui.js';
 import { openHelp } from './help.js';
+import { openStore, getSnapshot, setSnapshot, deleteSnapshot } from './localStore.js';
 
 const ROUTES = {
   login: { load: () => import('./views/login.js'), public: true },
@@ -57,8 +58,21 @@ function defaultRoute() {
   return 'settings';
 }
 
+// TE-06: the signed-in session is kept on the device, so a till reloaded
+// while offline opens straight onto the sales screen. The snapshot belongs to
+// one session token and is deleted at sign-out.
+const sessionTag = (token) => (token ? token.slice(-24) : null);
+
 export async function loadMe() {
-  state.me = await api('/auth/me');
+  try {
+    state.me = await api('/auth/me');
+  } catch (err) {
+    const snap = err.network ? getSnapshot('me') : null;
+    if (!snap || snap.session !== sessionTag(state.token)) throw err;
+    state.me = snap.me;
+    return state.me;
+  }
+  if (state.me?.scope === 'tenant') setSnapshot('me', { session: sessionTag(state.token), me: state.me }).catch(() => {});
   return state.me;
 }
 
@@ -74,6 +88,7 @@ export function signOut() {
   if (state.token) api('/auth/logout', { method: 'POST' }).catch(() => {});
   setToken(null);
   state.me = null;
+  deleteSnapshot('me').catch(() => {});
   go('login');
 }
 
@@ -203,6 +218,7 @@ async function switchUser() {
     setToken(token);
     await loadMe();
     toast(`Signed in as ${state.me.user.name}`, 'ok');
+    flushQueue({ now: true });
     route();
   } catch (err) {
     errorToast(err);
@@ -226,6 +242,7 @@ async function lock() {
         setToken(token);
         await loadMe();
         toast(`Unlocked by ${state.me.user.name}`, 'ok');
+        flushQueue({ now: true });
         route();
         return;
       } catch (err) {
@@ -280,5 +297,13 @@ window.addEventListener('pos:signed-out', () => { state.me = null; go('login'); 
 window.addEventListener('pos:network', updateNet);
 window.addEventListener('pos:queue', updateNet);
 window.addEventListener('pos:synced', (e) => toast(`${e.detail} offline sale${e.detail === 1 ? '' : 's'} synced`, 'ok'));
-ping();
-route();
+// TE-06: the app shell is kept for offline use by a service worker (secure
+// contexts only: HTTPS, or localhost in development).
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+// The local store is loaded before anything reads queued sales or snapshots.
+openStore().finally(() => {
+  ping();
+  route();
+});
