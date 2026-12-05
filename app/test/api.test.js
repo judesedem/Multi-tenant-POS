@@ -121,6 +121,26 @@ test('RLS: a tenant-bound transaction only sees its own rows', async () => {
   assert.ok(rows.every((r) => r.tenant_id === A.id));
 });
 
+// TE-01 (docs/adr/0001-tenant-isolation.md): no table holding tenant data is
+// open to the application role without row-level security.
+test('RLS guard: every table with tenant_id is under RLS or closed to the app role', async () => {
+  const open = (await adminPool.query(
+    `SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'public'
+      WHERE c.relkind = 'r'
+        AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped)
+        AND (has_table_privilege('pos_app', c.oid, 'SELECT') OR has_table_privilege('pos_app', c.oid, 'INSERT')
+             OR has_table_privilege('pos_app', c.oid, 'UPDATE') OR has_table_privilege('pos_app', c.oid, 'DELETE'))
+        AND (NOT c.relrowsecurity OR NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid))
+      ORDER BY 1`)).rows.map((r) => r.relname);
+  assert.deepEqual(open, [], `tables with tenant data the app role can use without RLS: ${open.join(', ')}`);
+  // Without a tenant bound, the application role sees no tenant rows at all.
+  const c = await appPool.connect();
+  try {
+    assert.equal((await c.query('SELECT count(*)::int AS n FROM sales')).rows[0].n, 0);
+    assert.equal((await c.query('SELECT count(*)::int AS n FROM tenants')).rows[0].n, 0);
+  } finally { c.release(); }
+});
+
 test('RLS: writing a row for another tenant is rejected', async () => {
   await assert.rejects(
     withTenant(A.id, (c) => c.query(
