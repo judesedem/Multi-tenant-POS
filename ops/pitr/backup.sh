@@ -43,8 +43,9 @@ prune() {
   done
   oldest=$(ls "$BASE" | grep -v partial | sort | head -1)
   [ -n "$oldest" ] || return 0
-  marker=$(grep -l "LABEL: pitr-$oldest" "$WAL"/*.backup 2>/dev/null | head -1 || true)
-  [ -n "$marker" ] && pg_archivecleanup "$WAL" "$(basename "$marker")"
+  marker=""
+  for f in "$WAL"/*.backup.gz; do [ -f "$f" ] && gunzip -c "$f" | grep -q "LABEL: pitr-$oldest" && marker=$f && break; done
+  [ -n "$marker" ] && pg_archivecleanup -x .gz "$WAL" "$(basename "$marker" .gz)"
   return 0
 }
 
