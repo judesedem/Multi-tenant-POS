@@ -4,6 +4,7 @@ import { Router } from 'express';
 import { adminPool } from '../db.js';
 import { requirePlatformAdmin } from '../auth.js';
 import { tenantHealth, tenantDetail } from '../observability.js';
+import { stats as limitStats } from '../tenantLimits.js';
 import { config } from '../config.js';
 import { secretSources } from '../secrets.js';
 import { keyId } from '../backupCrypto.js';
@@ -385,7 +386,8 @@ router.get('/pitr', async (_req, res) => res.json(await pitrStatus()));
 
 router.get('/health', async (req, res) => {
   const minutes = Math.min(Math.max(Number(req.query.minutes) || 60, 5), 24 * 60);
-  res.json({ minutes, tenants: await tenantHealth(minutes) });
+  // TE-04: requests refused for going over a business's share, and cache use, since this instance started.
+  res.json({ minutes, tenants: await tenantHealth(minutes), limits: { ...limitStats } });
 });
 router.get('/health/:tenantId', async (req, res) => {
   const minutes = Math.min(Math.max(Number(req.query.minutes) || 60, 5), 24 * 60);

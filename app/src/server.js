@@ -51,6 +51,7 @@ import { lifecycle, readiness, trackInFlight, drain } from './lifecycle.js';
 import { requestMetrics, captureError, flushMetrics, pruneObservability } from './observability.js';
 import { installLogRedaction, refuseCardNumbers } from './pci.js';
 import { idempotency, pruneIdempotencyKeys } from './idempotency.js';
+import { tenantRateLimit, tenantCache } from './tenantLimits.js';
 import cardPaymentRoutes, { cardWebhook } from './routes/cardPayments.js';
 import { gateway as cardGateway, refundOrphans } from './cardGateway.js';
 import ssoRoutes, { publicRouter as ssoPublicRoutes } from './routes/sso.js';
@@ -136,7 +137,7 @@ export function createApp() {
   // and rate limit. It reuses the app's own handlers and permission checks.
   app.get('/api/v1/openapi.json', (_req, res) => res.json(openapi()));
   const v1 = express.Router();
-  v1.use(apiKeyAuth, rateLimit, requireFeature('public_api'), idempotency);
+  v1.use(apiKeyAuth, rateLimit, tenantRateLimit, requireFeature('public_api'), idempotency);
   v1.get('/stores', async (req, res) => res.json(await tx(req, async (c) => {
     const stores = (await c.query('SELECT id, name, address FROM stores WHERE active ORDER BY created_at')).rows;
     const regs = (await c.query('SELECT id, store_id, name FROM registers WHERE active ORDER BY created_at')).rows;
@@ -156,9 +157,11 @@ export function createApp() {
   // US-1305: help is for everyone signed in, platform admins included.
   app.use('/api/help', authenticate, helpRoutes);
   // TE-03: every authenticated write honours Idempotency-Key.
-  app.use('/api', authenticate, requireTenant, idempotency);
+  // TE-04: each business's share of requests, by plan (noisy neighbours).
+  app.use('/api', authenticate, requireTenant, tenantRateLimit, idempotency);
   app.use('/api', settingsRoutes);
-  app.use('/api/products', productRoutes);
+  // TE-04: the till's product list is cached per business.
+  app.use('/api/products', tenantCache, productRoutes);
   app.use('/api/sales', salesRoutes);
   app.use('/api/shifts', shiftRoutes);
   app.use('/api/reports', reportRoutes);
@@ -175,7 +178,7 @@ export function createApp() {
   app.use('/api/purchasing', purchasingRoutes);
   app.use('/api/customers', customerRoutes);
   app.use('/api/price-lists', priceListRoutes);
-  app.use('/api/modifiers', modifierRoutes);
+  app.use('/api/modifiers', tenantCache, modifierRoutes);
   app.use('/api/tables', requireFeature('table_service'), tableRoutes);
   app.use('/api/momo', requireFeature('mobile_money_requests'), momoRoutes);
   app.use('/api/registers', registerRoutes);
