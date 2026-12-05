@@ -33,7 +33,16 @@ export const hardware = {
   /** The helper's status and devices, or null when no helper is running. Cached for 30 s. */
   async status(force = false) {
     if (!force && Date.now() - checkedAt < 30_000) return cached;
-    try { cached = await call('/status'); } catch { cached = null; }
+    // No helper on this computer: don't probe again for 10 minutes (each failed probe shows as a browser console error).
+    const absentUntil = Number(sessionStorage.getItem('hardware.absent-until') || 0);
+    if (!force && Date.now() < absentUntil) return null;
+    try {
+      cached = await call('/status');
+      sessionStorage.removeItem('hardware.absent-until');
+    } catch {
+      cached = null;
+      sessionStorage.setItem('hardware.absent-until', String(Date.now() + 600_000));
+    }
     checkedAt = Date.now();
     return cached;
   },
