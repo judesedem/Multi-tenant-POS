@@ -50,6 +50,7 @@ import { SUPPORTED_HARDWARE, HELPER_VERSION, HELPER_PORT } from '../public/share
 import { lifecycle, readiness, trackInFlight, drain } from './lifecycle.js';
 import { requestMetrics, captureError, flushMetrics, pruneObservability } from './observability.js';
 import { installLogRedaction, refuseCardNumbers } from './pci.js';
+import { idempotency, pruneIdempotencyKeys } from './idempotency.js';
 import cardPaymentRoutes, { cardWebhook } from './routes/cardPayments.js';
 import { gateway as cardGateway, refundOrphans } from './cardGateway.js';
 import ssoRoutes, { publicRouter as ssoPublicRoutes } from './routes/sso.js';
@@ -135,7 +136,7 @@ export function createApp() {
   // and rate limit. It reuses the app's own handlers and permission checks.
   app.get('/api/v1/openapi.json', (_req, res) => res.json(openapi()));
   const v1 = express.Router();
-  v1.use(apiKeyAuth, rateLimit, requireFeature('public_api'));
+  v1.use(apiKeyAuth, rateLimit, requireFeature('public_api'), idempotency);
   v1.get('/stores', async (req, res) => res.json(await tx(req, async (c) => {
     const stores = (await c.query('SELECT id, name, address FROM stores WHERE active ORDER BY created_at')).rows;
     const regs = (await c.query('SELECT id, store_id, name FROM registers WHERE active ORDER BY created_at')).rows;
@@ -151,10 +152,11 @@ export function createApp() {
 
   app.use('/api/auth', authRoutes);
   app.use('/api/sso', ssoPublicRoutes, ssoRoutes);
-  app.use('/api/platform', authenticate, platformRoutes);
+  app.use('/api/platform', authenticate, idempotency, platformRoutes);
   // US-1305: help is for everyone signed in, platform admins included.
   app.use('/api/help', authenticate, helpRoutes);
-  app.use('/api', authenticate, requireTenant);
+  // TE-03: every authenticated write honours Idempotency-Key.
+  app.use('/api', authenticate, requireTenant, idempotency);
   app.use('/api', settingsRoutes);
   app.use('/api/products', productRoutes);
   app.use('/api/sales', salesRoutes);
@@ -219,6 +221,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   // US-502: the simulated card gateway sends its webhooks here; abandoned card charges are refunded.
   cardGateway.webhookUrl ||= `http://127.0.0.1:${config.port}/api/card-webhooks/stripe`;
   setInterval(() => refundOrphans().catch((err) => console.error('[cards] refunds failed', err)), 300_000).unref();
+  // TE-03: idempotency keys are kept for 24 hours.
+  setInterval(() => pruneIdempotencyKeys().catch((err) => console.error('[idempotency] prune failed', err)), 3_600_000).unref();
   // US-1303: request metrics are written every minute; old ones are pruned daily.
   setInterval(() => flushMetrics().catch((err) => console.error('[metrics] flush failed', err)), 60_000).unref();
   setInterval(() => pruneObservability().catch((err) => console.error('[metrics] prune failed', err)), 86_400_000).unref();

@@ -1,5 +1,5 @@
 // Sales history, receipts and refunds (US-405, US-407).
-import { api, failedSales } from '../api.js';
+import { api, newKey, failedSales } from '../api.js';
 import { can, currentRegister } from '../state.js';
 import {
   esc, money, fmtDateTime, localToday, modal, receiptHtml, printReceipt, toast, errorToast, withApproval, statusBadge,
@@ -139,7 +139,7 @@ function refund(sale, reload) {
         .filter((l) => l.qty > 0);
       if (!lines.length) return toast('Enter a quantity to refund', 'error');
       const body = { register_id: register.id, lines, method: f.method.value, reason: f.reason.value, restock: f.restock.checked,
-        idempotency_key: crypto.randomUUID() };
+        idempotency_key: newKey() };
       try {
         const r = await withApproval((pin) => api(`/sales/${sale.id}/refund`, { method: 'POST', body: { ...body, approval_pin: pin } }), 'this refund');
         close();

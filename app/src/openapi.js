@@ -22,6 +22,9 @@ export function openapi() {
         + 'A key only sees its own business and can only do what its permissions allow.\n\n'
         + 'Each key has a per-minute rate limit. Every response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and '
         + '`X-RateLimit-Reset` (Unix time); over the limit you get `429` with `Retry-After` in seconds.\n\n'
+        + 'Send an `Idempotency-Key` header (a UUID) with every `POST`, `PUT`, `PATCH` and `DELETE`, and the same key when you retry: '
+        + 'the first result is replayed (with `Idempotent-Replayed: true`) instead of the write being done twice. Keys last 24 hours; '
+        + 'reusing one for a different request gives `422`, and retrying while the first attempt is still running gives `409` with `Retry-After`.\n\n'
         + 'Money is in minor units (cents) as integers. Errors are JSON: `{ "error": "message" }`.\n\n'
         + 'To be told about sales, refunds and stock changes as they happen instead of polling, add a webhook in Settings → Webhooks. '
         + 'Each POST carries `X-TillCloud-Signature: t=<unix time>,v1=<hex>`, where v1 is HMAC-SHA256 of `<t>.<raw body>` with the endpoint\'s signing secret.',

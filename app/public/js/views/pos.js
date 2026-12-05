@@ -2,7 +2,7 @@
 // hold & recall, void, split tenders, receipts, and offline selling.
 import { hardware } from '../hardware.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '/shared/calc.js';
-import { api, enqueueSale } from '../api.js';
+import { api, newKey, enqueueSale } from '../api.js';
 import { pickModifiers } from '../modifierPicker.js';
 import { state, can, currentRegister, setRegister, tenantKey, storeName } from '../state.js';
 import {
@@ -795,7 +795,7 @@ export async function render(root) {
 
   async function submitSale(b, payments, partLines = null) {
     const payload = {
-      idempotency_key: crypto.randomUUID(),
+      idempotency_key: newKey(),
       register_id: register.id,
       lines: (partLines || basket.lines).map((l) => ({ product_id: l.product_id, qty: l.qty, discount_pct: l.discount_pct || 0,
         modifier_ids: l.modifier_ids || [] })),
