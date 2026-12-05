@@ -68,6 +68,8 @@ jobs:
         run: ./build.sh test
       - name: Point-in-time restore drill (US-1203)
         run: ./build.sh restore-test
+      - name: Checkout load test at 10x peak (TE-05)
+        run: ./build.sh loadtest --quick
       - name: Logs on failure
         if: failure()
         run: docker compose logs app --tail 200

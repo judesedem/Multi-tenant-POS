@@ -14,6 +14,7 @@ COPY src ./src
 COPY public ./public
 COPY helper ./helper
 COPY test ./test
+COPY load ./load
 USER node
 EXPOSE 8080
 # US-905: healthy = ready for traffic (database up, migrations applied, not draining).

@@ -7,6 +7,7 @@
 #   ./build.sh seed       load demo data if it is not there yet
 #   ./build.sh reseed     wipe ALL data and load fresh demo data
 #   ./build.sh test       run the automated tests against the running stack
+#   ./build.sh loadtest   checkout load test at 10x expected peak (--quick for CI)
 #   ./build.sh restore-test  point-in-time recovery drill: delete a row, restore to before it, check (recorded)
 #   ./build.sh restore TIME  restore the database as at TIME into a scratch container
 #   ./build.sh scan       security checks: dependency audit, SAST and secret scan (as in CI)
@@ -120,9 +121,10 @@ case "$cmd" in
   seed)    check_prereqs; ensure_env; seed ;;
   reseed)  check_prereqs; ensure_env; seed --reset ;;
   test)    check_prereqs; ensure_env; info "Running tests"; docker compose exec -T app node --test --test-concurrency=1 ;;
+  loadtest) check_prereqs; ensure_env; info "Load-testing checkout (TE-05)"; docker compose exec -T app node load/checkout.mjs "$@" ;;
   scan)    ./scan.sh ;;
   restore-test) ensure_env; ops/pitr/restore-test.sh ;;
-  restore) ensure_env; shift; ops/pitr/restore.sh "$@" ;;
+  restore) ensure_env; ops/pitr/restore.sh "$@" ;;
   logs)    docker compose logs -f app ;;
   psql)    ensure_env; docker compose exec db psql -U "${DB_OWNER_USER:-pos_owner}" -d "${DB_NAME:-pos}" ;;
   status)  docker compose ps ;;
