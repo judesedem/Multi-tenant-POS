@@ -3,6 +3,7 @@
 import { hardware } from '../hardware.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '/shared/calc.js';
 import { api, newKey, enqueueSale } from '../api.js';
+import { getSnapshot, setSnapshot } from '../localStore.js';
 import { pickModifiers } from '../modifierPicker.js';
 import { state, can, currentRegister, setRegister, tenantKey, storeName } from '../state.js';
 import {
@@ -32,15 +33,17 @@ export async function render(root) {
   if (!register) return chooseRegister(root);
 
   // ---------------------------------------------------------------- data
-  const catalogKey = tenantKey('catalog');
+  // TE-06: the catalogue for this register's store is kept in the local store
+  // and used when the server cannot be reached.
+  const catalogKey = `catalog:${state.me.tenant.id}:${register.store_id}`;
   let products = [];
   try {
     products = await api(`/products?store_id=${register.store_id}&till=1`);
-    localStorage.setItem(catalogKey, JSON.stringify(products));
+    setSnapshot(catalogKey, products).catch(() => {});
   } catch (err) {
     if (!err.network) throw err;
-    products = JSON.parse(localStorage.getItem(catalogKey) || '[]');
-    toast('Offline: using the saved product list', '');
+    products = getSnapshot(catalogKey) || getSnapshot(`catalog:${state.me.tenant.id}:legacy`) || [];
+    toast(products.length ? 'Offline: using the saved product list' : 'Offline, and no product list is saved on this device yet', '');
   }
   const byId = new Map(products.map((p) => [p.id, p]));
   // US-502: a card terminal paired to this register takes the card payments.
@@ -826,8 +829,13 @@ export async function render(root) {
       payload.payments = payments.map((p) => (p.method === 'card' ? { ...p, offline_card: true } : p));
       // Points are checked against the live balance, so they need a connection.
       if (payload.redeem_points) throw new Error('Using points needs a connection. Tap "Don\'t use points" to sell offline.');
-      // US-901: no connection. Keep the sale on this device and sync it later.
-      enqueueSale(payload);
+      // TE-06: record the price each line was sold at. If the price changes
+      // before the sale syncs, the server keeps what the customer paid.
+      const priced = pricedLines(partLines || basket.lines);
+      payload.lines = payload.lines.map((l, i) => ({ ...l, unit_price_cents: priced[i]?.unit_price_cents }));
+      // US-901: no connection. Keep the sale on this device and sync it later;
+      // the receipt shows only once it is safely stored.
+      await enqueueSale(payload);
       const settled = settlePayments(b.total_cents, payments);
       sale = {
         ...b, kind: 'sale', receipt_no: `OFFLINE-${payload.idempotency_key.slice(0, 6).toUpperCase()}`,
@@ -842,7 +850,7 @@ export async function render(root) {
       const p = byId.get(l.product_id);
       if (p && p.stock_qty != null) p.stock_qty -= l.qty;
     }
-    localStorage.setItem(catalogKey, JSON.stringify(products));
+    setSnapshot(catalogKey, products).catch(() => {});
     if (partLines) {
       // Take what was paid for out of the basket; the rest waits for the next person.
       for (const paid of partLines) {

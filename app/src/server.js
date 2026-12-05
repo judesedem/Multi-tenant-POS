@@ -58,6 +58,7 @@ import ssoRoutes, { publicRouter as ssoPublicRoutes } from './routes/sso.js';
 import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
 import { tx } from './http.js';
+import { serviceWorker } from './offlineShell.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 
@@ -189,6 +190,8 @@ export function createApp() {
   app.use('/api/report-schedules', requireFeature('scheduled_reports'), reportScheduleRoutes);
   app.use('/api', (_req, _res, next) => next(new HttpError(404, 'Not found')));
 
+  // TE-06: the offline app shell (the worker's file list is built from public/).
+  app.get('/sw.js', serviceWorker(publicDir));
   app.use(express.static(publicDir, { index: 'index.html', maxAge: 0 }));
   app.get('/{*path}', (_req, res) => res.sendFile(path.join(publicDir, 'index.html')));
 

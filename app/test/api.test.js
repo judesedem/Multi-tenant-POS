@@ -45,6 +45,8 @@ import path from 'node:path';
 import { luhn, findPans, maskPans } from '../src/pci.js';
 import { lifecycle, readiness, drain } from '../src/lifecycle.js';
 import { record as recordMetric, flushMetrics, captureError, fingerprint, percentile } from '../src/observability.js';
+import { backoffMs, classify as classifySync, newEntry, afterRetry, due as dueEntries, nextDueIn, BACKOFF_MAX_MS } from '../public/shared/outbox.js';
+import { shellManifest } from '../src/offlineShell.js';
 import { gateway as cardGateway, signWebhook as signCardWebhook, verifyWebhook as verifyCardWebhook, refundOrphans } from '../src/cardGateway.js';
 
 const run = crypto.randomBytes(3).toString('hex');
@@ -109,8 +111,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -3748,5 +3750,103 @@ test('noisy neighbours: each business has its own request allowance and cache', 
     setRateLimits(false);
     await adminPool.query("UPDATE tenants SET plan_code = 'starter' WHERE id = $1", [T.id]);
     await adminPool.query('DELETE FROM plans WHERE code = $1', [plan]);
+  }
+});
+
+// ---------------------------------------------------------------- local-first till (TE-06)
+
+test('local-first till: sync rules back off, keep order and tell retries from verdicts', () => {
+  // Exponential backoff with full jitter: between half and all of 2 s x 2^(n-1), capped at 5 min.
+  assert.equal(backoffMs(0), 0);
+  assert.equal(backoffMs(1, () => 0), 1000);
+  assert.equal(backoffMs(1, () => 1), 2000);
+  assert.equal(backoffMs(3, () => 1), 8000);
+  assert.equal(backoffMs(30, () => 1), BACKOFF_MAX_MS);
+  assert.ok(backoffMs(30, () => 0) >= BACKOFF_MAX_MS / 2);
+
+  // A verdict on the sale parks it; anything else keeps it for a retry.
+  assert.equal(classifySync({ status: 201 }), 'synced');
+  assert.equal(classifySync({ status: 200 }), 'synced');
+  for (const status of [401, 408, 429, 500, 502, 503]) assert.equal(classifySync({ status }), 'retry', String(status));
+  assert.equal(classifySync({ network: true }), 'retry');
+  assert.equal(classifySync({ status: 409, retryAfter: true }), 'retry'); // first attempt still running
+  for (const status of [400, 403, 404, 409, 422]) assert.equal(classifySync({ status }), 'park', String(status));
+
+  // Entries go oldest first and sending stops at the first one not yet due.
+  const t0 = 1_000_000;
+  const a = newEntry({ idempotency_key: 'a', lines: [] }, 'T', t0);
+  const b = newEntry({ idempotency_key: 'b', lines: [] }, 'T', t0 + 1);
+  const c = newEntry({ idempotency_key: 'c', lines: [] }, 'T', t0 + 2);
+  assert.equal(a.payload.offline, true);
+  assert.deepEqual(dueEntries([c, a, b], t0 + 5).map((e) => e.key), ['a', 'b', 'c']);
+  const aLater = afterRetry(a, 'No connection to the server', t0 + 5, () => 1);
+  assert.equal(aLater.attempts, 1);
+  assert.equal(aLater.next_attempt_at, t0 + 5 + 2000);
+  assert.equal(aLater.last_error, 'No connection to the server');
+  assert.deepEqual(dueEntries([aLater, b, c], t0 + 10), [], 'a later sale never overtakes one backing off');
+  assert.equal(nextDueIn([aLater, b, c], t0 + 10), 1995);
+  assert.deepEqual(dueEntries([aLater, b, c], Infinity).map((e) => e.key), ['a', 'b', 'c'], 'back online: send everything now');
+  assert.equal(nextDueIn([], t0), null);
+});
+
+test('local-first till: an offline sale keeps the price the till charged; the app shell is served for offline use', async () => {
+  const U = { slug: `test-u-${run}`, email: `owner-u-${run}@example.test` };
+  await signup(U);
+  assert.equal((await call('/shifts/open', { token: U.token, method: 'POST', body: { register_id: U.register, opening_float_cents: 0 } })).status, 201);
+  // The price goes up from 10.00 to 12.00 while a till is offline.
+  await adminPool.query('UPDATE products SET price_cents = 1200 WHERE id = $1', [U.product]);
+  const soldAt = new Date(Date.now() - 3_600_000).toISOString();
+  const offline = await call('/sales', { token: U.token, method: 'POST', body: {
+    idempotency_key: crypto.randomUUID(), register_id: U.register, offline: true, sold_at: soldAt,
+    lines: [{ product_id: U.product, qty: 2, unit_price_cents: 1000 }], payments: [{ method: 'cash', amount_cents: 2200 }] } });
+  assert.equal(offline.status, 201, JSON.stringify(offline.data));
+  assert.equal(offline.data.lines[0].unit_price_cents, 1000);
+  assert.equal(offline.data.total_cents, 2200, 'what the customer paid: 2 x 10.00 + 10% VAT');
+  const kept = await withTenant(U.id, async (c) => (await c.query(
+    "SELECT details FROM audit_log WHERE action = 'sale.offline_price_kept' AND entity_id = $1", [offline.data.id])).rows);
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].details.lines[0].till_price_cents, 1000);
+  assert.equal(kept[0].details.lines[0].current_price_cents, 1200);
+
+  // Online, the server's price stands whatever the client sends.
+  const online = await call('/sales', { token: U.token, method: 'POST', body: {
+    idempotency_key: crypto.randomUUID(), register_id: U.register,
+    lines: [{ product_id: U.product, qty: 1, unit_price_cents: 1 }], payments: [{ method: 'cash', amount_cents: 2000 }] } });
+  assert.equal(online.status, 201, JSON.stringify(online.data));
+  assert.equal(online.data.lines[0].unit_price_cents, 1200);
+  // An offline sale at the current price records no conflict.
+  const same = await call('/sales', { token: U.token, method: 'POST', body: {
+    idempotency_key: crypto.randomUUID(), register_id: U.register, offline: true,
+    lines: [{ product_id: U.product, qty: 1, unit_price_cents: 1200 }], payments: [{ method: 'cash', amount_cents: 2000 }] } });
+  assert.equal(same.status, 201);
+  assert.equal(await withTenant(U.id, async (c) => (await c.query(
+    "SELECT 1 FROM audit_log WHERE action = 'sale.offline_price_kept' AND entity_id = $1", [same.data.id])).rowCount), 0);
+
+  // The service worker carries the app shell's files and a version of their content.
+  const sw = await fetch(`${base}/sw.js`);
+  assert.equal(sw.status, 200);
+  assert.match(sw.headers.get('content-type'), /javascript/);
+  assert.equal(sw.headers.get('cache-control'), 'no-cache');
+  const body = await sw.text();
+  const { urls, version } = shellManifest(path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'public'));
+  assert.ok(body.includes(`const VERSION = ${JSON.stringify(version)}`));
+  for (const u of ['/index.html', '/js/app.js', '/js/localStore.js', '/js/views/pos.js', '/shared/outbox.js', '/css/app.css']) {
+    assert.ok(urls.includes(u), u);
+    assert.ok(body.includes(JSON.stringify(u)), u);
+  }
+  assert.ok(!urls.some((u) => u.startsWith('/api/')));
+
+  // The version changes with any file's content, so a release replaces the old shell.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shell-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'js'));
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html>');
+    fs.writeFileSync(path.join(dir, 'js', 'a.js'), 'export const a = 1;');
+    const v1 = shellManifest(dir);
+    assert.deepEqual(v1.urls, ['/index.html', '/js/a.js']);
+    fs.writeFileSync(path.join(dir, 'js', 'a.js'), 'export const a = 2;');
+    assert.notEqual(shellManifest(dir).version, v1.version);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
