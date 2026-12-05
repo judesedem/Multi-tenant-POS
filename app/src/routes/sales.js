@@ -381,6 +381,52 @@ router.post('/payments/:id/resolve', requirePermission('sales.refund'), async (r
   res.status(204).end();
 });
 
+// ---------------------------------------------------------------- ledger (TE-02)
+
+// The sales ledger in order, for sync, integrations and audits: events after a cursor.
+router.get('/ledger', requirePermission('reports.view'), async (req, res) => {
+  const after = Math.max(0, Number(req.query.after) || 0);
+  const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 1000);
+  const events = await tx(req, async (c) => (await c.query(
+    `SELECT seq, event_type, sale_id, store_id, register_id, amount_cents, occurred_at, recorded_at, payload, hash
+       FROM sales_ledger WHERE seq > $1 ORDER BY seq LIMIT $2`, [after, limit])).rows);
+  res.json({ events, next: events.length ? events.at(-1).seq : after, more: events.length === limit });
+});
+
+/**
+ * Checks the ledger: the hash chain is unbroken and gapless, every sale has
+ * its event, and net sales from the ledger equal net sales from the sales
+ * table, in total and day by day.
+ */
+export async function verifyLedger(c) {
+  const chain = (await c.query(
+    `WITH l AS (SELECT *, lag(hash) OVER (ORDER BY seq) AS before, lag(seq) OVER (ORDER BY seq) AS prev_seq FROM sales_ledger)
+     SELECT count(*)::int AS events,
+            count(*) FILTER (WHERE hash <> ledger_hash(prev_hash, tenant_id, seq, event_type, amount_cents, occurred_at, payload))::int AS bad_hash,
+            count(*) FILTER (WHERE prev_hash <> coalesce(before, '')
+                                OR seq <> coalesce(prev_seq, 0) + 1)::int AS broken_links,
+            min(seq) FILTER (WHERE hash <> ledger_hash(prev_hash, tenant_id, seq, event_type, amount_cents, occurred_at, payload)
+                                OR prev_hash <> coalesce(before, '') OR seq <> coalesce(prev_seq, 0) + 1) AS first_bad_seq
+       FROM l`)).rows[0];
+  const recon = (await c.query(
+    `SELECT (SELECT coalesce(sum(total_cents), 0) FROM sales)::bigint AS sales_net_cents,
+            (SELECT coalesce(sum(amount_cents), 0) FROM sales_ledger WHERE event_type IN ('sale.completed', 'refund.completed'))::bigint AS ledger_net_cents,
+            (SELECT count(*) FROM sales s WHERE NOT EXISTS (SELECT 1 FROM sales_ledger l WHERE l.sale_id = s.id
+                AND l.event_type IN ('sale.completed', 'refund.completed')))::int AS sales_missing_events`)).rows[0];
+  const mismatched = (await c.query(
+    `SELECT coalesce(a.day, b.day)::text AS day, coalesce(a.v, 0)::bigint AS sales_cents, coalesce(b.v, 0)::bigint AS ledger_cents
+       FROM (SELECT (sold_at AT TIME ZONE 'UTC')::date AS day, sum(total_cents) AS v FROM sales GROUP BY 1) a
+       FULL JOIN (SELECT (occurred_at AT TIME ZONE 'UTC')::date AS day, sum(amount_cents) AS v FROM sales_ledger
+                   WHERE event_type IN ('sale.completed', 'refund.completed') GROUP BY 1) b ON b.day = a.day
+      WHERE coalesce(a.v, 0) <> coalesce(b.v, 0) ORDER BY 1`)).rows;
+  const ok = chain.bad_hash === 0 && chain.broken_links === 0 && recon.sales_missing_events === 0
+    && recon.sales_net_cents === recon.ledger_net_cents && mismatched.length === 0;
+  return { ok, ...chain, ...recon, mismatched_days: mismatched };
+}
+router.get('/ledger/verify', requirePermission('reports.view'), async (req, res) => {
+  res.json(await tx(req, (c) => verifyLedger(c)));
+});
+
 router.get('/:id', requirePermission('sales.view'), async (req, res) => {
   const id = uuid(req.params.id);
   res.json(await tx(req, (c) => loadSale(c, id)));
@@ -498,11 +544,17 @@ router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
 // void is logged so managers can spot patterns.
 router.post('/void', requirePermission('pos.sell'), async (req, res) => {
   const b = req.body || {};
-  await tx(req, (client) => audit(client, req, 'basket.voided', 'register', b.register_id || '', {
+  const details = {
     reason: str(b.reason, { field: 'Reason', max: 200 }) || 'not given',
     lines: Array.isArray(b.lines) ? b.lines.slice(0, 100) : [],
     total_cents: Number(b.total_cents) || 0,
-  }));
+  };
+  const registerId = b.register_id ? uuid(b.register_id) : null;
+  await tx(req, async (client) => {
+    await audit(client, req, 'basket.voided', 'register', registerId || '', details);
+    // TE-02: the void is also an event in the sales ledger.
+    await client.query('SELECT ledger_record_void($1, $2)', [registerId, { ...details, cashier_id: req.auth.memberId }]);
+  });
   res.status(204).end();
 });
 
