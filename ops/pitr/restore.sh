@@ -37,7 +37,7 @@ docker run -d --name "$name" -e RT="$rt" -e LABEL="$label" \
     printf "local all all trust\n" > $d/pg_hba.conf
     chown -R postgres:postgres $d; chmod 700 $d
     exec su-exec postgres postgres -D $d -c listen_addresses= -c ssl=off -c archive_mode=off \
-      -c hba_file=$d/pg_hba.conf -c "restore_command=cp /wal-archive/%f %p" \
+      -c hba_file=$d/pg_hba.conf -c "restore_command=gunzip -c /wal-archive/%f.gz > %p" \
       -c "recovery_target_time=$RT" -c recovery_target_action=promote' >/dev/null
 
 for _ in $(seq 1 120); do

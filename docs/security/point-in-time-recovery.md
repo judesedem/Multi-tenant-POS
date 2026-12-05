@@ -10,7 +10,7 @@ Two kinds of backup cover different needs:
 
 ## How it works
 
-* **WAL archiving.** PostgreSQL copies every finished WAL segment to the `wal-archive` volume (`archive_mode=on`). With `archive_timeout=60`, a segment is finished at least once a minute while there are writes, so at most a minute of changes is outside the archive. Settings: `ops/db/start.sh`.
+* **WAL archiving.** PostgreSQL copies every finished WAL segment to the `wal-archive` volume (`archive_mode=on`). With `archive_timeout=60`, a segment is finished at least once a minute while there are writes, so at most a minute of changes is outside the archive. Segments are stored gzipped: one closed early on a quiet database is mostly zeros and takes a few KB instead of 16 MB. Settings: `ops/db/start.sh`.
 * **Base backups.** The `pitr` sidecar (`ops/pitr/backup.sh`) takes a compressed base backup with `pg_basebackup` once a day, over TLS. It records each backup in `pitr_base_backups`.
 * **Retention.** Base backups are kept `PITR_RETENTION_DAYS` days (default 8). Archived WAL older than the oldest kept base backup is removed. With daily base backups, any moment of at least the last 7 days can be recovered.
 * **Monitoring.** Platform console → Compliance → Point-in-time recovery shows:
