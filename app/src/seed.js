@@ -32,7 +32,7 @@ function rng(seed) {
 
 const TENANTS = [
   {
-    slug: 'kofis-corner', business_name: "Kofi's Corner Shop", business_type: 'retail', currency: 'GHS', timezone: 'Africa/Accra',
+    slug: 'kofis-corner', business_name: "Kofi's Corner Bookshop", business_type: 'retail', currency: 'GHS', timezone: 'Africa/Accra',
     address: '14 Oxford Street, Osu, Accra', phone: '+233 20 000 0001', tax_name: 'VAT', tax_rate: 15, tax_inclusive: false,
     plan_code: 'starter', subscription_status: 'trialing', trial_days_left: 6, created_days_ago: 38,
     owner: { name: 'Kofi Mensah', email: 'kofi@kofis-corner.test', pin: '1111' },
@@ -43,31 +43,53 @@ const TENANTS = [
     ],
     stores: [{ name: 'Osu', registers: ['Till 1', 'Till 2'] }],
     salesPerDay: [25, 45],
-    categories: ['Groceries', 'Drinks', 'Household', 'Personal care', 'Snacks'],
+    // A bookshop in Osu: Ghanaian literature, children's books, exam
+    // preparation and reference books, plus stationery and school supplies.
+    // Books are VAT-exempt in Ghana; stationery carries VAT. Prices in pesewas.
+    categories: ['Ghanaian literature', "Children's books", 'Exam prep', 'Reference', 'Stationery', 'School supplies'],
+    extraTaxes: [{ name: 'Exempt (books)', rate: 0 }],
+    // Listed from best to slowest seller (the demo sales follow this order).
     products: [
-      ['Groceries', 'Jasmine Rice 5kg', 'RICE-5KG', 18500, 14200],
-      ['Groceries', 'Vegetable Oil 1L', 'OIL-1L', 3800, 2900],
-      ['Groceries', 'Tomato Paste 400g', 'TOM-400', 1400, 950],
-      ['Groceries', 'Sugar 1kg', 'SUG-1KG', 1600, 1150],
-      ['Groceries', 'Spaghetti 500g', 'SPAG-500', 1200, 800],
-      ['Groceries', 'Sardines Tin', 'SARD-125', 1100, 750],
-      ['Groceries', 'Gari 2kg', 'GARI-2KG', 2400, 1700],
-      ['Drinks', 'Bottled Water 1.5L', 'WAT-1500', 600, 350],
-      ['Drinks', 'Malt Drink 330ml', 'MALT-330', 900, 600],
-      ['Drinks', 'Cola 500ml', 'COLA-500', 800, 520],
-      ['Drinks', 'Orange Juice 1L', 'OJ-1L', 2200, 1500],
-      ['Drinks', 'Evaporated Milk Tin', 'MILK-EVAP', 1300, 900],
-      ['Household', 'Laundry Soap Bar', 'SOAP-LAUN', 700, 450],
-      ['Household', 'Dish Liquid 750ml', 'DISH-750', 2100, 1450],
-      ['Household', 'Toilet Roll 4-pack', 'TP-4', 2600, 1800],
-      ['Household', 'Candles 6-pack', 'CAND-6', 1500, 900],
-      ['Personal care', 'Toothpaste 100ml', 'TPASTE-100', 1800, 1200],
-      ['Personal care', 'Body Lotion 400ml', 'LOT-400', 4500, 3100],
-      ['Personal care', 'Bath Soap', 'SOAP-BATH', 900, 600],
-      ['Snacks', 'Plantain Chips', 'CHIP-PLN', 500, 300],
-      ['Snacks', 'Groundnuts Pack', 'NUTS-PK', 700, 400],
-      ['Snacks', 'Biscuits', 'BISC-200', 600, 380],
-      ['Snacks', 'Chocolate Bar', 'CHOC-50', 1000, 650],
+      ['Stationery', 'Exercise Book, 40 leaves', 'ST-EXB-40', 500, 300],
+      ['Stationery', 'Ballpoint Pen, blue', 'ST-PEN-BLU', 300, 150],
+      ['Stationery', 'Exercise Book, 80 leaves', 'ST-EXB-80', 900, 550],
+      ['Exam prep', "Approacher's BECE Past Questions: Mathematics", 'EX-APPR-MATH', 4500, 3000, null, 'zero'],
+      ['Exam prep', "Approacher's BECE Past Questions: English Language", 'EX-APPR-ENG', 4500, 3000, null, 'zero'],
+      ['Stationery', 'HB Pencils, pack of 12', 'ST-PNCL-12', 2400, 1500],
+      ['School supplies', 'Eraser and Sharpener Set', 'SC-ERASE-SHRP', 600, 320],
+      ['School supplies', '30 cm Ruler', 'SC-RULER-30', 500, 250],
+      ['Exam prep', 'Aki-Ola Core Mathematics for SHS', 'EX-AKIOLA-MATH', 9000, 6300, null, 'zero'],
+      ['Stationery', 'Counter Book', 'ST-CNTR', null, null, [['2 quire', 1800, 1100], ['3 quire', 2500, 1550], ['4 quire', 3200, 2000]]],
+      ['Exam prep', 'WASSCE Past Questions: English Language', 'EX-WASSCE-ENG', 5000, 3300, null, 'zero'],
+      ['Exam prep', 'Aki-Ola Integrated Science for SHS', 'EX-AKIOLA-SCI', 8500, 5900, null, 'zero'],
+      ["Children's books", "Sosu's Call (Meshack Asare)", 'BK-ASARE-SOSU', 4500, 2900, null, 'zero'],
+      ['School supplies', 'Crayons, 12 colours', 'SC-CRAYON-12', 1500, 900],
+      ['Stationery', 'A4 Printing Paper, ream of 500', 'ST-A4-REAM', 8500, 6600],
+      ['School supplies', 'Mathematical Set (geometry set)', 'SC-MATHSET', 4500, 2900],
+      ['Stationery', 'Brown Envelopes A4, pack of 10', 'ST-ENV-A4', 1500, 900],
+      ["Children's books", 'Ananse Stories for Children', 'BK-KIDS-ANAN', 3500, 2200, null, 'zero'],
+      ['Stationery', 'Permanent Marker, black', 'ST-MARK-BLK', 800, 450],
+      ['Stationery', 'Sticky Notes, 3 x 3 in', 'ST-STICKY', 1200, 700],
+      ["Children's books", 'My First Twi Words (picture book)', 'BK-KIDS-TWI', 3000, 1900, null, 'zero'],
+      ['Ghanaian literature', 'The Dilemma of a Ghost (Ama Ata Aidoo)', 'BK-AIDOO-DILM', 6000, 3900, null, 'zero'],
+      ['Ghanaian literature', 'The Marriage of Anansewa (Efua Sutherland)', 'BK-SUTH-ANAN', 6000, 3900, null, 'zero'],
+      ['Ghanaian literature', 'Anowa (Ama Ata Aidoo)', 'BK-AIDOO-ANOW', 6500, 4200, null, 'zero'],
+      ['Stationery', 'Box File', 'ST-BOXFILE', 2500, 1600],
+      ["Children's books", "Kwajo and the Brassman's Secret (Meshack Asare)", 'BK-ASARE-KWAJ', 5000, 3200, null, 'zero'],
+      ['Reference', 'Twi-English / English-Twi Dictionary', 'RF-TWI-DICT', 8000, 5200, null, 'zero'],
+      ['Reference', 'Holy Bible (King James Version)', 'RF-BIBLE-KJV', 12000, 8200, null, 'zero'],
+      ['Ghanaian literature', 'The Beautyful Ones Are Not Yet Born (Ayi Kwei Armah)', 'BK-ARMAH-BEAU', 12000, 8000, null, 'zero'],
+      ['Ghanaian literature', 'Changes: A Love Story (Ama Ata Aidoo)', 'BK-AIDOO-CHNG', 9500, 6300, null, 'zero'],
+      ['Ghanaian literature', 'The Girl Who Can and Other Stories (Ama Ata Aidoo)', 'BK-AIDOO-GIRL', 5500, 3600, null, 'zero'],
+      ['Reference', 'Atlas for Ghana Schools', 'RF-ATLAS-GH', 7500, 5000, null, 'zero'],
+      ['Ghanaian literature', 'Faceless (Amma Darko)', 'BK-DARKO-FACE', 8500, 5600, null, 'zero'],
+      ['Ghanaian literature', 'Ghana: The Autobiography of Kwame Nkrumah', 'BK-NKRU-AUTO', 15000, 10200, null, 'zero'],
+      ['Ghanaian literature', 'Fragments (Ayi Kwei Armah)', 'BK-ARMAH-FRAG', 11000, 7300, null, 'zero'],
+      ['School supplies', 'Scientific Calculator (Casio fx-82)', 'SC-CALC-FX82', 22000, 16500],
+      ['Ghanaian literature', 'Homegoing (Yaa Gyasi)', 'BK-GYASI-HOME', 18500, 13000, null, 'zero'],
+      ['Ghanaian literature', 'The Hundred Wells of Salaga (Ayesha Harruna Attah)', 'BK-ATTAH-SALG', 15000, 10500, null, 'zero'],
+      ['Reference', "Oxford Advanced Learner's Dictionary", 'RF-OXF-OALD', 35000, 26000, null, 'zero'],
+      ['School supplies', 'School Bag', 'SC-BAG', 15000, 10000],
     ],
   },
   {
@@ -568,7 +590,7 @@ async function seedTenant(def, index) {
                       silence_alerted_at = now() - interval '17 minutes' WHERE tenant_id = $1 AND name = 'Patio'`, [tid]);
     }
 
-    // Webhooks (US-1002): the corner shop once fed its online store's stock
+    // Webhooks (US-1002): the bookshop once fed its online store's stock
     // from TillCloud. The endpoint is switched off so the demo never calls
     // out, but its delivery log shows successes, a retry and a failure.
     if (def.business_type === 'retail') {
@@ -591,7 +613,7 @@ async function seedTenant(def, index) {
       }
     }
 
-    // Privacy requests (US-1205): at the corner shop, a regular asked for a
+    // Privacy requests (US-1205): at the bookshop, a regular asked for a
     // copy of their data (identity checked, due in 3 weeks), and a request
     // from someone the shop holds nothing about was rejected.
     if (def.business_type === 'retail') {
@@ -610,7 +632,7 @@ async function seedTenant(def, index) {
     }
 
     // Price lists (US-306), set up after the trading history above: trade
-    // prices at the corner shop for two regulars, and dearer airport prices
+    // prices at the bookshop for two bulk buyers (schools), and dearer airport prices
     // at the café's Airport City store.
     const priceList = async (name, description, factor) => {
       const list = (await q(`INSERT INTO price_lists (tenant_id, name, description) VALUES ($1, $2, $3) RETURNING id`,
@@ -623,7 +645,7 @@ async function seedTenant(def, index) {
       return list.id;
     };
     if (def.business_type === 'retail') {
-      const trade = await priceList('Trade', 'Shops and kiosks buying to resell', 0.9);
+      const trade = await priceList('Schools & churches', 'Bulk buyers: schools, churches and reading clubs', 0.9);
       await q('UPDATE customers SET price_list_id = $1 WHERE id = ANY($2::uuid[])', [trade, customers.slice(-2).map((c) => c.id)]);
     }
     // Modifiers (US-305) on the café menu.
@@ -778,8 +800,8 @@ async function seedTenant(def, index) {
     let orders = 0;
     if (tracksStock) {
       const SUPPLIERS = {
-        retail: [['Accra Wholesale Ltd', 'Kwesi Boateng', 'orders@accra-wholesale.test', '+233 30 555 0101'],
-          ['Golden Drinks Distributors', 'Efe Asante', 'sales@golden-drinks.test', '+233 30 555 0144']],
+        retail: [['Accra Book Distributors', 'Kwesi Boateng', 'orders@accra-books.test', '+233 30 555 0101'],
+          ['Osu Stationery Wholesale', 'Efe Asante', 'sales@osu-stationery.test', '+233 30 555 0144']],
         pharmacy: [['MedSupply Nigeria', 'Bola Adeyemi', 'orders@medsupply.test', '+234 1 555 0199'],
           ['VitaHealth Distributors', 'Ifeoma Obi', 'trade@vitahealth.test', '+234 1 555 0123']],
       }[def.business_type];

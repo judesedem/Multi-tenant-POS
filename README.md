@@ -29,7 +29,7 @@ Every staff password is `password123`.
 
 | Business | Type and currency | Logins |
 |---|---|---|
-| `kofis-corner`: Kofi's Corner Shop | Retail, GHS, 15% VAT added at the till, **trial with 6 days left** | `kofi@kofis-corner.test` owner, `abena@…` manager, `yaw@…` cashier |
+| `kofis-corner`: Kofi's Corner Bookshop | Bookshop in Osu, Accra (Ghanaian literature, children's books, exam prep, reference, stationery and school supplies), GHS, books VAT-exempt and 15% VAT added on stationery, **trial with 6 days left** | `kofi@kofis-corner.test` owner, `abena@…` manager, `yaw@…` cashier |
 | `ama-cafe`: Ama's Café | Café, GHS, VAT included in prices, 2 stores, 3 tills, size variants | `ama@ama-cafe.test` owner, `kwame@…` manager, `esi@…` and `nana@…` cashiers |
 | `healthplus`: HealthPlus Pharmacy | Pharmacy, NGN, 7.5% VAT plus zero-rated medicines, 2 stores | `chidi@healthplus.test` owner, `ngozi@…` manager, `tunde@…` cashier, `aisha@…` read-only |
 | `bella-salon`: Bella Hair Studio | Salon, USD, **suspended** for non-payment | `bella@bella-salon.test`: sign-in is refused |
@@ -39,7 +39,7 @@ Every staff password is `password123`.
 - `admin@tillcloud.test` / `admin12345` opens the platform console, where tenants can be suspended and reactivated.
 - Till PINs (use **Switch user** and the manager-approval prompts): owner `1111`, manager `2222`, cashier `3333`.
 
-Kofi's Corner Shop and HealthPlus track stock: levels come from a stock take yesterday, and a few items are deliberately low or out of stock so the alerts have something to show. Both also have two suppliers and three purchase orders: one received, one sent and due tomorrow, one still a draft. The café and salon don't track stock (drinks are made to order and services aren't stock). Each business has about 30 days of trading history: sales, split tenders, discounts, refunds, shifts with cash counts, paid-outs and audit entries. Today's shifts are left open so you can sell straight away. All demo data is fictional.
+Kofi's Corner Bookshop and HealthPlus track stock: levels come from a stock take yesterday, and a few items are deliberately low or out of stock so the alerts have something to show. Both also have two suppliers and three purchase orders: one received, one sent and due tomorrow, one still a draft. The café and salon don't track stock (drinks are made to order and services aren't stock). Each business has about 30 days of trading history: sales, split tenders, discounts, refunds, shifts with cash counts, paid-outs and audit entries. Today's shifts are left open so you can sell straight away. All demo data is fictional.
 
 ## What the MVP covers
 
