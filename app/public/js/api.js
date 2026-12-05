@@ -143,7 +143,8 @@ export async function flushQueue() {
         await api('/sales', { method: 'POST', body: q[0], idempotencyKey: q[0].idempotency_key });
         sent++;
       } catch (err) {
-        if (err.network) break;
+        // Not a verdict on the sale (offline, rate limited, signed out or locked, server trouble): keep it and try later.
+        if (err.network || err.status === 429 || err.status === 401 || err.status >= 500) break;
         // Rejected by the server (e.g. product deleted): park it for a manager.
         const failed = failedSales();
         failed.push({ sale: q[0], error: err.message, at: new Date().toISOString() });

@@ -35,6 +35,7 @@ import { config, dbSsl } from '../src/config.js';
 import { encryptBackup, decryptBackup, masterKey } from '../src/backupCrypto.js';
 import pg from 'pg';
 import { pruneIdempotencyKeys } from '../src/idempotency.js';
+import { setRateLimits, resetTenant, tenantState, invalidateTenant, slotFor, stats as limitStats } from '../src/tenantLimits.js';
 import net from 'node:net';
 import { SUPPORTED_HARDWARE, matchUsb } from '../public/shared/hardware.js';
 import { createHelper, detectDevices, discoverNetwork, encodeReceipt, layout, toAscii, encodeDisplay, CMD } from '../helper/tillcloud-helper.mjs';
@@ -99,6 +100,7 @@ async function signup(t) {
 
 before(async () => {
   await migrate();
+  setRateLimits(false); // TE-04 limits are tested on their own
   server = createApp().listen(0);
   await new Promise((r) => server.once('listening', r));
   base = `http://127.0.0.1:${server.address().port}`;
@@ -107,8 +109,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -3678,4 +3680,73 @@ test('idempotency keys: a retried write is applied once and answered with the fi
   await adminPool.query("UPDATE idempotency_keys SET created_at = now() - interval '25 hours' WHERE key = $1", [key]);
   assert.ok(await pruneIdempotencyKeys() >= 1);
   assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM idempotency_keys WHERE key = $1', [key])).rows[0].n, 0);
+});
+
+// ---------------------------------------------------------------- TE-04 tenant-aware rate limiting and caching
+
+test('noisy neighbours: each business has its own request allowance and cache', async () => {
+  const T = { slug: `test-t-${run}`, email: `owner-t-${run}@example.test` };
+  await signup(T);
+  const plan = `test-tiny-${run}`;
+  await adminPool.query(`INSERT INTO plans SELECT (jsonb_populate_record(NULL::plans, to_jsonb(p) || $1::jsonb)).* FROM plans p WHERE code = 'starter'`,
+    [JSON.stringify({ code: plan, name: 'Tiny test plan', api_requests_per_minute: 40, api_max_concurrent: 2, sort_order: 99 })]);
+  await adminPool.query('UPDATE tenants SET plan_code = $2 WHERE id = $1', [T.id, plan]);
+  const get = (t, path) => fetch(`${base}/api${path}`, { headers: { Authorization: `Bearer ${t.token}` } });
+  setRateLimits(true);
+  try {
+    resetTenant(T.id);
+    // A burst of a quarter of a minute's allowance (10 of 40), then 429 with Retry-After.
+    const statuses = [];
+    for (let i = 0; i < 12; i++) statuses.push((await get(T, '/shifts/current?register_id=' + T.register)).status);
+    assert.deepEqual(statuses.slice(0, 10), Array(10).fill(200));
+    const limited = await get(T, '/categories');
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+    assert.match((await limited.json()).error, /too many requests/);
+    // Other businesses are not affected.
+    resetTenant(A.id);
+    assert.equal((await get(A, '/categories')).status, 200);
+    // The allowance refills steadily (40 a minute: one every 1.5 s).
+    await new Promise((r) => setTimeout(r, 1600));
+    assert.equal((await get(T, '/categories')).status, 200);
+    assert.equal(tenantState(T.id).plan.rate, 40);
+
+    // At most api_max_concurrent requests at once.
+    resetTenant(T.id);
+    await get(T, '/categories');
+    slotFor(T.id).inflight = 2;
+    const busy = await get(T, '/categories');
+    assert.equal(busy.status, 429);
+    assert.match((await busy.json()).error, /in progress/);
+    slotFor(T.id).inflight = 0;
+    assert.ok(limitStats.limited >= 1 && limitStats.busy >= 1);
+
+    // The product list is cached per business; the business's own writes refresh it.
+    resetTenant(T.id);
+    const url = `/products?store_id=${T.store}&till=1`;
+    const first = await get(T, url);
+    assert.equal(first.headers.get('x-cache'), 'MISS');
+    const firstBody = await first.json();
+    const second = await get(T, url);
+    assert.equal(second.headers.get('x-cache'), 'HIT');
+    assert.deepEqual(await second.json(), firstBody);
+    assert.equal((await get(A, url)).headers.get('x-cache'), 'MISS', "another business never gets this one's entry");
+    const added = await call('/products', { token: T.token, method: 'POST', body: { name: 'Fresh item', sku: `FRESH-${run}`, price: '2.00' } });
+    assert.equal(added.status, 201);
+    const third = await get(T, url);
+    assert.equal(third.headers.get('x-cache'), 'MISS');
+    assert.ok((await third.json()).some((p) => p.id === added.data.id), 'a write by the business is visible at once');
+    // Changes made outside a request (webhooks, jobs) can drop the cache explicitly.
+    assert.equal((await get(T, url)).headers.get('x-cache'), 'HIT');
+    invalidateTenant(T.id);
+    assert.equal((await get(T, url)).headers.get('x-cache'), 'MISS');
+
+    const admin = (await call('/auth/login', { method: 'POST', body: { email: `padmin-${run}@example.test`, password: 'admin-pass-1' } })).data.token;
+    const h = (await call('/platform/health', { token: admin })).data;
+    assert.ok(h.limits.limited >= 1 && h.limits.hits >= 2);
+  } finally {
+    setRateLimits(false);
+    await adminPool.query("UPDATE tenants SET plan_code = 'starter' WHERE id = $1", [T.id]);
+    await adminPool.query('DELETE FROM plans WHERE code = $1', [plan]);
+  }
 });
