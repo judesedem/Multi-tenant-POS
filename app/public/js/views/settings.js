@@ -478,8 +478,13 @@ export async function render(root) {
 
   // ---------------------------------------------------------------- audit (US-1201)
   async function audit(el) {
-    const rows = await api('/audit?limit=300');
-    el.innerHTML = `<p class="muted small">Every price change, refund, void, discount approval, cash movement, staff and settings change. Entries cannot be edited or deleted.</p>
+    const [rows, ledger] = await Promise.all([api('/audit?limit=300'), can('reports.view') ? api('/sales/ledger/verify').catch(() => null) : null]);
+    // TE-02: the sales ledger's own check: unbroken hash chain, every sale recorded, totals agree.
+    const ledgerCard = ledger ? `<div class="card row" style="margin-bottom:1rem;align-items:center;gap:1rem">
+        ${ledger.ok ? '<span class="badge ok">Sales ledger verified</span>' : '<span class="badge danger">Sales ledger check failed</span>'}
+        <span class="small muted">${ledger.events} events in an unbroken hash chain${ledger.bad_hash || ledger.broken_links ? ` (broken from event ${ledger.first_bad_seq})` : ''};
+          net sales ${money(ledger.ledger_net_cents)} in the ledger and ${money(ledger.sales_net_cents)} in sales${ledger.sales_missing_events ? `; ${ledger.sales_missing_events} sales missing` : ''}.</span></div>` : '';
+    el.innerHTML = `${ledgerCard}<p class="muted small">Every price change, refund, void, discount approval, cash movement, staff and settings change. Entries cannot be edited or deleted.</p>
       <div class="table-wrap"><table><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Details</th></tr></thead>
       <tbody>${rows.map((r) => `<tr><td style="white-space:nowrap">${esc(fmtDateTime(r.created_at))}</td><td>${esc(r.actor_name)}</td>
         <td><code>${esc(r.action)}</code></td><td class="small muted">${esc(describe(r.details))}</td></tr>`).join('')}</tbody></table></div>`;

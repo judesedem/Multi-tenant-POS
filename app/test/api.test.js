@@ -106,8 +106,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -3537,4 +3537,77 @@ test('hardware: supported list, devices found by themselves, ESC/POS receipts, d
   const reg = (await call('/registers/status', { token: A.token })).data.registers.find((r) => r.id === A.register);
   assert.equal(reg.hardware.devices[0].name, 'TM-T20III');
   assert.equal((await call(`/registers/${A.register}/hardware`, { method: 'POST', token: A.token, body: { devices: 'x' } })).status, 400);
+});
+
+// ---------------------------------------------------------------- TE-02 event-based sales ledger
+
+test('sales ledger: every sale, refund, payment outcome and void is an append-only, hash-chained event', async () => {
+  // A fresh business (other tests move sales back in time to build history).
+  const R = { slug: `test-r-${run}`, email: `owner-r-${run}@example.test` };
+  await signup(R);
+  assert.equal((await call('/shifts/open', { token: R.token, method: 'POST', body: { register_id: R.register, opening_float_cents: 0 } })).status, 201);
+  const before = (await call('/sales/ledger/verify', { token: R.token })).data;
+  assert.equal(before.ok, true, JSON.stringify(before));
+
+  const sale = await call('/sales', { token: R.token, method: 'POST', body: { idempotency_key: crypto.randomUUID(), register_id: R.register,
+    lines: [{ product_id: R.product, qty: 2 }], payments: [{ method: 'cash', amount_cents: 100000 }] } });
+  assert.equal(sale.status, 201, JSON.stringify(sale.data));
+  const refund = await call(`/sales/${sale.data.id}/refund`, { token: R.token, method: 'POST',
+    body: { register_id: R.register, method: 'cash', reason: 'Changed mind', lines: [{ line_id: sale.data.lines[0].id, qty: 1 }] } });
+  assert.equal(refund.status, 201, JSON.stringify(refund.data));
+  assert.equal((await call('/sales/void', { token: R.token, method: 'POST', body: { register_id: R.register, reason: 'Customer left', total_cents: 900 } })).status, 204);
+
+  const feed = (await call(`/sales/ledger?after=${before.events}`, { token: R.token })).data;
+  const types = feed.events.map((e) => e.event_type);
+  assert.deepEqual(types, ['sale.completed', 'refund.completed', 'basket.voided']);
+  const [s, r, v] = feed.events;
+  assert.equal(s.seq, before.events + 1, 'gapless per-business sequence');
+  assert.equal(s.sale_id, sale.data.id);
+  assert.equal(s.amount_cents, sale.data.total_cents);
+  assert.equal(s.payload.lines[0].qty, 2, 'written at commit, with its lines');
+  assert.equal(s.payload.payments[0].method, 'cash');
+  assert.equal(s.payload.customer_email, undefined, 'no personal data in the ledger');
+  assert.equal(r.amount_cents, refund.data.total_cents);
+  assert.ok(r.amount_cents < 0);
+  assert.equal(r.payload.original_sale_id, sale.data.id);
+  assert.equal(v.payload.reason, 'Customer left');
+  assert.equal(v.register_id, R.register);
+  assert.equal(feed.next, v.seq);
+
+  // A payment outcome after the sale (an offline card captured later) is its own event.
+  const pay = (await adminPool.query('SELECT id FROM payments WHERE sale_id = $1', [sale.data.id])).rows[0];
+  await adminPool.query("UPDATE payments SET capture_status = 'pending' WHERE id = $1", [pay.id]);
+  await adminPool.query("UPDATE payments SET capture_status = 'captured' WHERE id = $1", [pay.id]);
+  const after = (await call(`/sales/ledger?after=${v.seq}`, { token: R.token })).data.events;
+  assert.deepEqual(after.map((e) => e.event_type), ['payment.captured']);
+
+  // Reports and the ledger agree; the chain is intact.
+  const ok = (await call('/sales/ledger/verify', { token: R.token })).data;
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(ok.ledger_net_cents, ok.sales_net_cents);
+  assert.equal(ok.events, before.events + 4);
+
+  // Append-only: the application cannot write, change or remove events, nor call the internals.
+  await assert.rejects(withTenant(R.id, (c) => c.query('UPDATE sales_ledger SET amount_cents = 0 WHERE sale_id = $1', [sale.data.id])), /permission denied/);
+  await assert.rejects(withTenant(R.id, (c) => c.query('DELETE FROM sales_ledger WHERE sale_id = $1', [sale.data.id])), /permission denied/);
+  await assert.rejects(withTenant(R.id, (c) => c.query(
+    "SELECT ledger_append($1, 'sale.completed', NULL, NULL, NULL, 1, now(), '{}')", [B.id])), /permission denied/);
+  await assert.rejects(withTenant(R.id, (c) => c.query('UPDATE sales SET total_cents = 1 WHERE id = $1', [sale.data.id])), /record a refund instead/);
+  await assert.rejects(withTenant(R.id, (c) => c.query('UPDATE payments SET amount_cents = 1 WHERE sale_id = $1', [sale.data.id])), /record a refund instead/);
+  // Each business sees only its own events.
+  const bSales = new Set((await adminPool.query('SELECT id FROM sales WHERE tenant_id = $1', [B.id])).rows.map((x) => x.id));
+  assert.ok(!(await call('/sales/ledger?limit=1000', { token: R.token })).data.events.some((e) => bSales.has(e.sale_id)));
+
+  // An edit behind the application's back (even by the database owner) breaks the chain and is found.
+  await adminPool.query('UPDATE sales_ledger SET amount_cents = amount_cents + 100 WHERE tenant_id = $1 AND seq = $2', [R.id, s.seq]);
+  try {
+    const bad = (await call('/sales/ledger/verify', { token: R.token })).data;
+    assert.equal(bad.ok, false);
+    assert.equal(bad.first_bad_seq, s.seq);
+    assert.equal(bad.bad_hash, 1);
+    assert.notEqual(bad.ledger_net_cents, bad.sales_net_cents);
+  } finally {
+    await adminPool.query('UPDATE sales_ledger SET amount_cents = amount_cents - 100 WHERE tenant_id = $1 AND seq = $2', [R.id, s.seq]);
+  }
+  assert.equal((await call('/sales/ledger/verify', { token: R.token })).data.ok, true);
 });
