@@ -34,6 +34,7 @@ import { readSecret, weakSecret } from '../src/secrets.js';
 import { config, dbSsl } from '../src/config.js';
 import { encryptBackup, decryptBackup, masterKey } from '../src/backupCrypto.js';
 import pg from 'pg';
+import { pruneIdempotencyKeys } from '../src/idempotency.js';
 import net from 'node:net';
 import { SUPPORTED_HARDWARE, matchUsb } from '../public/shared/hardware.js';
 import { createHelper, detectDevices, discoverNetwork, encodeReceipt, layout, toAscii, encodeDisplay, CMD } from '../helper/tillcloud-helper.mjs';
@@ -106,8 +107,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -3610,4 +3611,71 @@ test('sales ledger: every sale, refund, payment outcome and void is an append-on
     await adminPool.query('UPDATE sales_ledger SET amount_cents = amount_cents - 100 WHERE tenant_id = $1 AND seq = $2', [R.id, s.seq]);
   }
   assert.equal((await call('/sales/ledger/verify', { token: R.token })).data.ok, true);
+});
+
+// ---------------------------------------------------------------- TE-03 idempotency keys on all write APIs
+
+test('idempotency keys: a retried write is applied once and answered with the first result', async () => {
+  const send = (token, path, body, key, method = 'POST') => fetch(`${base}/api${path}`, { method,
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(key ? { 'Idempotency-Key': key } : {}) },
+    body: JSON.stringify(body) });
+  const count = async (sku) => (await adminPool.query('SELECT count(*)::int AS n FROM products WHERE tenant_id = $1 AND sku = $2', [A.id, sku])).rows[0].n;
+  const key = crypto.randomUUID();
+  const product = { name: 'Retry widget', sku: `IDEM-${run}`, price: '3.00' };
+
+  const first = await send(A.token, '/products', product, key);
+  assert.equal(first.status, 201);
+  const firstBody = await first.json();
+  assert.equal(first.headers.get('idempotent-replayed'), null);
+  const again = await send(A.token, '/products', product, key);
+  assert.equal(again.status, 201);
+  assert.equal(again.headers.get('idempotent-replayed'), 'true');
+  assert.deepEqual(await again.json(), firstBody, 'the first result, not a second product');
+  assert.equal(await count(product.sku), 1);
+  // Without a key the write is not protected (the duplicate SKU is refused by the route itself).
+  assert.equal((await send(A.token, '/products', product)).status, 409);
+
+  // The same key for a different request is refused.
+  assert.equal((await send(A.token, '/products', { ...product, name: 'Other' }, key)).status, 422);
+  assert.equal((await send(A.token, '/products', product, 'short')).status, 400);
+  // Keys belong to the caller: another business's identical key is independent.
+  const S = { slug: `test-s-${run}`, email: `owner-s-${run}@example.test` };
+  await signup(S);
+  const bFirst = await send(S.token, '/products', product, key);
+  assert.equal(bFirst.status, 201, await bFirst.clone().text());
+  assert.equal(bFirst.headers.get('idempotent-replayed'), null);
+
+  // Client errors are replayed; errors a retry may fix (permissions, conflicts, server errors) are not kept.
+  const badKey = crypto.randomUUID();
+  assert.equal((await send(A.token, '/products', { name: '' }, badKey)).status, 400);
+  assert.equal((await send(A.token, '/products', { name: '' }, badKey)).headers.get('idempotent-replayed'), 'true');
+  const conflictKey = crypto.randomUUID();
+  assert.equal((await send(A.token, '/products', product, conflictKey)).status, 409);
+  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM idempotency_keys WHERE key = $1', [conflictKey])).rows[0].n, 0);
+
+  // A retry while the first attempt is still running waits; an attempt abandoned by a crashed instance is taken over.
+  const member = (await call('/auth/me', { token: A.token })).data.user.member_id
+    || (await adminPool.query('SELECT m.id FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.tenant_id = $1 AND u.email = $2', [A.id, A.email])).rows[0].id;
+  const busyKey = crypto.randomUUID();
+  const busy = { name: 'Busy widget', sku: `IDEM2-${run}`, price: '1.00' };
+  const hash = crypto.createHash('sha256').update(`POST /api/products\n`).update(JSON.stringify(busy)).digest('hex');
+  await adminPool.query(`INSERT INTO idempotency_keys (scope, key, tenant_id, method, path, request_hash) VALUES ($1, $2, $3, 'POST', '/api/products', $4)`,
+    [`member:${member}`, busyKey, A.id, hash]);
+  const waiting = await send(A.token, '/products', busy, busyKey);
+  assert.equal(waiting.status, 409);
+  assert.equal(waiting.headers.get('retry-after'), '1');
+  await adminPool.query("UPDATE idempotency_keys SET created_at = now() - interval '2 minutes' WHERE key = $1", [busyKey]);
+  assert.equal((await send(A.token, '/products', busy, busyKey)).status, 201);
+  assert.equal((await send(A.token, '/products', busy, busyKey)).headers.get('idempotent-replayed'), 'true');
+
+  // Updates and deletes too.
+  const putKey = crypto.randomUUID();
+  const put1 = await send(A.token, `/products/${firstBody.id}`, { ...product, price: '4.00' }, putKey, 'PUT');
+  assert.equal(put1.status, 200, await put1.clone().text());
+  assert.equal((await send(A.token, `/products/${firstBody.id}`, { ...product, price: '4.00' }, putKey, 'PUT')).headers.get('idempotent-replayed'), 'true');
+
+  // Kept for a day.
+  await adminPool.query("UPDATE idempotency_keys SET created_at = now() - interval '25 hours' WHERE key = $1", [key]);
+  assert.ok(await pruneIdempotencyKeys() >= 1);
+  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM idempotency_keys WHERE key = $1', [key])).rows[0].n, 0);
 });

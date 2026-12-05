@@ -15,20 +15,42 @@ export class NetworkError extends Error {
   }
 }
 
-export async function api(path, { method = 'GET', body, raw = false } = {}) {
+const WRITES = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+/** A random key; randomUUID needs HTTPS or localhost, getRandomValues works everywhere. */
+export const newKey = () => crypto.randomUUID?.() || [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+
+export async function api(path, { method = 'GET', body, raw = false, idempotencyKey } = {}) {
+  // TE-03: every write carries an Idempotency-Key. If the network drops the
+  // response, the write is retried with the same key and the server answers
+  // with the first result instead of doing it again.
+  const write = WRITES.has(method);
+  const key = write ? idempotencyKey || newKey() : null;
   let res;
-  try {
-    res = await fetch(`/api${path}`, {
-      method,
-      headers: {
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}),
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-  } catch {
-    setOnline(false);
-    throw new NetworkError();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await fetch(`/api${path}`, {
+        method,
+        headers: {
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}),
+          ...(key ? { 'Idempotency-Key': key } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      // The first attempt may still be running on the server: wait for its result.
+      if (key && res.status === 409 && res.headers.get('Retry-After') && attempt < 5) {
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
+      }
+      break;
+    } catch {
+      if (write && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        continue;
+      }
+      setOnline(false);
+      throw new NetworkError();
+    }
   }
   setOnline(true);
   if (raw && res.ok) return res;
@@ -118,7 +140,7 @@ export async function flushQueue() {
     let q = queuedSales();
     while (q.length) {
       try {
-        await api('/sales', { method: 'POST', body: q[0] });
+        await api('/sales', { method: 'POST', body: q[0], idempotencyKey: q[0].idempotency_key });
         sent++;
       } catch (err) {
         if (err.network) break;
