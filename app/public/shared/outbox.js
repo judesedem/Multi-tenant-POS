@@ -37,6 +37,20 @@ export function classify({ network = false, status = 0, retryAfter = false } = {
   return 'retry';
 }
 
+/**
+ * F3 (docs/failure-analysis.md): whether a sale the till tried to send online
+ * should be kept on the device instead. Anything that is not a verdict on the
+ * sale qualifies: no connection, no answer in time, the server busy or
+ * failing (5xx, 429, 408), or the first attempt still running. The sale
+ * carries its idempotency key, so if the server did record it, the sync gets
+ * that sale back rather than making a second. Signed out or locked (401) is
+ * not queued: the cashier signs in again first.
+ */
+export function queueAfterOnlineFailure({ network = false, status = 0, retryAfter = false } = {}) {
+  if (status === 401) return false;
+  return classify({ network, status, retryAfter }) === 'retry';
+}
+
 /** A new outbox entry for a sale payload (which carries its idempotency key). */
 export function newEntry(payload, tenantId, now = Date.now()) {
   return {
