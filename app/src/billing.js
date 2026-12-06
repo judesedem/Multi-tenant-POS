@@ -71,12 +71,19 @@ export function overLimits(plan, used) {
 // provider's would be, so reconciliation (US-1106) can compare the two.
 export const gateway = {
   decline: false,
-  async charge(amountCents, { tenantId = null, description = '' } = {}) {
+  // F6: idempotencyKey, as a real provider takes one: the same key returns
+  // the first charge instead of charging again (a retry after our commit failed).
+  async charge(amountCents, { tenantId = null, description = '', idempotencyKey = null } = {}) {
     if (amountCents <= 0) return { ok: true, reference: null };
+    if (idempotencyKey) {
+      const prior = (await adminPool.query('SELECT reference FROM gateway_charges WHERE idempotency_key = $1', [idempotencyKey])).rows[0];
+      if (prior) return { ok: true, reference: prior.reference, replayed: true };
+    }
     if (gateway.decline) return { ok: false, error: 'Card declined' };
     const reference = `MOCK-SUB-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-    await adminPool.query('INSERT INTO gateway_charges (reference, tenant_id, amount_cents, description) VALUES ($1, $2, $3, $4)',
-      [reference, tenantId, amountCents, description]);
+    await adminPool.query(
+      'INSERT INTO gateway_charges (reference, tenant_id, amount_cents, description, idempotency_key) VALUES ($1, $2, $3, $4, $5)',
+      [reference, tenantId, amountCents, description, idempotencyKey]);
     return { ok: true, reference };
   },
 };
@@ -120,13 +127,17 @@ export function previewChange(tenant, plans, code, used, now = new Date()) {
 }
 
 /** Makes a plan change in the caller's transaction. */
-export async function changePlan(client, code, now = new Date()) {
-  const tenant = (await client.query('SELECT * FROM tenants FOR UPDATE')).rows[0];
+export async function changePlan(client, code, now = new Date(), { idempotencyKey = null } = {}) {
+  // F6: NO KEY UPDATE, not UPDATE: it still keeps two plan changes apart, but
+  // lets sales go on inserting rows that reference the business (their foreign
+  // key check takes KEY SHARE, which FOR UPDATE would block).
+  const tenant = (await client.query('SELECT * FROM tenants FOR NO KEY UPDATE')).rows[0];
   const plans = (await client.query('SELECT * FROM plans ORDER BY sort_order')).rows;
   const change = previewChange(tenant, plans, code, await usage(client), now);
   if (change.kind === 'same') throw badRequest(`You are already on ${change.plan.name}`);
   if (change.blocked.length) throw new HttpError(409, change.blocked.join(' '), { blocked: change.blocked });
-  const charge = await gateway.charge(change.amount_due_cents, { tenantId: tenant.id, description: `${change.kind} ${code}` });
+  const charge = await gateway.charge(change.amount_due_cents, { tenantId: tenant.id, description: `${change.kind} ${code}`,
+    idempotencyKey: idempotencyKey && `plan:${tenant.id}:${idempotencyKey}` });
   if (!charge.ok) throw new HttpError(402, `Payment failed: ${charge.error}. Your plan has not changed.`);
   const inv = await invoice(client, { tenant, plan: change.plan, kind: change.kind === 'new' ? 'new' : 'proration', lines: change.lines,
     subtotal: change.subtotal_cents, credit: change.credit_applied_cents, start: now, end: change.period_end, charge });
@@ -147,22 +158,30 @@ export async function changePlan(client, code, now = new Date()) {
 export async function renewSubscriptions(now = new Date()) {
   const schedule = await retrySchedule();
   const reminders = [];
-  const out = await withAdmin(async (client) => {
-    const due = (await client.query(
-      `SELECT t.*, p.price_cents, p.name AS plan_name FROM tenants t JOIN plans p ON p.code = t.plan_code
-        WHERE t.subscription_status = 'active' AND t.current_period_end <= $1 FOR UPDATE OF t SKIP LOCKED`, [now])).rows;
-    const counts = { renewed: 0, canceled: 0, failed: 0 };
-    for (const t of due) {
+  const counts = { renewed: 0, canceled: 0, failed: 0 };
+  // F6: one business per transaction, so a slow payment provider holds one
+  // tenants row at a time rather than every business due this hour.
+  const dueIds = (await adminPool.query(
+    "SELECT id FROM tenants WHERE subscription_status = 'active' AND current_period_end <= $1 ORDER BY current_period_end", [now])).rows;
+  for (const { id } of dueIds) {
+    await withAdmin(async (client) => {
+      const t = (await client.query(
+        `SELECT t.*, p.price_cents, p.name AS plan_name FROM tenants t JOIN plans p ON p.code = t.plan_code
+          WHERE t.id = $1 AND t.subscription_status = 'active' AND t.current_period_end <= $2 FOR NO KEY UPDATE OF t SKIP LOCKED`, [id, now])).rows[0];
+      if (!t) return; // renewed meanwhile, or being renewed elsewhere
       if (t.cancel_at_period_end) {
         await client.query("UPDATE tenants SET subscription_status = 'canceled', canceled_at = $2 WHERE id = $1", [t.id, now]);
         counts.canceled++;
-        continue;
+        return;
       }
       // Normally back to back; after a long gap, the new period starts today.
       const start = new Date(t.current_period_end) < new Date(now - 31 * DAY) ? now : new Date(t.current_period_end);
       const end = addMonth(start);
       const credit = Math.min(t.account_credit_cents, t.price_cents);
-      const charge = await gateway.charge(t.price_cents - credit, { tenantId: t.id, description: `renewal ${t.plan_code}` });
+      // Keyed by the period being paid for: if this transaction fails after the
+      // charge, the next run gets the same charge back instead of a second one.
+      const charge = await gateway.charge(t.price_cents - credit, { tenantId: t.id, description: `renewal ${t.plan_code}`,
+        idempotencyKey: `renewal:${t.id}:${new Date(t.current_period_end).toISOString()}` });
       const retryAt = charge.ok ? null : new Date(now.getTime() + schedule[0] * DAY);
       const inv = await invoice(client, { tenant: t, plan: { code: t.plan_code }, kind: 'renewal', subtotal: t.price_cents,
         credit, start, end, charge, retryAt,
@@ -179,11 +198,10 @@ export async function renewSubscriptions(now = new Date()) {
         await systemAudit(client, t.id, 'billing.payment_failed', inv.id, { amount_cents: inv.amount_cents, error: charge.error, attempt: 1 });
         reminders.push({ tenantId: t.id, inv, retryAt, finalAt: dunningEnd(now, schedule) });
       }
-    }
-    return counts;
-  });
+    }).catch((err) => console.error('[billing] renewal failed', id, err));
+  }
   for (const r of reminders) await remind(r).catch((err) => console.error('[billing] reminder failed', err));
-  return out;
+  return counts;
 }
 
 // ---------------------------------------------------------------- dunning (US-1105)
@@ -264,7 +282,9 @@ export async function runDunning(now = new Date(), { invoiceId = null } = {}) {
         ORDER BY i.next_retry_at FOR UPDATE OF i SKIP LOCKED`, [now, invoiceId])).rows;
     const counts = { recovered: 0, retrying: 0, suspended: 0 };
     for (const inv of due) {
-      const charge = await gateway.charge(inv.amount_cents, { tenantId: inv.tenant_id, description: `retry ${inv.id}` });
+      // Keyed by attempt: a retry whose result was not recorded gets the same charge back.
+      const charge = await gateway.charge(inv.amount_cents, { tenantId: inv.tenant_id, description: `retry ${inv.id}`,
+        idempotencyKey: `retry:${inv.id}:${inv.attempts}` });
       if (charge.ok) {
         await recovered(client, inv, charge.reference);
         mails.push({ tenantId: inv.tenant_id, inv, recovered: true });
@@ -304,10 +324,11 @@ export const sendRecoveredMail = (inv) => remind({ tenantId: inv.tenant_id, inv,
   .catch((err) => console.error('[billing] receipt failed', err));
 
 /** The business pays a failed invoice now (Settings → Plan & billing). */
-export async function payInvoice(client, id, actor) {
+export async function payInvoice(client, id, actor, { idempotencyKey = null } = {}) {
   const inv = (await client.query("SELECT * FROM subscription_invoices WHERE id = $1 FOR UPDATE", [id])).rows[0];
   if (!inv || inv.status !== 'failed') throw badRequest('There is no unpaid invoice with that id');
-  const charge = await gateway.charge(inv.amount_cents, { tenantId: inv.tenant_id, description: `paid by business ${inv.id}` });
+  const charge = await gateway.charge(inv.amount_cents, { tenantId: inv.tenant_id, description: `paid by business ${inv.id}`,
+    idempotencyKey: idempotencyKey && `pay:${inv.id}:${idempotencyKey}` });
   if (!charge.ok) {
     await client.query('UPDATE subscription_invoices SET last_error = $2 WHERE id = $1', [id, charge.error]);
     throw new HttpError(402, `Payment failed: ${charge.error}. Try another card.`);
