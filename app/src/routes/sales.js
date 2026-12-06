@@ -12,6 +12,7 @@ import { moveStock, sendLowStockAlert, alertRecipients } from '../inventory.js';
 
 const router = Router();
 const METHODS = ['cash', 'card', 'mobile_money', 'other'];
+const CAPTURE_WAIT_MS = 3000;
 
 async function nextReceiptNo(client) {
   const { receipt_seq: seq } = (await client.query('UPDATE tenants SET receipt_seq = receipt_seq + 1 RETURNING receipt_seq')).rows[0];
@@ -315,7 +316,12 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
   // US-903: try to capture offline card payments straight away; the
   // background job retries any the gateway could not take yet.
-  if (pendingCapture) await capturePending({ saleId: result.id }).catch(() => {});
+  // F5: a slow gateway does not hold up the answer to the till: wait at most
+  // CAPTURE_WAIT_MS, and let the capture finish (or the job retry it) after.
+  if (pendingCapture) {
+    const capture = capturePending({ saleId: result.id }).catch(() => {});
+    await Promise.race([capture, new Promise((r) => { setTimeout(r, CAPTURE_WAIT_MS).unref(); })]);
+  }
   const sale = await tx(req, (client) => loadSale(client, result.id));
   res.status(result.replayed ? 200 : 201).json({ ...sale, replayed: result.replayed });
 });

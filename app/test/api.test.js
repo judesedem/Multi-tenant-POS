@@ -9,7 +9,8 @@ import { runJob, every, stopJobs, holder as jobHolder, jobStats } from '../src/j
 import { migrate } from '../src/migrate.js';
 import { outbox } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
-import { acquirer, capturePending } from '../src/acquirer.js';
+import { acquirer, capturePending, captureKey, CAPTURE_LEASE_SECONDS } from '../src/acquirer.js';
+import { provider as momoProvider, reconcilePending } from '../src/momo.js';
 import { deliverDue, checkUrl, LEASE_SECONDS } from '../src/webhooks.js';
 import { deliverCampaigns } from '../src/campaigns.js';
 import { smsOutbox } from '../src/sms.js';
@@ -4095,4 +4096,107 @@ test('F4: a job never overlaps itself, and a singleton job runs on one instance 
   } finally {
     await adminPool.query('DELETE FROM job_leases WHERE name = $1', [name]);
   }
+});
+
+// ---------------------------------------------------------------- F5 card capture and momo reconciliation (docs/failure-analysis.md)
+
+test('F5: an offline card is captured once, even when the result of the first capture was lost', async () => {
+  await adminPool.query('UPDATE tenants SET offline_card_limit_cents = 5000 WHERE id = $1', [A.id]);
+  const offlineCard = async () => {
+    acquirer.down = true; // so the sale syncs with its card still to capture
+    try {
+      const r = await call('/sales', { token: A.token, method: 'POST', body: { idempotency_key: crypto.randomUUID(), register_id: A.register,
+        offline: true, sold_at: new Date().toISOString(), lines: [{ product_id: A.product, qty: 1 }],
+        payments: [{ method: 'card', amount_cents: 1100, reference: 'VISA •••• 4242', offline_card: true }] } });
+      assert.equal(r.status, 201, JSON.stringify(r.data));
+      assert.equal(r.data.payments[0].capture_status, 'pending');
+      return r.data;
+    } finally {
+      acquirer.down = false;
+    }
+  };
+  const payment = async (saleId) => (await adminPool.query('SELECT * FROM payments WHERE sale_id = $1', [saleId])).rows[0];
+
+  // The acquirer charged the card, but its answer never came back (timeout, lost connection, instance stopped).
+  const sale = await offlineCard();
+  const real = acquirer.capture;
+  acquirer.capture = async function (args) { await real.call(this, args); throw new Error('Connection reset'); };
+  const before = acquirer.charged;
+  try {
+    assert.equal((await capturePending({ saleId: sale.id })).waiting, 1);
+  } finally {
+    acquirer.capture = real;
+  }
+  assert.equal(acquirer.charged, before + 1);
+  let p = await payment(sale.id);
+  assert.equal(p.capture_status, 'pending');
+  assert.equal(p.capture_lease_until, null);
+  // The retry sends the same idempotency key: the acquirer returns the first capture, no second charge.
+  assert.equal((await capturePending({ saleId: sale.id })).captured, 1);
+  assert.equal(acquirer.charged, before + 1, 'charged once');
+  p = await payment(sale.id);
+  assert.equal(p.capture_status, 'captured');
+  assert.equal(p.reference, acquirer.captures.get(captureKey(p.id)).reference);
+
+  // A capture in progress elsewhere (a live lease) is left alone; once the lease lapses, it is retried.
+  const other = await offlineCard();
+  const id = (await payment(other.id)).id;
+  await adminPool.query('UPDATE payments SET capture_lease_until = now() + make_interval(secs => $2) WHERE id = $1', [id, CAPTURE_LEASE_SECONDS]);
+  assert.equal((await capturePending({ saleId: other.id })).captured, 0);
+  await adminPool.query("UPDATE payments SET capture_lease_until = now() - interval '1 second' WHERE id = $1", [id]);
+  assert.equal((await capturePending({ saleId: other.id })).captured, 1);
+
+  // While the acquirer is being called, no transaction is open.
+  const third = await offlineCard();
+  let openTx = null;
+  acquirer.capture = async function (args) {
+    // Another session can lock the payment row at once: nothing holds it.
+    const c = await adminPool.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query('SELECT id FROM payments WHERE sale_id = $1 FOR UPDATE NOWAIT', [third.id]);
+      openTx = 0;
+    } catch (err) {
+      openTx = err.code;
+    } finally {
+      await c.query('ROLLBACK');
+      c.release();
+    }
+    return real.call(this, args);
+  };
+  try {
+    assert.equal((await capturePending({ saleId: third.id })).captured, 1);
+  } finally {
+    acquirer.capture = real;
+  }
+  assert.equal(openTx, 0, 'no lock on payments is held during the call');
+});
+
+test('F5: mobile money reconciliation asks the provider outside any transaction, and one failed lookup does not stop the rest', async () => {
+  const insert = (ref) => adminPool.query(
+    `INSERT INTO momo_requests (tenant_id, store_id, register_id, provider, provider_ref, phone, amount_cents, currency, status, created_at)
+     VALUES ($1, $2, $3, 'mock_momo', $4, '+233200000001', 500, 'USD', 'pending', now() - interval '2 minutes') RETURNING id`,
+    [A.id, A.store, A.register, ref]).then((r) => r.rows[0].id);
+  const broken = `f5-broken-${run}`;
+  const fine = `f5-fine-${run}`;
+  await insert(broken);
+  const fineId = await insert(fine);
+  const real = momoProvider.getStatus;
+  momoProvider.getStatus = async (ref) => {
+    if (ref === broken) throw new Error('Provider timed out');
+    if (ref === fine) {
+      const busy = (await adminPool.query(
+        "SELECT count(*)::int AS n FROM pg_stat_activity WHERE state = 'idle in transaction' AND query ILIKE '%momo_requests%' AND pid <> pg_backend_pid()")).rows[0].n;
+      assert.equal(busy, 0, 'no transaction is left open on momo_requests while the provider is asked');
+      return { status: 'successful' };
+    }
+    return real.call(momoProvider, ref);
+  };
+  try {
+    assert.ok(await reconcilePending() >= 1);
+  } finally {
+    momoProvider.getStatus = real;
+  }
+  assert.equal((await adminPool.query('SELECT status FROM momo_requests WHERE id = $1', [fineId])).rows[0].status, 'successful');
+  assert.equal((await adminPool.query('SELECT status FROM momo_requests WHERE provider_ref = $1', [broken])).rows[0].status, 'pending');
 });
