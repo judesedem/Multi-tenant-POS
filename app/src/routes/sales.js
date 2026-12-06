@@ -293,7 +293,9 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
         intent = (await client.query('SELECT * FROM card_payment_intents WHERE id = $1 FOR UPDATE', [uuid(p.intent_id, 'intent_id')])).rows[0];
         if (!intent) throw badRequest('That card payment was not found');
         if (intent.status !== 'succeeded') {
-          throw new HttpError(402, intent.status === 'processing' ? 'The card payment has not been approved yet' : `The card payment was not approved${intent.failure_reason ? `: ${intent.failure_reason}` : ''}`);
+          throw new HttpError(402, intent.status === 'processing' ? 'The card payment has not been approved yet'
+            : ['refunding', 'refunded'].includes(intent.status) ? 'That card payment was not used in time and has been refunded to the customer'
+              : `The card payment was not approved${intent.failure_reason ? `: ${intent.failure_reason}` : ''}`);
         }
         if (intent.sale_id) throw conflict('That card payment has already been used for another sale');
         if (intent.register_id !== registerId) throw badRequest('That card payment was taken on another register');

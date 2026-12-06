@@ -86,10 +86,14 @@ export const gateway = {
     if (pi && pi.status !== 'succeeded') pi.status = 'canceled';
     return pi;
   },
-  async refund(intentId) {
+  // idempotencyKey, as Stripe takes one: the same key returns the first refund.
+  async refund(intentId, { idempotencyKey = null } = {}) {
+    if (this.down) throw new Error('The card gateway cannot be reached');
+    const prior = idempotencyKey && this.refunds.find((r) => r.idempotency_key === idempotencyKey);
+    if (prior) return prior;
     const pi = this.intents.get(intentId);
     if (!pi || pi.status !== 'succeeded') throw new Error('Only a completed payment can be refunded');
-    const re = { id: id('re'), payment_intent: intentId, amount: pi.amount, status: 'succeeded' };
+    const re = { id: id('re'), payment_intent: intentId, amount: pi.amount, status: 'succeeded', idempotency_key: idempotencyKey };
     this.refunds.push(re);
     return re;
   },
@@ -130,15 +134,28 @@ export async function applyGatewayState(obj) {
  * A card was charged but no sale was made with it (the till closed, the sale
  * was abandoned): refund it after 30 minutes so nobody pays for nothing.
  */
+export const REFUND_CLAIM_SECONDS = 120;
+export const refundKey = (intentId) => `tillcloud-orphan-refund-${intentId}`;
+
 export async function refundOrphans(minutes = 30) {
+  // F10: claim first, in one statement. A sale holding the intent (FOR UPDATE)
+  // is skipped; a sale that comes after sees 'refunding' and is refused. A
+  // claim left by a run that stopped is taken over after REFUND_CLAIM_SECONDS
+  // and retried with the same key, so the gateway never refunds twice. A claim
+  // is never handed back to 'succeeded': the money may already be on its way back.
   const rows = (await adminPool.query(
-    `SELECT * FROM card_payment_intents WHERE status = 'succeeded' AND sale_id IS NULL
-        AND updated_at < now() - make_interval(mins => $1)`, [minutes])).rows;
+    `UPDATE card_payment_intents i SET status = 'refunding', updated_at = now()
+       FROM (SELECT id FROM card_payment_intents
+              WHERE sale_id IS NULL
+                AND (status = 'succeeded' AND updated_at < now() - make_interval(mins => $1)
+                     OR status = 'refunding' AND updated_at < now() - make_interval(secs => $2))
+              ORDER BY updated_at LIMIT 100 FOR UPDATE SKIP LOCKED) due
+      WHERE i.id = due.id RETURNING i.*`, [minutes, REFUND_CLAIM_SECONDS])).rows;
   let refunded = 0;
   for (const r of rows) {
     try {
-      await gateway.refund(r.gateway_ref);
-      await adminPool.query("UPDATE card_payment_intents SET status = 'refunded', failure_reason = 'No sale was completed; refunded automatically', updated_at = now() WHERE id = $1", [r.id]);
+      await gateway.refund(r.gateway_ref, { idempotencyKey: refundKey(r.id) });
+      await adminPool.query("UPDATE card_payment_intents SET status = 'refunded', failure_reason = 'No sale was completed; refunded automatically', updated_at = now() WHERE id = $1 AND status = 'refunding'", [r.id]);
       refunded++;
     } catch (err) {
       console.error('[cards] refund failed', r.gateway_ref, err.message);
