@@ -12,9 +12,10 @@ export class ApiError extends Error {
 }
 
 export class NetworkError extends Error {
-  constructor() {
-    super('No connection to the server');
+  constructor({ timedOut = false } = {}) {
+    super(timedOut ? 'The server did not answer in time' : 'No connection to the server');
     this.network = true;
+    this.timedOut = timedOut;
   }
 }
 
@@ -22,7 +23,7 @@ const WRITES = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 /** A random key; randomUUID needs HTTPS or localhost, getRandomValues works everywhere. */
 export const newKey = () => crypto.randomUUID?.() || [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
 
-export async function api(path, { method = 'GET', body, raw = false, idempotencyKey } = {}) {
+export async function api(path, { method = 'GET', body, raw = false, idempotencyKey, timeoutMs } = {}) {
   // TE-03: every write carries an Idempotency-Key. If the network drops the
   // response, the write is retried with the same key and the server answers
   // with the first result instead of doing it again.
@@ -39,6 +40,8 @@ export async function api(path, { method = 'GET', body, raw = false, idempotency
           ...(key ? { 'Idempotency-Key': key } : {}),
         },
         body: body !== undefined ? JSON.stringify(body) : undefined,
+        // F3: a caller that cannot wait (the till at checkout) gives up after timeoutMs.
+        ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
       });
       // The first attempt may still be running on the server: wait for its result.
       if (key && res.status === 409 && res.headers.get('Retry-After') && attempt < 5) {
@@ -46,7 +49,9 @@ export async function api(path, { method = 'GET', body, raw = false, idempotency
         continue;
       }
       break;
-    } catch {
+    } catch (err) {
+      // No answer in time: the server is reachable but stuck. Don't retry here; the caller decides.
+      if (err?.name === 'TimeoutError') throw new NetworkError({ timedOut: true });
       if (write && attempt < 2) {
         await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
         continue;

@@ -3,6 +3,7 @@
 import { hardware } from '../hardware.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '/shared/calc.js';
 import { api, newKey, enqueueSale } from '../api.js';
+import { queueAfterOnlineFailure } from '/shared/outbox.js';
 import { getSnapshot, setSnapshot } from '../localStore.js';
 import { pickModifiers } from '../modifierPicker.js';
 import { state, can, currentRegister, setRegister, tenantKey, storeName } from '../state.js';
@@ -10,6 +11,9 @@ import {
   esc, money, toCents, fromCents, modal, toast, errorToast, withApproval, receiptHtml, printReceipt,
   methodName, confirmDialog,
 } from '../ui.js';
+
+// F3: how long a checkout waits for the server before keeping the sale on the device.
+const SALE_TIMEOUT_MS = 8000;
 
 let cleanup = [];
 
@@ -815,18 +819,21 @@ export async function render(root) {
     };
     let sale;
     try {
-      sale = await withApproval((pin) => api('/sales', { method: 'POST', body: { ...payload, approval_pin: pin } }), 'this discount');
+      // F3: a checkout never hangs: after SALE_TIMEOUT_MS the sale is kept on the device instead.
+      sale = await withApproval((pin) => api('/sales', { method: 'POST', body: { ...payload, approval_pin: pin }, timeoutMs: SALE_TIMEOUT_MS }), 'this discount');
     } catch (err) {
-      if (!err.network) throw err;
+      // F3: no connection, no answer, or the server busy or failing: keep the sale on this device.
+      if (!queueAfterOnlineFailure({ network: err.network, status: err.status, retryAfter: err.retryAfter })) throw err;
       // US-903: cards offline only within the business's limit; they are charged when back online.
-      const cardCents = payments.filter((p) => p.method === 'card').reduce((t2, p) => t2 + p.amount_cents, 0);
+      // A card the terminal already approved (an intent) is not an offline card: the sync links that payment.
+      const cardCents = payments.filter((p) => p.method === 'card' && !p.intent_id).reduce((t2, p) => t2 + p.amount_cents, 0);
       const limit = state.me.tenant.offline_card_limit_cents || 0;
       if (cardCents && !limit) throw new Error('Card payments need a connection. Take cash, or try again when back online.');
       if (cardCents > limit) throw new Error(`Offline, cards are accepted up to ${money(limit)} per sale. Take the rest in cash.`);
       if (payments.some((p) => p.method === 'mobile_money' && !p.reference)) {
         throw new Error('Mobile money needs a connection. Take cash, or type the reference of a payment already made.');
       }
-      payload.payments = payments.map((p) => (p.method === 'card' ? { ...p, offline_card: true } : p));
+      payload.payments = payments.map((p) => (p.method === 'card' && !p.intent_id ? { ...p, offline_card: true } : p));
       // Points are checked against the live balance, so they need a connection.
       if (payload.redeem_points) throw new Error('Using points needs a connection. Tap "Don\'t use points" to sell offline.');
       // TE-06: record the price each line was sold at. If the price changes
@@ -843,7 +850,7 @@ export async function render(root) {
         payments: settled.payments, offline_pending: true,
         customer_name: basket.customer?.name, loyalty_discount_cents: 0,
       };
-      toast('Offline: sale saved and will sync automatically', '');
+      toast(err.network && !err.timedOut ? 'Offline: sale saved and will sync automatically' : 'The server is not answering: sale saved on this device and will sync automatically', '');
     }
     // Keep the tiles' stock counts roughly current until the catalog reloads.
     for (const l of payload.lines) {

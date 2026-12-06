@@ -46,7 +46,7 @@ import path from 'node:path';
 import { luhn, findPans, maskPans } from '../src/pci.js';
 import { lifecycle, readiness, drain } from '../src/lifecycle.js';
 import { record as recordMetric, flushMetrics, captureError, fingerprint, percentile } from '../src/observability.js';
-import { backoffMs, classify as classifySync, newEntry, afterRetry, due as dueEntries, nextDueIn, BACKOFF_MAX_MS } from '../public/shared/outbox.js';
+import { backoffMs, classify as classifySync, newEntry, afterRetry, due as dueEntries, nextDueIn, BACKOFF_MAX_MS, queueAfterOnlineFailure } from '../public/shared/outbox.js';
 import { shellManifest } from '../src/offlineShell.js';
 import { gateway as cardGateway, signWebhook as signCardWebhook, verifyWebhook as verifyCardWebhook, refundOrphans } from '../src/cardGateway.js';
 
@@ -112,8 +112,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -3985,4 +3985,50 @@ test('F1: webhooks are sent with no database connection held, once each, and a s
     await call(`/webhook-endpoints/${ep.data.id}`, { token: A.token, method: 'DELETE' });
     receiver.close();
   }
+});
+
+// ---------------------------------------------------------------- F3 till falls back to its outbox (docs/failure-analysis.md)
+
+test('F3: the till keeps a sale on the device when the server is unreachable, busy or failing, not when it refuses it', () => {
+  for (const r of [{ network: true }, { status: 500 }, { status: 502 }, { status: 503 }, { status: 504 }, { status: 429 }, { status: 408 },
+    { status: 409, retryAfter: true }]) {
+    assert.equal(queueAfterOnlineFailure(r), true, JSON.stringify(r));
+  }
+  for (const r of [{ status: 400 }, { status: 401 }, { status: 402 }, { status: 403 }, { status: 404 }, { status: 409 }, { status: 422 }]) {
+    assert.equal(queueAfterOnlineFailure(r), false, JSON.stringify(r));
+  }
+});
+
+test('F3: a sale queued after the server already recorded it syncs to that sale; a terminal card in it is linked, not captured again', async () => {
+  const V = { slug: `test-v-${run}`, email: `owner-v-${run}@example.test` };
+  await signup(V);
+  const api = (path, method = 'GET', body) => call(path, { token: V.token, method, body });
+  cardGateway.webhookUrl = `${base}/api/card-webhooks/stripe`;
+  assert.equal((await api('/shifts/open', 'POST', { register_id: V.register, opening_float_cents: 0 })).status, 201);
+  const count = async (sql) => (await adminPool.query(sql, [V.id])).rows[0].n;
+
+  // The online attempt was recorded, but its answer was lost or late (timeout, 502 from the proxy).
+  const key = crypto.randomUUID();
+  const online = { register_id: V.register, idempotency_key: key, lines: [{ product_id: V.product, qty: 1 }],
+    payments: [{ method: 'cash', amount_cents: 1100 }] };
+  assert.equal((await api('/sales', 'POST', online)).status, 201);
+  // The till queued its own copy (offline, with the price it charged); the sync gets the same sale back.
+  const queued = await api('/sales', 'POST', { ...online, offline: true, lines: [{ product_id: V.product, qty: 1, unit_price_cents: 1000 }] });
+  assert.equal(queued.status, 200, JSON.stringify(queued.data));
+  assert.equal(queued.data.replayed, true);
+  assert.equal(await count('SELECT count(*)::int AS n FROM sales WHERE tenant_id = $1'), 1);
+
+  // A card the terminal approved, in a sale queued because the server did not answer.
+  assert.equal((await api('/card-payments/terminals', 'POST', { register_id: V.register, registration_code: 'sepia-cerulean-aqua' })).status, 201);
+  const pi = await api('/card-payments/intents', 'POST', { register_id: V.register, amount_cents: 1100 });
+  assert.equal((await api(`/card-payments/intents/${pi.data.id}/simulate`, 'POST', { outcome: 'approve' })).data.status, 'succeeded');
+  const synced = await api('/sales', 'POST', { register_id: V.register, idempotency_key: crypto.randomUUID(), offline: true,
+    lines: [{ product_id: V.product, qty: 1, unit_price_cents: 1000 }],
+    payments: [{ method: 'card', amount_cents: 1100, intent_id: pi.data.id, reference: 'VISA •••• 4242' }] });
+  assert.equal(synced.status, 201, JSON.stringify(synced.data));
+  const card = synced.data.payments.find((p) => p.method === 'card');
+  assert.match(card.reference, /^pi_/, 'paid by the approved intent');
+  assert.equal((await api(`/card-payments/intents/${pi.data.id}`)).data.sale_id, synced.data.id);
+  assert.equal(await count("SELECT count(*)::int AS n FROM payments WHERE tenant_id = $1 AND capture_status = 'pending'"), 0,
+    'nothing left to capture a second time');
 });
