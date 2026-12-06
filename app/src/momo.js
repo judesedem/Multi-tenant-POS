@@ -76,19 +76,30 @@ export async function applyStatus(client, providerRef, status, reason = '') {
  * Runs for every business; returns how many requests changed.
  */
 export async function reconcilePending() {
-  return withAdmin(async (client) => {
-    const pending = (await client.query(
-      `SELECT provider_ref, created_at FROM momo_requests
-        WHERE status = 'pending' AND created_at < now() - interval '1 minute'`)).rows;
-    let changed = 0;
-    for (const r of pending) {
-      const s = await provider.getStatus(r.provider_ref);
-      if (['successful', 'failed'].includes(s.status)) {
-        if (await applyStatus(client, r.provider_ref, s.status, s.reason || '')) changed++;
-      } else if (Date.now() - new Date(r.created_at).getTime() > EXPIRY_MINUTES * 60_000) {
-        if (await applyStatus(client, r.provider_ref, 'expired', 'The customer did not approve in time')) changed++;
-      }
+  // F5: the provider is asked with no transaction open; each answer is applied
+  // in its own short transaction (applyStatus only changes requests still pending).
+  const pending = await withAdmin(async (client) => (await client.query(
+    `SELECT provider_ref, created_at FROM momo_requests
+      WHERE status = 'pending' AND created_at < now() - interval '1 minute'`)).rows);
+  let changed = 0;
+  for (const r of pending) {
+    let s;
+    try {
+      s = await provider.getStatus(r.provider_ref);
+    } catch (err) {
+      console.error('[momo] status lookup failed', r.provider_ref, err.message);
+      continue;
     }
-    return changed;
-  });
+    let status = null;
+    let reason = '';
+    if (['successful', 'failed'].includes(s.status)) {
+      status = s.status;
+      reason = s.reason || '';
+    } else if (Date.now() - new Date(r.created_at).getTime() > EXPIRY_MINUTES * 60_000) {
+      status = 'expired';
+      reason = 'The customer did not approve in time';
+    }
+    if (status && await withAdmin((client) => applyStatus(client, r.provider_ref, status, reason))) changed++;
+  }
+  return changed;
 }
