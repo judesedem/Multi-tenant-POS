@@ -49,7 +49,7 @@ import { lifecycle, readiness, drain } from '../src/lifecycle.js';
 import { record as recordMetric, flushMetrics, captureError, fingerprint, percentile } from '../src/observability.js';
 import { backoffMs, classify as classifySync, newEntry, afterRetry, due as dueEntries, nextDueIn, BACKOFF_MAX_MS, queueAfterOnlineFailure } from '../public/shared/outbox.js';
 import { shellManifest } from '../src/offlineShell.js';
-import { gateway as cardGateway, signWebhook as signCardWebhook, verifyWebhook as verifyCardWebhook, refundOrphans } from '../src/cardGateway.js';
+import { gateway as cardGateway, signWebhook as signCardWebhook, verifyWebhook as verifyCardWebhook, refundOrphans, refundKey } from '../src/cardGateway.js';
 
 const run = crypto.randomBytes(3).toString('hex');
 const A = { slug: `test-a-${run}`, email: `owner-a-${run}@example.test` };
@@ -113,8 +113,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`, `test-w-${run}`, `test-x-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`, `test-w-${run}`, `test-x-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`, `test-w-${run}`, `test-x-${run}`, `test-y-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`, `test-w-${run}`, `test-x-${run}`, `test-y-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -4367,4 +4367,70 @@ test('F9: a deadlock victim is run again when asked, and the same sale sent twic
   assert.deepEqual(results.map((r) => r.status).sort(), [200, 200, 200, 201], JSON.stringify(results.map((r) => r.data?.error)));
   assert.equal(new Set(results.map((r) => r.data.id)).size, 1);
   assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM sales WHERE idempotency_key = $1', [body.idempotency_key])).rows[0].n, 1);
+});
+
+// ---------------------------------------------------------------- F10 orphan card refunds (docs/failure-analysis.md)
+
+test('F10: an unused card payment is claimed before it is refunded: never refunded under a sale, never twice', async () => {
+  const Y = { slug: `test-y-${run}`, email: `owner-y-${run}@example.test` };
+  await signup(Y);
+  const api = (path, method = 'GET', body) => call(path, { token: Y.token, method, body });
+  cardGateway.webhookUrl = `${base}/api/card-webhooks/stripe`;
+  cardGateway.down = false;
+  assert.equal((await api('/shifts/open', 'POST', { register_id: Y.register, opening_float_cents: 0 })).status, 201);
+  assert.equal((await api('/card-payments/terminals', 'POST', { register_id: Y.register, registration_code: 'sepia-cerulean-aqua' })).status, 201);
+  const approved = async () => {
+    const pi = (await api('/card-payments/intents', 'POST', { register_id: Y.register, amount_cents: 1100 })).data;
+    assert.equal((await api(`/card-payments/intents/${pi.id}/simulate`, 'POST', { outcome: 'approve' })).data.status, 'succeeded');
+    // Left unused for over half an hour.
+    await adminPool.query("UPDATE card_payment_intents SET updated_at = now() - interval '31 minutes' WHERE id = $1", [pi.id]);
+    return (await adminPool.query('SELECT * FROM card_payment_intents WHERE id = $1', [pi.id])).rows[0];
+  };
+  const refundsOf = (intent) => cardGateway.refunds.filter((r) => r.payment_intent === intent.gateway_ref).length;
+  const status = async (intent) => (await adminPool.query('SELECT status FROM card_payment_intents WHERE id = $1', [intent.id])).rows[0].status;
+  const sell = (intent) => api('/sales', 'POST', { register_id: Y.register, idempotency_key: crypto.randomUUID(),
+    lines: [{ product_id: Y.product, qty: 1 }], payments: [{ method: 'card', amount_cents: 1100, intent_id: intent.id }] });
+
+  // A sale is using the payment at the very moment the job runs: the job leaves it alone.
+  const busy = await approved();
+  const c = await adminPool.connect();
+  try {
+    await c.query('BEGIN');
+    await c.query('SELECT * FROM card_payment_intents WHERE id = $1 FOR UPDATE', [busy.id]);
+    await refundOrphans();
+    assert.equal(refundsOf(busy), 0);
+  } finally {
+    await c.query('ROLLBACK');
+    c.release();
+  }
+  assert.equal(await status(busy), 'succeeded');
+  assert.equal((await sell(busy)).status, 201, 'the sale goes through, and the customer keeps paying once');
+
+  // Claimed and refunded: a sale can no longer use it.
+  const orphan = await approved();
+  await Promise.all([refundOrphans(), refundOrphans()]);
+  assert.equal(refundsOf(orphan), 1, 'two runs at once refund once');
+  assert.equal(await status(orphan), 'refunded');
+  const late = await sell(orphan);
+  assert.equal(late.status, 402);
+  assert.match(late.data.error, /refunded/);
+
+  // The gateway refunded but its answer was lost: the claim stays, and the retry uses the same key.
+  const lost = await approved();
+  const real = cardGateway.refund;
+  cardGateway.refund = async function (...args) { await real.apply(this, args); throw new Error('Connection reset'); };
+  try {
+    await refundOrphans();
+  } finally {
+    cardGateway.refund = real;
+  }
+  assert.equal(await status(lost), 'refunding', 'not handed back to a sale');
+  assert.equal((await sell(lost)).status, 402);
+  await refundOrphans();
+  assert.equal(await status(lost), 'refunding', 'a recent claim is not taken over yet');
+  await adminPool.query("UPDATE card_payment_intents SET updated_at = now() - interval '3 minutes' WHERE id = $1", [lost.id]);
+  await refundOrphans();
+  assert.equal(await status(lost), 'refunded');
+  assert.equal(refundsOf(lost), 1, 'refunded once');
+  assert.ok(cardGateway.refunds.some((r) => r.idempotency_key === refundKey(lost.id)));
 });
