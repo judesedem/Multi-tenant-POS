@@ -10,7 +10,7 @@ import { migrate } from '../src/migrate.js';
 import { outbox } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
 import { acquirer, capturePending } from '../src/acquirer.js';
-import { deliverDue, checkUrl } from '../src/webhooks.js';
+import { deliverDue, checkUrl, LEASE_SECONDS } from '../src/webhooks.js';
 import { deliverCampaigns } from '../src/campaigns.js';
 import { smsOutbox } from '../src/sms.js';
 import { forecastDays, backtest, trendFactor, staffingGuide, stockCover } from '../src/forecast.js';
@@ -3620,6 +3620,16 @@ test('sales ledger: every sale, refund, payment outcome and void is an append-on
 
 // ---------------------------------------------------------------- TE-03 idempotency keys on all write APIs
 
+async function keyCountSettled(key) {
+  let n;
+  for (let i = 0; i < 40; i++) {
+    n = (await adminPool.query('SELECT count(*)::int AS n FROM idempotency_keys WHERE key = $1', [key])).rows[0].n;
+    if (n === 0) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return n;
+}
+
 test('idempotency keys: a retried write is applied once and answered with the first result', async () => {
   const send = (token, path, body, key, method = 'POST') => fetch(`${base}/api${path}`, { method,
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(key ? { 'Idempotency-Key': key } : {}) },
@@ -3656,7 +3666,8 @@ test('idempotency keys: a retried write is applied once and answered with the fi
   assert.equal((await send(A.token, '/products', { name: '' }, badKey)).headers.get('idempotent-replayed'), 'true');
   const conflictKey = crypto.randomUUID();
   assert.equal((await send(A.token, '/products', product, conflictKey)).status, 409);
-  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM idempotency_keys WHERE key = $1', [conflictKey])).rows[0].n, 0);
+  // The key is released after the response has gone out, so wait for it briefly.
+  assert.equal(await keyCountSettled(conflictKey), 0);
 
   // A retry while the first attempt is still running waits; an attempt abandoned by a crashed instance is taken over.
   const member = (await call('/auth/me', { token: A.token })).data.user.member_id
@@ -3682,7 +3693,8 @@ test('idempotency keys: a retried write is applied once and answered with the fi
   // Kept for a day.
   await adminPool.query("UPDATE idempotency_keys SET created_at = now() - interval '25 hours' WHERE key = $1", [key]);
   assert.ok(await pruneIdempotencyKeys() >= 1);
-  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM idempotency_keys WHERE key = $1', [key])).rows[0].n, 0);
+  // The key is released after the response has gone out, so wait for it briefly.
+  assert.equal(await keyCountSettled(key), 0);
 });
 
 // ---------------------------------------------------------------- TE-04 tenant-aware rate limiting and caching
@@ -3903,4 +3915,74 @@ test('F2: when the request pool is full, a request gets 503 with Retry-After ins
     for (const c of held) c.release();
   }
   assert.equal((await call('/auth/me', { token: A.token })).status, 200);
+});
+
+// ---------------------------------------------------------------- F1 webhook delivery (docs/failure-analysis.md)
+
+test('F1: webhooks are sent with no database connection held, once each, and a slow receiver cannot hog a run', async () => {
+  process.env.WEBHOOK_ALLOW_PRIVATE = '1';
+  const hits = [];
+  // A receiver that takes 1.5 s to answer, like an overloaded customer system.
+  const receiver = http.createServer((req, res) => {
+    req.resume();
+    hits.push(req.headers['x-tillcloud-delivery']);
+    setTimeout(() => res.writeHead(200).end('ok'), 1500);
+  }).listen(0);
+  await new Promise((r) => receiver.once('listening', r));
+  const ep = await call('/webhook-endpoints', { token: A.token, method: 'POST', body: {
+    url: `http://127.0.0.1:${receiver.address().port}/slow`, events: ['sale.created'] } });
+  assert.equal(ep.status, 201, JSON.stringify(ep.data));
+  try {
+    const ids = (await adminPool.query(
+      `INSERT INTO webhook_deliveries (tenant_id, endpoint_id, event_id, event_type, payload)
+       SELECT $1, $2, gen_random_uuid(), 'ping', '{}'::jsonb FROM generate_series(1, 8) RETURNING id`, [A.id, ep.data.id])).rows.map((r) => r.id);
+    const mine = () => adminPool.query('SELECT id, status, lease_until FROM webhook_deliveries WHERE endpoint_id = $1', [ep.data.id]);
+    // Sends whatever is still waiting, including any the app server's own job put off.
+    const sendRest = async () => {
+      const left = (await adminPool.query(
+        `UPDATE webhook_deliveries SET next_attempt_at = now() WHERE endpoint_id = $1 AND status = 'pending'
+            AND (lease_until IS NULL OR lease_until < now()) RETURNING id`, [ep.data.id])).rows;
+      await Promise.all(left.map(({ id }) => deliverDue({ deliveryId: id })));
+    };
+
+    const first = runJob('test webhooks', () => deliverDue());
+    await new Promise((r) => setTimeout(r, 500));
+    // While waiting on the receiver, the run holds no connection, so no locks either.
+    assert.equal(jobPool.totalCount - jobPool.idleCount, 0, 'no job connection is checked out during the send');
+    await first;
+    // (The app server under test may run its own webhook job meanwhile; it can only take fewer, never more.)
+    assert.ok(hits.length >= 1 && hits.length <= 5, 'at most 5 deliveries per endpoint in one run');
+
+    // Two runs at once (overlapping ticks, or both colours in a release) never send one twice.
+    ids.push(...(await adminPool.query(
+      `INSERT INTO webhook_deliveries (tenant_id, endpoint_id, event_id, event_type, payload)
+       SELECT $1, $2, gen_random_uuid(), 'ping', '{}'::jsonb FROM generate_series(1, 3) RETURNING id`, [A.id, ep.data.id])).rows.map((r) => r.id));
+    // (Both may pick the same candidates; the loser skips them, and anything left waits for the next tick.)
+    await Promise.all([runJob('a', () => deliverDue()), runJob('b', () => deliverDue())]);
+    assert.equal(new Set(hits).size, hits.length, 'none sent twice');
+    await sendRest();
+    assert.equal(hits.length, ids.length);
+    let rows = (await mine()).rows;
+    assert.ok(rows.every((r) => r.status === 'succeeded' && r.lease_until === null));
+
+    // An instance that stopped mid-send leaves a lease; it is picked up again once it runs out.
+    const stuck = (await adminPool.query(
+      `INSERT INTO webhook_deliveries (tenant_id, endpoint_id, event_id, event_type, payload)
+       VALUES ($1, $2, gen_random_uuid(), 'ping', '{}'::jsonb) RETURNING id`, [A.id, ep.data.id])).rows[0].id;
+    ids.push(stuck);
+    await adminPool.query(`UPDATE webhook_deliveries SET lease_until = now() + make_interval(secs => $2) WHERE id = $1`, [stuck, LEASE_SECONDS]);
+    await deliverDue({ deliveryId: stuck });
+    assert.equal(hits.filter((h) => h === stuck).length, 0, 'a live lease is respected');
+    await adminPool.query(`UPDATE webhook_deliveries SET lease_until = now() - interval '1 second' WHERE id = $1`, [stuck]);
+    await deliverDue({ deliveryId: stuck });
+    assert.equal(hits.filter((h) => h === stuck).length, 1, 'an expired lease is taken over');
+
+    await sendRest();
+    rows = (await mine()).rows;
+    assert.equal(rows.filter((r) => r.status === 'succeeded').length, ids.length);
+    assert.equal(hits.length, ids.length, 'each delivery reached the receiver exactly once');
+  } finally {
+    await call(`/webhook-endpoints/${ep.data.id}`, { token: A.token, method: 'DELETE' });
+    receiver.close();
+  }
 });
