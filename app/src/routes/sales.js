@@ -51,11 +51,6 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
   if (!Array.isArray(b.lines) || b.lines.length === 0) throw badRequest('The basket is empty');
   if (b.lines.length > 500) throw badRequest('Too many lines in one sale');
   if (!Array.isArray(b.payments) || b.payments.length === 0) throw badRequest('Add a payment');
-  if (!req.auth.subscriptionOk) {
-    throw new HttpError(402, req.auth.subscriptionStatus === 'canceled'
-      ? 'Your subscription has ended. Choose a plan in Settings to keep selling.'
-      : 'Your free trial has ended. Choose a plan in Settings to keep selling.');
-  }
 
   // Offline sales carry the time they were rung up on the till.
   let soldAt = new Date();
@@ -70,6 +65,23 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     // US-902: replays of the same sale (offline sync retries) return the original.
     const existing = (await client.query('SELECT id FROM sales WHERE idempotency_key = $1', [key])).rows[0];
     if (existing) return { id: existing.id, replayed: true };
+
+    // F7: a lapsed trial or subscription stops new sales. A sale rung up
+    // offline before it lapsed has already happened: it is recorded (and
+    // audited), not refused and set aside on the till.
+    let soldBeforeLapse = null;
+    if (!req.auth.subscriptionOk) {
+      const t = (await client.query(
+        `SELECT CASE WHEN subscription_status = 'trialing' THEN trial_ends_at
+                     ELSE LEAST(canceled_at, current_period_end) END AS lapsed_at FROM tenants`)).rows[0];
+      const lapsedAt = t?.lapsed_at ? new Date(t.lapsed_at) : null;
+      if (b.offline && b.sold_at && lapsedAt && soldAt < lapsedAt) soldBeforeLapse = lapsedAt;
+      else {
+        throw new HttpError(402, req.auth.subscriptionStatus === 'canceled'
+          ? 'Your subscription has ended. Choose a plan in Settings to keep selling.'
+          : 'Your free trial has ended. Choose a plan in Settings to keep selling.');
+      }
+    }
 
     const register = (await client.query('SELECT * FROM registers WHERE id = $1 AND active', [registerId])).rows[0];
     if (!register) throw notFound('Register not found');
@@ -304,6 +316,10 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
     if (approvedBy && approvedBy !== req.auth.memberId) {
       await audit(client, req, 'sale.discount_approved', 'sale', sale.id, { approved_by: approvedBy, pct: basket.max_discount_pct });
+    }
+    if (soldBeforeLapse) {
+      await audit(client, req, 'sale.offline_before_lapse', 'sale', sale.id,
+        { sold_at: soldAt.toISOString(), lapsed_at: soldBeforeLapse.toISOString(), subscription_status: req.auth.subscriptionStatus });
     }
     if (offlinePriceKept.length) {
       await audit(client, req, 'sale.offline_price_kept', 'sale', sale.id, { sold_at: soldAt.toISOString(), lines: offlinePriceKept });
