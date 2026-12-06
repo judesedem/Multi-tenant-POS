@@ -4434,3 +4434,43 @@ test('F10: an unused card payment is claimed before it is refunded: never refund
   assert.equal(refundsOf(lost), 1, 'refunded once');
   assert.ok(cardGateway.refunds.some((r) => r.idempotency_key === refundKey(lost.id)));
 });
+
+// ---------------------------------------------------------------- F11 till clocks (docs/failure-analysis.md)
+
+test('F11: a sale time the server overrides is kept and audited, and a drifting till clock is flagged', async () => {
+  const offline = (soldAt) => call('/sales', { token: A.token, method: 'POST', body: { register_id: A.register, idempotency_key: crypto.randomUUID(),
+    offline: true, sold_at: soldAt, lines: [{ product_id: A.product, qty: 1, unit_price_cents: 1000 }], payments: [{ method: 'cash', amount_cents: 2000 }] } });
+  const row = async (id) => (await adminPool.query('SELECT sold_at, till_sold_at FROM sales WHERE id = $1', [id])).rows[0];
+  const adjusted = async (id) => (await adminPool.query("SELECT details FROM audit_log WHERE action = 'sale.sold_at_adjusted' AND entity_id = $1", [id])).rows[0];
+
+  // A till whose clock runs 10 minutes fast: the server's time is used, the till's is kept.
+  const fast = new Date(Date.now() + 10 * 60_000);
+  const s1 = await offline(fast.toISOString());
+  assert.equal(s1.status, 201, JSON.stringify(s1.data));
+  let r = await row(s1.data.id);
+  assert.equal(new Date(r.till_sold_at).getTime(), fast.getTime());
+  assert.ok(Math.abs(new Date(r.sold_at) - Date.now()) < 60_000);
+  assert.equal((await adjusted(s1.data.id)).details.till_sold_at, fast.toISOString());
+
+  // A believable time is used as is, with nothing to audit.
+  const hourAgo = new Date(Date.now() - 3_600_000);
+  const s2 = await offline(hourAgo.toISOString());
+  r = await row(s2.data.id);
+  assert.equal(new Date(r.sold_at).getTime(), hourAgo.getTime());
+  assert.equal(new Date(r.till_sold_at).getTime(), hourAgo.getTime());
+  assert.equal(await adjusted(s2.data.id), undefined);
+
+  // The heartbeat measures the till's clock; the Registers page flags one 6 minutes slow.
+  const beat = (body) => fetch(`${base}/api/registers/${A.register}/heartbeat`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${A.token}` }, body: JSON.stringify(body) });
+  assert.equal((await beat({ queued_sales: 0, client_time: new Date(Date.now() - 6 * 60_000).toISOString() })).status, 204);
+  let reg = (await call('/registers/status', { token: A.token })).data.registers.find((x) => x.id === A.register);
+  assert.ok(Math.abs(reg.clock_offset_ms - 360_000) < 5_000, String(reg.clock_offset_ms));
+  assert.equal(reg.clock_drift, true);
+  // A beat without a time (an older app) keeps the last measurement; a good clock clears the flag.
+  assert.equal((await beat({ queued_sales: 0 })).status, 204);
+  assert.equal((await call('/registers/status', { token: A.token })).data.registers.find((x) => x.id === A.register).clock_drift, true);
+  assert.equal((await beat({ queued_sales: 0, client_time: new Date().toISOString() })).status, 204);
+  reg = (await call('/registers/status', { token: A.token })).data.registers.find((x) => x.id === A.register);
+  assert.equal(reg.clock_drift, false);
+});

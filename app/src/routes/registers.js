@@ -10,6 +10,8 @@ import { sqlHasPermission, sqlHasPermissionParams } from '../permissions.js';
 
 const router = Router();
 const ONLINE_SECONDS = 150; // a till beats every minute; two missed beats count as quiet
+// F11: a till clock further than this from the server's is flagged (sale times come from it offline).
+export const CLOCK_DRIFT_LIMIT_MS = 2 * 60_000;
 
 /** POST /api/registers/:id/heartbeat (mounted with background authentication). */
 export async function heartbeat(req, res) {
@@ -17,11 +19,16 @@ export async function heartbeat(req, res) {
   const id = uuid(req.params.id);
   const queued = int(req.body?.queued_sales ?? 0, { field: 'Queued sales', min: 0, max: 100000 });
   const version = str(req.body?.app_version, { field: 'Version', max: 40 });
+  // F11: how far the till's clock is from the server's (positive: the till is behind).
+  const clientTime = req.body?.client_time ? new Date(req.body.client_time) : null;
+  const offset = clientTime && !Number.isNaN(clientTime.getTime())
+    ? Math.max(-2_000_000_000, Math.min(2_000_000_000, Date.now() - clientTime.getTime())) : null;
   await tx(req, async (c) => {
     const r = (await c.query(
-      `UPDATE registers SET last_seen_at = now(), last_seen_by = $2, queued_sales = $3, app_version = $4
+      `UPDATE registers SET last_seen_at = now(), last_seen_by = $2, queued_sales = $3, app_version = $4,
+              clock_offset_ms = coalesce($5, clock_offset_ms), clock_checked_at = CASE WHEN $5::int IS NULL THEN clock_checked_at ELSE now() END
         WHERE id = $1 AND active RETURNING name, silence_alerted_at AS alerted`,
-      [id, req.auth.memberId, queued, version])).rows[0];
+      [id, req.auth.memberId, queued, version, offset])).rows[0];
     if (!r) throw notFound('Register not found');
     if (r.alerted) {
       await c.query('UPDATE registers SET silence_alerted_at = NULL WHERE id = $1', [id]);
@@ -59,6 +66,7 @@ router.get('/status', requirePermission('reports.view'), async (req, res) => {
     const { register_silence_minutes: minutes } = (await c.query('SELECT register_silence_minutes FROM tenants')).rows[0];
     const rows = (await c.query(
       `SELECT r.id, r.name, st.name AS store_name, r.last_seen_at, r.queued_sales, r.app_version, r.silence_alerted_at, r.hardware, r.hardware_reported_at,
+              r.clock_offset_ms, r.clock_checked_at,
               extract(epoch FROM now() - r.last_seen_at)::int AS silent_seconds, u.full_name AS last_seen_by_name,
               sh.id AS shift_id, sh.opened_at AS shift_opened_at, ou.full_name AS shift_opened_by
          FROM registers r JOIN stores st ON st.id = r.store_id
@@ -68,8 +76,10 @@ router.get('/status', requirePermission('reports.view'), async (req, res) => {
         WHERE r.active ORDER BY st.name, r.name`)).rows;
     return {
       silence_minutes: minutes,
+      clock_drift_limit_ms: CLOCK_DRIFT_LIMIT_MS,
       registers: rows.map((r) => ({
         ...r,
+        clock_drift: r.clock_offset_ms != null && Math.abs(r.clock_offset_ms) > CLOCK_DRIFT_LIMIT_MS,
         status: r.last_seen_at == null ? 'never'
           : r.silent_seconds <= ONLINE_SECONDS ? 'online'
             : r.silent_seconds > minutes * 60 ? (r.shift_id ? 'silent' : 'off') : 'quiet',

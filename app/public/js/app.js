@@ -278,7 +278,9 @@ setInterval(() => {
 function registerHeartbeat() {
   const reg = state.me?.scope === 'tenant' && can('pos.sell') ? currentRegister() : null;
   if (!reg || !state.online) return;
-  api(`/registers/${reg.id}/heartbeat`, { method: 'POST', body: { queued_sales: queuedSales().length, app_version: '1' } }).catch(() => {});
+  api(`/registers/${reg.id}/heartbeat`, { method: 'POST', body: { queued_sales: queuedSales().length, app_version: '1',
+    // F11: the server compares this with its own clock and flags a till that has drifted.
+    client_time: new Date().toISOString() } }).catch(() => {});
 }
 setInterval(registerHeartbeat, 60_000);
 setTimeout(registerHeartbeat, 5_000);
