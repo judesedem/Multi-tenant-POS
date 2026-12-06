@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createApp } from '../src/server.js';
 import { adminPool, withTenant, appPool, closePools, jobPool, runAsJob, isDatabaseBusy } from '../src/db.js';
-import { runJob } from '../src/jobs.js';
+import { runJob, every, stopJobs, holder as jobHolder, jobStats } from '../src/jobs.js';
 import { migrate } from '../src/migrate.js';
 import { outbox } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
@@ -4031,4 +4031,68 @@ test('F3: a sale queued after the server already recorded it syncs to that sale;
   assert.equal((await api(`/card-payments/intents/${pi.data.id}`)).data.sale_id, synced.data.id);
   assert.equal(await count("SELECT count(*)::int AS n FROM payments WHERE tenant_id = $1 AND capture_status = 'pending'"), 0,
     'nothing left to capture a second time');
+});
+
+// ---------------------------------------------------------------- F4 background job runner (docs/failure-analysis.md)
+
+test('F4: a job never overlaps itself, and a singleton job runs on one instance at a time', async () => {
+  const name = `test-job-${run}`;
+  const lease = () => adminPool.query('SELECT * FROM job_leases WHERE name = $1', [name]).then((r) => r.rows[0]);
+  try {
+    // A run still going: the next tick is skipped, not stacked.
+    let calls = 0;
+    let finish;
+    const slow = () => { calls++; return new Promise((r) => { finish = r; }); };
+    const first = runJob(name, slow);
+    assert.equal(await runJob(name, slow), undefined);
+    assert.equal(calls, 1);
+    assert.equal(jobStats.get(name).skippedRunning, 1);
+    finish('done');
+    assert.equal(await first, 'done');
+
+    // Another instance (the other colour in a release) holds the lease: this one skips.
+    await adminPool.query(
+      `INSERT INTO job_leases (name, holder, lease_until) VALUES ($1, 'other-instance', now() + interval '1 minute')`, [name]);
+    assert.equal(await runJob(name, async () => 'ran', { singleton: true }), undefined);
+    assert.equal(jobStats.get(name).skippedElsewhere, 1);
+    // That instance stopped without releasing it: once the lease lapses, this one takes over.
+    await adminPool.query("UPDATE job_leases SET lease_until = now() - interval '1 second' WHERE name = $1", [name]);
+    assert.equal(await runJob(name, async () => {
+      const l = await lease();
+      assert.equal(l.holder, jobHolder);
+      assert.ok(new Date(l.lease_until) > new Date());
+      return 'ran';
+    }, { singleton: true }), 'ran');
+    let l = await lease();
+    assert.ok(new Date(l.lease_until) <= new Date(), 'released at the end');
+    assert.ok(l.finished_at);
+
+    // A long run keeps its lease renewed, so no other instance starts it meanwhile.
+    assert.equal(await runJob(name, async () => {
+      await new Promise((r) => setTimeout(r, 1300));
+      assert.ok(new Date((await lease()).lease_until) > new Date(), 'renewed while running');
+      return 'ok';
+    }, { singleton: true, leaseMs: 600 }), 'ok');
+
+    // A failure is logged and recorded on the lease, never thrown at the timer.
+    assert.equal(await runJob(name, async () => { throw new Error('boom'); }, { singleton: true }), undefined);
+    l = await lease();
+    assert.equal(l.last_error, 'boom');
+    assert.ok(new Date(l.lease_until) <= new Date());
+
+    // The application role cannot see or change job leases.
+    await assert.rejects(withTenant(A.id, (c) => c.query('SELECT * FROM job_leases')), /permission denied/);
+
+    // every() schedules on a timer; stopJobs() stops it.
+    let ticks = 0;
+    every(`${name}-timer`, 50, async () => { ticks++; }, { singleton: false });
+    await new Promise((r) => setTimeout(r, 180));
+    stopJobs();
+    const after = ticks;
+    assert.ok(after >= 2, `ticked ${after} times`);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(ticks, after);
+  } finally {
+    await adminPool.query('DELETE FROM job_leases WHERE name = $1', [name]);
+  }
 });
