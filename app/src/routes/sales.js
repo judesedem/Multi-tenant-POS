@@ -14,8 +14,12 @@ const router = Router();
 const METHODS = ['cash', 'card', 'mobile_money', 'other'];
 const CAPTURE_WAIT_MS = 3000;
 
+// F6: numbered from the business's own counter row, never the tenants row, so
+// a plan change or renewal holding that row cannot stop the tills.
 async function nextReceiptNo(client) {
-  const { receipt_seq: seq } = (await client.query('UPDATE tenants SET receipt_seq = receipt_seq + 1 RETURNING receipt_seq')).rows[0];
+  const { seq } = (await client.query(
+    `INSERT INTO receipt_counters (tenant_id, seq) VALUES (current_tenant_id(), 1)
+     ON CONFLICT (tenant_id) DO UPDATE SET seq = receipt_counters.seq + 1 RETURNING seq`)).rows[0];
   return `R${String(seq).padStart(6, '0')}`;
 }
 

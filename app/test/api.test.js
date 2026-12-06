@@ -4200,3 +4200,67 @@ test('F5: mobile money reconciliation asks the provider outside any transaction,
   assert.equal((await adminPool.query('SELECT status FROM momo_requests WHERE id = $1', [fineId])).rows[0].status, 'successful');
   assert.equal((await adminPool.query('SELECT status FROM momo_requests WHERE provider_ref = $1', [broken])).rows[0].status, 'pending');
 });
+
+// ---------------------------------------------------------------- F6 receipt counter and billing locks (docs/failure-analysis.md)
+
+test('F6: checkout does not wait on the business row, and receipt numbers stay one sequence', async () => {
+  const sell = () => call('/sales', { token: A.token, method: 'POST', body: { idempotency_key: crypto.randomUUID(), register_id: A.register,
+    lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'cash', amount_cents: 2000 }] } });
+  const seq = async () => (await adminPool.query('SELECT seq FROM receipt_counters WHERE tenant_id = $1', [A.id])).rows[0].seq;
+
+  // A plan change or renewal holds the business's row while it waits on the payment provider
+  // (changePlan and renewSubscriptions lock it FOR NO KEY UPDATE).
+  const holder = await adminPool.connect();
+  try {
+    await holder.query('BEGIN');
+    await holder.query('SELECT * FROM tenants WHERE id = $1 FOR NO KEY UPDATE', [A.id]);
+    const started = Date.now();
+    const r = await sell();
+    assert.equal(r.status, 201, JSON.stringify(r.data));
+    assert.ok(Date.now() - started < 3000, 'the sale did not wait for the row');
+    assert.equal(r.data.receipt_no, `R${String(await seq()).padStart(6, '0')}`);
+  } finally {
+    await holder.query('ROLLBACK');
+    holder.release();
+  }
+
+  // The previous release, still running during a blue/green switch, numbers from the same counter.
+  const before = await seq();
+  const old = await withTenant(A.id, async (c) => (await c.query('UPDATE tenants SET receipt_seq = receipt_seq + 1 RETURNING receipt_seq')).rows[0].receipt_seq);
+  assert.equal(old, before + 1);
+  const next = await sell();
+  assert.equal(next.data.receipt_no, `R${String(before + 2).padStart(6, '0')}`);
+  // The counter row is the business's own.
+  assert.equal(await withTenant(B.id, async (c) => (await c.query('SELECT count(*)::int AS n FROM receipt_counters WHERE tenant_id = $1', [A.id])).rows[0].n), 0);
+});
+
+test('F6: a renewal whose transaction failed after the charge is not charged again', async () => {
+  await adminPool.query(
+    "UPDATE tenants SET subscription_status = 'active', cancel_at_period_end = false, account_credit_cents = 0, current_period_end = now() - interval '1 minute' WHERE id = $1",
+    [A.id]);
+  const periodEnd = (await adminPool.query('SELECT current_period_end FROM tenants WHERE id = $1', [A.id])).rows[0].current_period_end;
+  const key = `renewal:${A.id}:${new Date(periodEnd).toISOString()}`;
+  const charges = async () => (await adminPool.query('SELECT reference FROM gateway_charges WHERE idempotency_key = $1', [key])).rows;
+
+  // The provider charges the card, then our transaction fails before it commits.
+  const real = gateway.charge;
+  gateway.charge = async (...args) => { const r = await real(...args); if (args[1]?.tenantId === A.id) throw new Error('connection lost'); return r; };
+  try {
+    await renewSubscriptions();
+  } finally {
+    gateway.charge = real;
+  }
+  assert.equal((await charges()).length, 1);
+  assert.ok(new Date((await adminPool.query('SELECT current_period_end FROM tenants WHERE id = $1', [A.id])).rows[0].current_period_end) < new Date(),
+    'nothing was recorded, so the business is still due');
+
+  // The next run gets the same charge back, and records it.
+  await renewSubscriptions();
+  const [charge] = await charges();
+  assert.equal((await charges()).length, 1, 'charged once');
+  const inv = (await adminPool.query(
+    "SELECT * FROM subscription_invoices WHERE tenant_id = $1 AND kind = 'renewal' ORDER BY created_at DESC LIMIT 1", [A.id])).rows[0];
+  assert.equal(inv.status, 'paid');
+  assert.equal(inv.reference, charge.reference);
+  assert.ok(new Date((await adminPool.query('SELECT current_period_end FROM tenants WHERE id = $1', [A.id])).rows[0].current_period_end) > new Date());
+});

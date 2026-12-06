@@ -511,7 +511,7 @@ router.post('/billing/subscribe', billing, async (req, res) => {
   const code = String(req.body?.plan_code || '');
   const out = await tx(req, async (client) => {
     const from = (await client.query('SELECT plan_code, subscription_status FROM tenants')).rows[0];
-    const r = await changePlan(client, code);
+    const r = await changePlan(client, code, new Date(), { idempotencyKey: req.get('Idempotency-Key') || null });
     await audit(client, req, r.kind === 'new' ? 'billing.subscribed' : `billing.${r.kind}d`, 'plan', code, {
       from: from.plan_code, to: code, amount_cents: r.invoice.amount_cents, credit_added_cents: r.credit_added_cents || 0,
       reference: r.invoice.reference });
@@ -524,7 +524,7 @@ router.post('/billing/subscribe', billing, async (req, res) => {
 // (in a real build, after updating the card on the provider's hosted page).
 router.post('/billing/invoices/:id/pay', billing, async (req, res) => {
   const id = uuid(req.params.id);
-  const inv = await tx(req, (client) => payInvoice(client, id, req.auth.name));
+  const inv = await tx(req, (client) => payInvoice(client, id, req.auth.name, { idempotencyKey: req.get('Idempotency-Key') || null }));
   await sendRecoveredMail(inv);
   res.json(inv);
 });
