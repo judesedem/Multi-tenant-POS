@@ -113,8 +113,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`, `test-w-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`, `test-w-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -4263,4 +4263,42 @@ test('F6: a renewal whose transaction failed after the charge is not charged aga
   assert.equal(inv.status, 'paid');
   assert.equal(inv.reference, charge.reference);
   assert.ok(new Date((await adminPool.query('SELECT current_period_end FROM tenants WHERE id = $1', [A.id])).rows[0].current_period_end) > new Date());
+});
+
+// ---------------------------------------------------------------- F7 offline sales after a lapse (docs/failure-analysis.md)
+
+test('F7: an offline sale rung up before the trial or subscription lapsed is recorded; later ones are refused', async () => {
+  const W = { slug: `test-w-${run}`, email: `owner-w-${run}@example.test` };
+  await signup(W);
+  const api = (path, method = 'GET', body) => call(path, { token: W.token, method, body });
+  assert.equal((await api('/shifts/open', 'POST', { register_id: W.register, opening_float_cents: 0 })).status, 201);
+  const sale = (extra = {}) => ({ register_id: W.register, idempotency_key: crypto.randomUUID(),
+    lines: [{ product_id: W.product, qty: 1 }], payments: [{ method: 'cash', amount_cents: 1100 }], ...extra });
+  const ago = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+  // Recorded while the trial was running; its answer was lost, so the till sends it again later.
+  const early = sale();
+  assert.equal((await api('/sales', 'POST', early)).status, 201);
+  await adminPool.query("UPDATE tenants SET subscription_status = 'trialing', trial_ends_at = now() - interval '1 hour' WHERE id = $1", [W.id]);
+
+  assert.equal((await api('/sales', 'POST', sale())).status, 402, 'no new sales once the trial ended');
+  const replay = await api('/sales', 'POST', early);
+  assert.equal(replay.status, 200, 'a sale already recorded is still answered');
+  assert.equal(replay.data.replayed, true);
+
+  // Rung up offline two hours ago, before the trial ended: recorded, and audited.
+  const before = await api('/sales', 'POST', sale({ offline: true, sold_at: ago(120) }));
+  assert.equal(before.status, 201, JSON.stringify(before.data));
+  const entry = (await adminPool.query("SELECT details FROM audit_log WHERE action = 'sale.offline_before_lapse' AND entity_id = $1", [before.data.id])).rows[0];
+  assert.ok(entry);
+  assert.equal(entry.details.subscription_status, 'trialing');
+  // Rung up offline after it ended, or with no time at all: refused as before.
+  assert.equal((await api('/sales', 'POST', sale({ offline: true, sold_at: ago(10) }))).status, 402);
+  assert.equal((await api('/sales', 'POST', sale({ offline: true }))).status, 402);
+
+  // A subscription that ended at the close of its period works the same way.
+  await adminPool.query(
+    "UPDATE tenants SET subscription_status = 'canceled', canceled_at = NULL, current_period_end = now() - interval '1 hour' WHERE id = $1", [W.id]);
+  assert.equal((await api('/sales', 'POST', sale({ offline: true, sold_at: ago(90) }))).status, 201);
+  assert.equal((await api('/sales', 'POST', sale({ offline: true, sold_at: ago(30) }))).status, 402);
 });
