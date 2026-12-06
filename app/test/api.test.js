@@ -113,8 +113,8 @@ before(async () => {
 });
 
 after(async () => {
-  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`, `test-w-${run}`]]);
-  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`, `test-w-${run}`]]);
+  await adminPool.query('DELETE FROM gateway_charges WHERE tenant_id IN (SELECT id FROM tenants WHERE slug = ANY($1))', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`, `test-w-${run}`, `test-x-${run}`]]);
+  await adminPool.query('DELETE FROM tenants WHERE slug = ANY($1)', [[A.slug, B.slug, `test-c-${run}`, `test-d-${run}`, `test-e-${run}`, `test-f-${run}`, `test-g-${run}`, `test-h-${run}`, `test-i-${run}`, `test-j-${run}`, `test-k-${run}`, `test-l-${run}`, `test-m-${run}`, `test-n-${run}`, `test-o-${run}`, `test-p-${run}`, `test-q-${run}`, `test-r-${run}`, `test-s-${run}`, `test-t-${run}`, `test-u-${run}`, `test-v-${run}`, `test-w-${run}`, `test-x-${run}`]]);
   await adminPool.query("DELETE FROM users WHERE email LIKE $1", [`%-${run}@example.test`]);
   server.close();
   await closePools();
@@ -4301,4 +4301,41 @@ test('F7: an offline sale rung up before the trial or subscription lapsed is rec
     "UPDATE tenants SET subscription_status = 'canceled', canceled_at = NULL, current_period_end = now() - interval '1 hour' WHERE id = $1", [W.id]);
   assert.equal((await api('/sales', 'POST', sale({ offline: true, sold_at: ago(90) }))).status, 201);
   assert.equal((await api('/sales', 'POST', sale({ offline: true, sold_at: ago(30) }))).status, 402);
+});
+
+// ---------------------------------------------------------------- F8 late offline sales (docs/failure-analysis.md)
+
+test('F8: an offline sale synced after its shift was closed joins that shift, and the drawer count accounts for it', async () => {
+  const X = { slug: `test-x-${run}`, email: `owner-x-${run}@example.test` };
+  await signup(X);
+  const api = (path, method = 'GET', body) => call(path, { token: X.token, method, body });
+  const ago = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const offline = (soldAt) => api('/sales', 'POST', { register_id: X.register, idempotency_key: crypto.randomUUID(), offline: true,
+    sold_at: soldAt, lines: [{ product_id: X.product, qty: 1, unit_price_cents: 1000 }], payments: [{ method: 'cash', amount_cents: 1100 }] });
+
+  // The shift ran from two hours ago; the till sold offline an hour ago; a manager closed the drawer,
+  // counting the float plus that sale's cash, before the sale synced.
+  const shift = (await api('/shifts/open', 'POST', { register_id: X.register, opening_float_cents: 5000 })).data;
+  await adminPool.query("UPDATE shifts SET opened_at = now() - interval '2 hours' WHERE id = $1", [shift.id]);
+  const closed = await api(`/shifts/${shift.id}/close`, 'POST', { counted_cash_cents: 6100 });
+  assert.equal(closed.status, 200, JSON.stringify(closed.data));
+  assert.equal(closed.data.variance_cents, 1100, 'looked 11.00 over at close');
+
+  // No shift is open now, and the sale still syncs: to the shift it was rung up in.
+  const late = await offline(ago(60));
+  assert.equal(late.status, 201, JSON.stringify(late.data));
+  assert.equal(late.data.shift_id, shift.id);
+  assert.ok((await adminPool.query("SELECT 1 FROM audit_log WHERE action = 'sale.late_offline' AND entity_id = $1", [late.data.id])).rowCount);
+  const summary = (await api(`/shifts/${shift.id}`)).data;
+  assert.equal(summary.late_offline_sales_count, 1);
+  assert.equal(summary.late_offline_cash_cents, 1100);
+  assert.equal(summary.variance_with_late_cents, 0, 'the drawer balances once the late sale is counted');
+
+  // A sale from before any shift is still refused and set aside for a manager.
+  assert.equal((await offline(ago(180))).status, 409);
+  // With a new shift open, a late sale from the earlier shift still goes to the earlier one.
+  const next = (await api('/shifts/open', 'POST', { register_id: X.register, opening_float_cents: 0 })).data;
+  assert.equal((await offline(ago(90))).data.shift_id, shift.id);
+  const now = await offline(new Date().toISOString());
+  assert.equal(now.data.shift_id, next.id);
 });
