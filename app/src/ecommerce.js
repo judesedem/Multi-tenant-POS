@@ -13,7 +13,7 @@
 // The shop is simulated in memory with the shape of the Shopify Admin API.
 import crypto from 'node:crypto';
 import { adminPool, withAdmin, withTenant } from './db.js';
-import { moveStock } from './inventory.js';
+import { moveStock, byProductId } from './inventory.js';
 
 // ---------------------------------------------------------------- simulated shop
 
@@ -200,6 +200,7 @@ export async function receiveOrder(domain, raw, signature) {
       [String(order.id), String(order.name || ''), Number(order.total_cents) || 0, JSON.stringify(order.line_items)]);
     if (!ins.rowCount) return { duplicate: true };
     const unmatched = [];
+    const moves = [];
     for (const li of order.line_items) {
       const qty = Number(li.quantity);
       if (!Number.isInteger(qty) || qty <= 0) continue;
@@ -209,6 +210,11 @@ export async function receiveOrder(domain, raw, signature) {
         [String(li.product_id || ''), String(li.sku || '')])).rows[0];
       if (!p) { unmatched.push(li); continue; }
       // The goods are already sold online: stock may go negative, to be counted.
+      moves.push({ p, qty });
+    }
+    // F9: stock changed in product id order, as every other stock change does.
+    moves.sort((a, b) => byProductId(a.p.id, b.p.id));
+    for (const { p, qty } of moves) {
       await moveStock(c, { storeId: conn.store_id, product: p, change: -qty, reason: 'online_order', note: `Online order ${order.name || order.id}`, allowNegative: true });
     }
     if (unmatched.length) await c.query('UPDATE ecommerce_orders SET unmatched = $2 WHERE id = $1', [ins.rows[0].id, JSON.stringify(unmatched)]);

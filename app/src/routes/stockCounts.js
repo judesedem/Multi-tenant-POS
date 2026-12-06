@@ -197,7 +197,7 @@ router.post('/:id/complete', async (req, res) => {
     }
     const toAdjust = (await c.query(
       `SELECT p.id, p.name, p.variant_name, p.sku, p.reorder_point, l.counted_qty, l.expected_qty FROM stock_count_lines l JOIN products p ON p.id = l.product_id
-        WHERE l.count_id = $1 AND l.counted_qty IS NOT NULL AND l.counted_qty <> l.expected_qty`, [id])).rows;
+        WHERE l.count_id = $1 AND l.counted_qty IS NOT NULL AND l.counted_qty <> l.expected_qty ORDER BY p.id`, [id])).rows; // F9: id order
     for (const l of toAdjust) {
       await moveStock(c, { storeId: count.store_id, product: l, change: l.counted_qty - l.expected_qty, reason: 'count',
         memberId: req.auth.memberId, note: count.name, allowNegative: true });

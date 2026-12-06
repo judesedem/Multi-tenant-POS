@@ -14,8 +14,8 @@ export const notFound = (msg = 'Not found') => new HttpError(404, msg);
 export const conflict = (msg) => new HttpError(409, msg);
 
 /** Run fn inside a transaction bound to the requester's tenant. */
-export function tx(req, fn) {
-  return withTenant(req.auth.tenantId, fn, { storeIds: req.auth.storeIds });
+export function tx(req, fn, { retries = 0, retryOn = null } = {}) {
+  return withTenant(req.auth.tenantId, fn, { storeIds: req.auth.storeIds, retries, retryOn });
 }
 
 /** Append an audit event (US-1201). Must be called with a tenant-bound client. */

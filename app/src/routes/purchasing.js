@@ -2,7 +2,7 @@
 import { Router } from 'express';
 import { requirePermission } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, date, int, notFound, str, tx, uuid } from '../http.js';
-import { moveStock } from '../inventory.js';
+import { moveStock, byProductId } from '../inventory.js';
 import { sendMail } from '../mailer.js';
 
 const router = Router();
@@ -258,6 +258,8 @@ router.post('/orders/:id/receive', async (req, res) => {
     }
     if (!received.length) throw badRequest('Enter the quantities received');
 
+    // F9: products (and their stock) locked in id order, as every other stock change does.
+    received.sort((a, b) => byProductId(a.line.product_id, b.line.product_id));
     for (const { line, qty, unitCost } of received) {
       const product = (await client.query('SELECT * FROM products WHERE id = $1 FOR UPDATE', [line.product_id])).rows[0];
       // Weighted average cost across all stores, counting only stock actually on hand.

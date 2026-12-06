@@ -8,9 +8,14 @@ import { movePoints } from './customers.js';
 import { modifierGroupsSql } from './modifiers.js';
 import { capturePending } from '../acquirer.js';
 import { emitEvent } from '../webhooks.js';
-import { moveStock, sendLowStockAlert, alertRecipients } from '../inventory.js';
+import { moveStock, sendLowStockAlert, alertRecipients, byProductId } from '../inventory.js';
 
 const router = Router();
+
+// F9: the same sale sent twice at once (two tabs, a retry racing the first
+// attempt): the second insert hits the unique key once the first commits.
+// Running it again finds that sale and answers with it.
+const sameSaleRecordedMeanwhile = (err) => err?.code === '23505' && err.constraint === 'sales_tenant_id_idempotency_key_key';
 const METHODS = ['cash', 'card', 'mobile_money', 'other'];
 const CAPTURE_WAIT_MS = 3000;
 
@@ -307,7 +312,9 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     const soldQty = new Map();
     for (const l of basket.lines) soldQty.set(l.product_id, (soldQty.get(l.product_id) || 0) + l.qty);
     const lowStock = [];
-    for (const [productId, qty] of soldQty) {
+    // F9: always in product id order, so two transactions touching the same
+    // products lock them in the same order and cannot deadlock.
+    for (const [productId, qty] of [...soldQty].sort(([a], [b]) => byProductId(a, b))) {
       const p = products.get(productId);
       if (!p.track_stock) continue;
       const move = await moveStock(client, { storeId: register.store_id, product: p, change: -qty, reason: 'sale',
@@ -344,7 +351,7 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     // US-1002: queued in this transaction, so the event exists if and only if the sale does.
     await emitEvent(client, 'sale.created', await loadSale(client, sale.id));
     return { id: sale.id, replayed: false, alert };
-  });
+  }, { retries: 2, retryOn: sameSaleRecordedMeanwhile });
   if (result.alert) sendLowStockAlert(result.alert.recipients, result.alert.store, result.alert.items);
 
   // US-903: try to capture offline card payments straight away; the
@@ -576,7 +583,7 @@ router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
       const ids = [...new Set(refundLines.map((l) => l.product_id).filter(Boolean))];
       const tracked = new Map((await client.query(
         'SELECT * FROM products WHERE id = ANY($1::uuid[]) AND track_stock', [ids])).rows.map((p) => [p.id, p]));
-      for (const l of refundLines) {
+      for (const l of [...refundLines].sort((a, b) => byProductId(a.product_id, b.product_id))) { // F9: id order
         const p = tracked.get(l.product_id);
         if (p) {
           await moveStock(client, { storeId: register.store_id, product: p, change: -l.qty, reason: 'refund',
@@ -589,7 +596,7 @@ router.post('/:id/refund', requirePermission('pos.sell'), async (req, res) => {
     await emitEvent(client, 'sale.refunded', { original_sale_id: id, original_receipt_no: original.receipt_no,
       refund: await loadSale(client, refund.id) });
     return refund.id;
-  });
+  }, { retries: 2 }); // F9: a deadlock victim runs again (database work only)
   res.status(201).json(await tx(req, (c) => loadSale(c, refundId)));
 });
 

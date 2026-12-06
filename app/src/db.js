@@ -73,8 +73,23 @@ export function isDatabaseBusy(err) {
  * Run fn(client) inside a transaction bound to one tenant. Every query in fn
  * can only see and write rows of that tenant, enforced by PostgreSQL RLS.
  */
-export async function withTenant(tenantId, fn, { storeIds = null } = {}) {
+export async function withTenant(tenantId, fn, { storeIds = null, retries = 0, retryOn = null } = {}) {
   if (!tenantId) throw new Error('withTenant requires a tenant id');
+  // F9: a transaction PostgreSQL ended as a deadlock victim (40P01) or for a
+  // serialization failure (40001) did nothing; it can run again. Opt-in: only
+  // for work with no side effects outside the database.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await withTenantOnce(tenantId, fn, storeIds);
+    } catch (err) {
+      const retryable = err?.code === '40P01' || err?.code === '40001' || Boolean(retryOn?.(err));
+      if (!retryable || attempt >= retries) throw err;
+      await new Promise((r) => { setTimeout(r, 20 + Math.random() * 80 * (attempt + 1)); });
+    }
+  }
+}
+
+async function withTenantOnce(tenantId, fn, storeIds) {
   const client = await (jobContext.getStore() ? jobAppPool : appPool).connect();
   try {
     await client.query('BEGIN');

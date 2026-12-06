@@ -13,6 +13,18 @@ import { emitEvent } from './webhooks.js';
  *
  * Returns { before, after, crossedReorderPoint }.
  */
+/**
+ * F9 (docs/failure-analysis.md): the order every caller changes several
+ * products' stock in. Two transactions that lock the same stock rows in the
+ * same order cannot deadlock. Plain code-point order of lowercase UUIDs, the
+ * same as PostgreSQL's ORDER BY on a uuid column.
+ */
+export function byProductId(a, b) {
+  const x = String(a).toLowerCase();
+  const y = String(b).toLowerCase();
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
 export async function moveStock(client, { storeId, product, change, reason, saleId = null, memberId = null,
   note = '', allowNegative = false, purchaseOrderId = null, transferId = null }) {
   const level = (await client.query(
