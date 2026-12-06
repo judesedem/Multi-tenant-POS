@@ -3620,6 +3620,16 @@ test('sales ledger: every sale, refund, payment outcome and void is an append-on
 
 // ---------------------------------------------------------------- TE-03 idempotency keys on all write APIs
 
+async function keyCountSettled(key) {
+  let n;
+  for (let i = 0; i < 40; i++) {
+    n = (await adminPool.query('SELECT count(*)::int AS n FROM idempotency_keys WHERE key = $1', [key])).rows[0].n;
+    if (n === 0) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return n;
+}
+
 test('idempotency keys: a retried write is applied once and answered with the first result', async () => {
   const send = (token, path, body, key, method = 'POST') => fetch(`${base}/api${path}`, { method,
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(key ? { 'Idempotency-Key': key } : {}) },
@@ -3656,7 +3666,8 @@ test('idempotency keys: a retried write is applied once and answered with the fi
   assert.equal((await send(A.token, '/products', { name: '' }, badKey)).headers.get('idempotent-replayed'), 'true');
   const conflictKey = crypto.randomUUID();
   assert.equal((await send(A.token, '/products', product, conflictKey)).status, 409);
-  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM idempotency_keys WHERE key = $1', [conflictKey])).rows[0].n, 0);
+  // The key is released after the response has gone out, so wait for it briefly.
+  assert.equal(await keyCountSettled(conflictKey), 0);
 
   // A retry while the first attempt is still running waits; an attempt abandoned by a crashed instance is taken over.
   const member = (await call('/auth/me', { token: A.token })).data.user.member_id
@@ -3682,7 +3693,8 @@ test('idempotency keys: a retried write is applied once and answered with the fi
   // Kept for a day.
   await adminPool.query("UPDATE idempotency_keys SET created_at = now() - interval '25 hours' WHERE key = $1", [key]);
   assert.ok(await pruneIdempotencyKeys() >= 1);
-  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM idempotency_keys WHERE key = $1', [key])).rows[0].n, 0);
+  // The key is released after the response has gone out, so wait for it briefly.
+  assert.equal(await keyCountSettled(key), 0);
 });
 
 // ---------------------------------------------------------------- TE-04 tenant-aware rate limiting and caching
@@ -3904,3 +3916,4 @@ test('F2: when the request pool is full, a request gets 503 with Retry-After ins
   }
   assert.equal((await call('/auth/me', { token: A.token })).status, 200);
 });
+
