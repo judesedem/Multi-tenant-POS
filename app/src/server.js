@@ -232,7 +232,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
         .then(() => process.exit(0), (err) => { console.error('[server] shutdown failed', err); process.exit(1); });
     });
   }
-  // Background jobs (src/jobs.js): each runs on the job pool, apart from requests (F2).
+  // Background jobs (src/jobs.js): each runs on the job pool, apart from requests (F2),
+  // never overlaps itself, and by default runs on one instance at a time (F4).
+  // singleton: false marks jobs that share work out row by row (per-instance
+  // metrics, or rows claimed with SKIP LOCKED or a lease), so every instance helps.
   // US-503: catch lost mobile money webhooks and expire unanswered requests.
   every('momo reconciliation', 30_000, reconcilePending);
   // US-502: the simulated card gateway sends its webhooks here; abandoned card charges are refunded.
@@ -241,14 +244,14 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   // TE-03: idempotency keys are kept for 24 hours.
   every('idempotency prune', 3_600_000, pruneIdempotencyKeys);
   // US-1303: request metrics are written every minute; old ones are pruned daily.
-  every('metrics flush', 60_000, flushMetrics);
+  every('metrics flush', 60_000, flushMetrics, { singleton: false });
   every('metrics prune', 86_400_000, pruneObservability);
   // US-1404: daily backups of each business, to storage in its own region.
   every('backups', 3_600_000, runBackups);
   // US-904: alert managers about registers in use that stopped reporting in.
   every('silent registers', 60_000, checkSilentRegisters);
   // US-903: capture offline card payments once the gateway can be reached.
-  every('card capture', 30_000, capturePending);
+  every('card capture', 30_000, capturePending, { singleton: false });
   // US-107: custom domain checks and certificates.
   every('domains', 600_000, runDomainJobs);
   // US-1004: online store sync.
@@ -256,11 +259,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   // US-1003: accounting journals posted automatically.
   every('accounting auto-post', 3_600_000, autoPost);
   // US-705: campaign messages.
-  every('campaign delivery', 15_000, deliverCampaigns);
+  every('campaign delivery', 15_000, deliverCampaigns, { singleton: false });
   // US-805: scheduled report emails.
   every('scheduled reports', 300_000, runScheduledReports);
   // US-1002: send queued webhook events.
-  every('webhook delivery', 5_000, deliverDue);
+  every('webhook delivery', 5_000, deliverDue, { singleton: false });
   // US-1104/1105/1106: renew subscriptions, end cancelled ones, retry failed
   // charges, then bring the daily SaaS metrics up to date.
   every('billing', 3_600_000, async () => { await renewSubscriptions(); await runDunning(); await recordMetrics(); }, { runNow: true });
