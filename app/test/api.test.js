@@ -4474,3 +4474,45 @@ test('F11: a sale time the server overrides is kept and audited, and a drifting 
   reg = (await call('/registers/status', { token: A.token })).data.registers.find((x) => x.id === A.register);
   assert.equal(reg.clock_drift, false);
 });
+
+// ---------------------------------------------------------------- F12 sales stuck on a till (docs/failure-analysis.md)
+
+test('F12: a till online with offline sales waiting over an hour alerts managers once, and clears when they sync', async () => {
+  const { checkStuckQueues } = await import('../src/routes/registers.js');
+  const beat = (queued) => fetch(`${base}/api/registers/${A.register}/heartbeat`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${A.token}` },
+    body: JSON.stringify({ queued_sales: queued, client_time: new Date().toISOString() }) });
+  const reg = async () => (await call('/registers/status', { token: A.token })).data.registers.find((x) => x.id === A.register);
+
+  assert.equal((await beat(3)).status, 204);
+  let r = await reg();
+  assert.ok(r.queued_since);
+  assert.equal(r.queue_stuck, false);
+  const since = r.queued_since;
+  assert.equal((await beat(2)).status, 204);
+  assert.equal((await reg()).queued_since, since, 'still waiting since the first one');
+  assert.equal(await checkStuckQueues(), 0, 'not yet an hour');
+
+  // An hour later the till is still online, and the sales have not gone.
+  await adminPool.query("UPDATE registers SET queued_since = now() - interval '61 minutes' WHERE id = $1", [A.register]);
+  const mails = outbox.length;
+  assert.ok(await checkStuckQueues() >= 1);
+  assert.ok(outbox.slice(mails).some((m) => m.to === A.email && /not syncing/.test(m.subject)));
+  assert.ok((await adminPool.query("SELECT 1 FROM audit_log WHERE action = 'register.queue_stuck' AND entity_id = $1", [A.register])).rowCount);
+  assert.equal((await reg()).queue_stuck, true);
+  const again = outbox.length;
+  await checkStuckQueues();
+  assert.ok(!outbox.slice(again).some((m) => m.to === A.email), 'emailed once');
+
+  // A till that has gone silent is the silent-register alert's job, not this one.
+  await adminPool.query("UPDATE registers SET queue_alerted_at = NULL, last_seen_at = now() - interval '20 minutes' WHERE id = $1", [A.register]);
+  const silentMails = outbox.length;
+  await checkStuckQueues();
+  assert.ok(!outbox.slice(silentMails).some((m) => m.to === A.email && /not syncing/.test(m.subject)));
+
+  // The sales sync: the queue empties, the alert resets and is logged.
+  assert.equal((await beat(0)).status, 204);
+  r = await reg();
+  assert.equal(r.queued_since, null);
+  assert.equal((await adminPool.query('SELECT queue_alerted_at FROM registers WHERE id = $1', [A.register])).rows[0].queue_alerted_at, null);
+});
