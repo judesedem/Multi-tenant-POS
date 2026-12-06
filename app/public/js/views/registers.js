@@ -42,7 +42,7 @@ export async function render(root) {
           <td>${r.shift_id ? `Open since ${esc(fmtDateTime(r.shift_opened_at))}<div class="muted small">${esc(r.shift_opened_by || '')}</div>` : '<span class="muted">Closed</span>'}</td>
           <td class="small">${r.hardware ? (r.hardware.devices.length ? r.hardware.devices.map((d) => `${esc(d.kind)}: ${esc(d.model || d.name)}${d.supported ? '' : ' <span class="badge warn">unlisted</span>'}`).join('<br>')
             : '<span class="muted">Helper running, no devices</span>') : '<span class="muted">No helper</span>'}</td>
-          <td class="num">${r.queued_sales || ''}</td></tr>`).join('')}</tbody></table></div>
+          <td class="num">${r.queued_sales || ''}${r.queued_sales && r.queued_since ? `<div class="small ${r.queue_stuck ? 'text-danger' : 'muted'}">since ${esc(fmtDateTime(r.queued_since))}${r.queue_stuck ? ': not syncing' : ''}</div>` : ''}</td></tr>`).join('')}</tbody></table></div>
       ${can('settings.manage') ? `<form class="row card" data-silence style="margin-top:1rem;align-items:flex-end">
         <label class="field"><span>Alert when a register with an open shift is silent for (minutes)</span>
           <input type="number" name="minutes" min="5" max="1440" value="${d.silence_minutes}" style="max-width:8rem"></label>

@@ -20,7 +20,7 @@ import customerRoutes from './routes/customers.js';
 import priceListRoutes from './routes/priceLists.js';
 import modifierRoutes from './routes/modifiers.js';
 import tableRoutes from './routes/tables.js';
-import registerRoutes, { checkSilentRegisters, heartbeat } from './routes/registers.js';
+import registerRoutes, { checkSilentRegisters, checkStuckQueues, heartbeat } from './routes/registers.js';
 import momoRoutes, { momoWebhook } from './routes/momo.js';
 import { reconcilePending } from './momo.js';
 import { capturePending } from './acquirer.js';
@@ -250,6 +250,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   every('backups', 3_600_000, runBackups);
   // US-904: alert managers about registers in use that stopped reporting in.
   every('silent registers', 60_000, checkSilentRegisters);
+  // F12: tills online with offline sales stuck for over an hour.
+  every('stuck till queues', 300_000, checkStuckQueues);
   // US-903: capture offline card payments once the gateway can be reached.
   every('card capture', 30_000, capturePending, { singleton: false });
   // US-107: custom domain checks and certificates.
