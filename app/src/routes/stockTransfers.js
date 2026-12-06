@@ -132,7 +132,7 @@ router.post('/:id/dispatch', async (req, res) => {
     const t = await lock(c, id);
     if (t.status !== 'draft') throw conflict('This transfer has already been dispatched or closed');
     const lines = (await c.query(
-      `SELECT p.*, l.qty_sent FROM stock_transfer_lines l JOIN products p ON p.id = l.product_id WHERE l.transfer_id = $1`, [id])).rows;
+      `SELECT p.*, l.qty_sent FROM stock_transfer_lines l JOIN products p ON p.id = l.product_id WHERE l.transfer_id = $1 ORDER BY p.id`, [id])).rows; // F9: id order
     const to = (await c.query('SELECT name FROM stores WHERE id = $1', [t.to_store_id])).rows[0];
     for (const l of lines) {
       await moveStock(c, { storeId: t.from_store_id, product: l, change: -l.qty_sent, reason: 'transfer_out',
@@ -156,7 +156,7 @@ router.post('/:id/receive', async (req, res) => {
     const given = new Map((Array.isArray(b.lines) ? b.lines : []).map((l) => [uuid(l.product_id, 'product_id'),
       int(l.qty_received, { field: 'Quantity received', min: 0, max: 1_000_000 })]));
     const lines = (await c.query(
-      `SELECT p.*, l.qty_sent FROM stock_transfer_lines l JOIN products p ON p.id = l.product_id WHERE l.transfer_id = $1`, [id])).rows;
+      `SELECT p.*, l.qty_sent FROM stock_transfer_lines l JOIN products p ON p.id = l.product_id WHERE l.transfer_id = $1 ORDER BY p.id`, [id])).rows; // F9: id order
     for (const pid of given.keys()) if (!lines.some((l) => l.id === pid)) throw badRequest('That product is not part of this transfer');
     const from = (await c.query('SELECT name FROM stores WHERE id = $1', [t.from_store_id])).rows[0];
     let short = 0;
@@ -187,7 +187,7 @@ router.post('/:id/cancel', async (req, res) => {
     if (!['draft', 'in_transit'].includes(t.status)) throw conflict('This transfer is already closed');
     if (t.status === 'in_transit') {
       const lines = (await c.query(
-        `SELECT p.*, l.qty_sent FROM stock_transfer_lines l JOIN products p ON p.id = l.product_id WHERE l.transfer_id = $1`, [id])).rows;
+        `SELECT p.*, l.qty_sent FROM stock_transfer_lines l JOIN products p ON p.id = l.product_id WHERE l.transfer_id = $1 ORDER BY p.id`, [id])).rows; // F9: id order
       for (const l of lines) {
         await moveStock(c, { storeId: t.from_store_id, product: l, change: l.qty_sent, reason: 'transfer_in',
           memberId: req.auth.memberId, note: `${t.transfer_no} cancelled, returned`, transferId: id });

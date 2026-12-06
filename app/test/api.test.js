@@ -4339,3 +4339,32 @@ test('F8: an offline sale synced after its shift was closed joins that shift, an
   const now = await offline(new Date().toISOString());
   assert.equal(now.data.shift_id, next.id);
 });
+
+// ---------------------------------------------------------------- F9 lock order and retries (docs/failure-analysis.md)
+
+test('F9: stock is always changed in the order PostgreSQL sorts product ids', async () => {
+  const { byProductId } = await import('../src/inventory.js');
+  const ids = (await adminPool.query('SELECT gen_random_uuid()::text AS id FROM generate_series(1, 200)')).rows.map((r) => r.id);
+  const pg = (await adminPool.query('SELECT unnest($1::uuid[])::text AS id ORDER BY 1', [ids])).rows.map((r) => r.id);
+  assert.deepEqual([...ids].sort(byProductId), pg);
+  assert.deepEqual([...ids].map((i) => i.toUpperCase()).sort(byProductId).map((i) => i.toLowerCase()), pg);
+});
+
+test('F9: a deadlock victim is run again when asked, and the same sale sent twice at once is one sale', async () => {
+  let tries = 0;
+  const deadlock = () => Object.assign(new Error('deadlock detected'), { code: '40P01' });
+  const out = await withTenant(A.id, async () => { if (++tries === 1) throw deadlock(); return 'ok'; }, { retries: 2 });
+  assert.equal(out, 'ok');
+  assert.equal(tries, 2);
+  tries = 0;
+  await assert.rejects(withTenant(A.id, async () => { tries++; throw deadlock(); }), /deadlock/);
+  assert.equal(tries, 1, 'not retried unless asked');
+
+  // Two tabs (or a retry racing the first attempt) send one sale at the same moment.
+  const body = { register_id: A.register, idempotency_key: crypto.randomUUID(), lines: [{ product_id: A.product, qty: 1 }],
+    payments: [{ method: 'cash', amount_cents: 2000 }] };
+  const results = await Promise.all(Array.from({ length: 4 }, () => call('/sales', { token: A.token, method: 'POST', body })));
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 200, 200, 201], JSON.stringify(results.map((r) => r.data?.error)));
+  assert.equal(new Set(results.map((r) => r.data.id)).size, 1);
+  assert.equal((await adminPool.query('SELECT count(*)::int AS n FROM sales WHERE idempotency_key = $1', [body.idempotency_key])).rows[0].n, 1);
+});
