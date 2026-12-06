@@ -120,6 +120,9 @@ function summaryCard(s) {
       <tr><td><b>Expected in drawer</b></td><td class="num"><b>${money(s.expected_cash_cents)}</b></td></tr>
       ${s.counted_cash_cents != null ? `<tr><td>Counted</td><td class="num">${money(s.counted_cash_cents)}</td></tr>
       <tr><td>Variance</td><td class="num">${varianceBadge(s.variance_cents)}</td></tr>` : ''}
+      ${s.late_offline_sales_count ? `<tr><td>Offline sales synced after closing: ${s.late_offline_sales_count}
+        <span class="muted small">(cash ${money(s.late_offline_cash_cents)}, in the drawer when it was counted)</span></td><td></td></tr>
+      <tr><td>Variance including them</td><td class="num">${varianceBadge(s.variance_with_late_cents)}</td></tr>` : ''}
     </tbody></table>
   </div>`;
 }

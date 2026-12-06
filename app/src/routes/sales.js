@@ -85,7 +85,16 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
     const register = (await client.query('SELECT * FROM registers WHERE id = $1 AND active', [registerId])).rows[0];
     if (!register) throw notFound('Register not found');
-    const shift = await openShift(client, registerId);
+    // F8: a sale rung up offline belongs to the shift that was open on this
+    // register when it was rung up, even if that shift has been closed since
+    // (its cash was in the drawer when it was counted). Otherwise, today's open shift.
+    let shift = null;
+    if (b.offline && b.sold_at) {
+      shift = (await client.query(
+        `SELECT * FROM shifts WHERE register_id = $1 AND opened_at <= $2 AND (closed_at IS NULL OR closed_at >= $2)
+          ORDER BY opened_at DESC LIMIT 1`, [registerId, soldAt])).rows[0];
+    }
+    shift ||= await openShift(client, registerId);
     if (!shift) throw conflict('Open a shift on this register before selling');
 
     const ids = b.lines.map((l) => uuid(l.product_id, 'product_id'));
@@ -316,6 +325,10 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
     if (approvedBy && approvedBy !== req.auth.memberId) {
       await audit(client, req, 'sale.discount_approved', 'sale', sale.id, { approved_by: approvedBy, pct: basket.max_discount_pct });
+    }
+    if (shift.closed_at) {
+      await audit(client, req, 'sale.late_offline', 'sale', sale.id,
+        { shift_id: shift.id, sold_at: soldAt.toISOString(), shift_closed_at: new Date(shift.closed_at).toISOString(), total_cents: basket.total_cents });
     }
     if (soldBeforeLapse) {
       await audit(client, req, 'sale.offline_before_lapse', 'sale', sale.id,

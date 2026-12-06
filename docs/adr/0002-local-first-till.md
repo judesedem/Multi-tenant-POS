@@ -118,8 +118,13 @@ sale meets newer server state.
 5. **Customer erased (GDPR, US-1205).** The sale is recorded without the
    customer.
 6. **Table already closed by another till.** An offline bill is still recorded.
-7. **Shift closed, or no open shift on the register.** The sale is refused and
-   moved to `failed`. A manager reviews it, as with any sale outside a shift.
+7. **Shift closed before the sale synced.** The sale joins the shift that was
+   open on that register at `sold_at`, closed or not, and is audited as
+   `sale.late_offline`. The shift's summary shows these late sales and the
+   drawer variance once their cash is counted, since that cash was in the
+   drawer when it was counted. Only a sale from a time no shift covered (and
+   with no shift open now) is refused and moved to `failed` for a manager.
+   (Changed by F8, `docs/failure-analysis.md`.)
 8. **Card taken offline.** It is captured on sync. Above the business's offline
    card limit, it is flagged instead (US-903).
 9. **Loyalty points.** Spending points needs a connection, because the balance

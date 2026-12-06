@@ -34,6 +34,13 @@ export async function shiftSummary(client, shiftId) {
        JOIN memberships m ON m.id = cm.created_by JOIN users u ON u.id = m.user_id
       WHERE cm.shift_id = $1 ORDER BY cm.created_at`, [shiftId])).rows;
   const cashNet = tenders.find((t) => t.method === 'cash')?.net_cents || 0;
+  // F8: offline sales that synced after the shift was closed. Their cash was in
+  // the drawer when it was counted, but not in the expected figure fixed at close.
+  const late = shift.closed_at ? (await client.query(
+    `SELECT count(DISTINCT s.id)::int AS count,
+            coalesce(sum(p.amount_cents - p.change_cents) FILTER (WHERE p.method = 'cash'), 0)::int AS cash_cents
+       FROM sales s LEFT JOIN payments p ON p.sale_id = s.id
+      WHERE s.shift_id = $1 AND s.offline AND s.created_at > $2`, [shiftId, shift.closed_at])).rows[0] : { count: 0, cash_cents: 0 };
   const out = movements.filter((m) => m.type !== 'pay_in').reduce((s, m) => s + m.amount_cents, 0);
   const inn = movements.filter((m) => m.type === 'pay_in').reduce((s, m) => s + m.amount_cents, 0);
   const expected = shift.opening_float_cents + cashNet - out + inn;
@@ -45,6 +52,10 @@ export async function shiftSummary(client, shiftId) {
     cash_sales_net_cents: cashNet,
     expected_cash_cents: shift.closed_at ? shift.expected_cash_cents : expected,
     variance_cents: shift.closed_at ? shift.counted_cash_cents - shift.expected_cash_cents : null,
+    late_offline_sales_count: late.count,
+    late_offline_cash_cents: late.cash_cents,
+    // The variance once late offline cash is counted as expected.
+    variance_with_late_cents: shift.closed_at ? shift.counted_cash_cents - shift.expected_cash_cents - late.cash_cents : null,
   };
 }
 
