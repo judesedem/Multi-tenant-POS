@@ -58,10 +58,15 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
   if (!Array.isArray(b.payments) || b.payments.length === 0) throw badRequest('Add a payment');
 
   // Offline sales carry the time they were rung up on the till.
+  // F11: the till's own time is kept as till_sold_at. If it is not believable
+  // (a clock running fast, or older than 7 days) the server's time is used,
+  // and the override is audited.
   let soldAt = new Date();
+  let tillSoldAt = null;
   if (b.sold_at) {
     const t = new Date(b.sold_at);
     if (Number.isNaN(t.getTime())) throw badRequest('sold_at is not a valid time');
+    tillSoldAt = t;
     if (t < Date.now() + 5 * 60_000 && t > Date.now() - 7 * 86_400_000) soldAt = t;
   }
 
@@ -229,13 +234,13 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       `INSERT INTO sales (tenant_id, store_id, register_id, shift_id, cashier_id, approved_by, kind, receipt_no,
                           idempotency_key, subtotal_cents, discount_cents, tax_cents, total_cents, customer_email,
                           note, offline, sold_at, customer_id, points_earned, points_redeemed, loyalty_discount_cents,
-                          table_order_id)
-       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'sale', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+                          table_order_id, till_sold_at)
+       VALUES (current_tenant_id(), $1, $2, $3, $4, $5, 'sale', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
        RETURNING id`,
       [register.store_id, registerId, shift.id, req.auth.memberId, approvedBy, receiptNo, key, basket.subtotal_cents,
         basket.discount_cents, basket.tax_cents, basket.total_cents, str(b.customer_email, { field: 'Email', max: 200 }) || null,
         str(b.note, { field: 'Note', max: 300 }), Boolean(b.offline), soldAt, customer?.id || null, earned, redeem, basket.reward_cents,
-        tableOrder?.id || null],
+        tableOrder?.id || null, tillSoldAt],
     )).rows[0];
     // US-409: the last payment for a table closes its order and frees the table.
     if (tableOrder && !tableOrder.alreadyClosed && b.close_table_order !== false) {
@@ -334,6 +339,10 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
 
     if (approvedBy && approvedBy !== req.auth.memberId) {
       await audit(client, req, 'sale.discount_approved', 'sale', sale.id, { approved_by: approvedBy, pct: basket.max_discount_pct });
+    }
+    if (tillSoldAt && tillSoldAt.getTime() !== soldAt.getTime()) {
+      await audit(client, req, 'sale.sold_at_adjusted', 'sale', sale.id,
+        { till_sold_at: tillSoldAt.toISOString(), recorded_sold_at: soldAt.toISOString(), register_id: registerId });
     }
     if (shift.closed_at) {
       await audit(client, req, 'sale.late_offline', 'sale', sale.id,

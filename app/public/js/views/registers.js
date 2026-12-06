@@ -37,7 +37,7 @@ export async function render(root) {
         <thead><tr><th>Register</th><th>Store</th><th>Status</th><th>Last report</th><th>Shift</th><th>Hardware</th><th class="num">Offline sales waiting</th></tr></thead>
         <tbody>${d.registers.map((r) => `<tr>
           <td><b>${esc(r.name)}</b></td><td>${esc(r.store_name)}</td>
-          <td>${statusBadge(STATUS[r.status][0], STATUS[r.status][1])}</td>
+          <td>${statusBadge(STATUS[r.status][0], STATUS[r.status][1])}${r.clock_drift ? `<div class="small"><span class="badge warn">Clock ${clockDrift(r.clock_offset_ms)}</span></div>` : ''}</td>
           <td>${r.last_seen_at ? `${since(r.silent_seconds)}<div class="muted small">${esc(r.last_seen_by_name || '')}</div>` : '<span class="muted">—</span>'}</td>
           <td>${r.shift_id ? `Open since ${esc(fmtDateTime(r.shift_opened_at))}<div class="muted small">${esc(r.shift_opened_by || '')}</div>` : '<span class="muted">Closed</span>'}</td>
           <td class="small">${r.hardware ? (r.hardware.devices.length ? r.hardware.devices.map((d) => `${esc(d.kind)}: ${esc(d.model || d.name)}${d.supported ? '' : ' <span class="badge warn">unlisted</span>'}`).join('<br>')
@@ -58,4 +58,11 @@ export async function render(root) {
   };
   await draw();
   timer = setInterval(() => draw().catch(() => {}), 30_000);
+}
+
+// F11: how far a till's clock is out, e.g. "6 min slow". Offline sale times come from it.
+function clockDrift(offsetMs) {
+  const min = Math.round(Math.abs(offsetMs) / 60_000);
+  const amount = min >= 120 ? `${Math.round(min / 60)} h` : `${min} min`;
+  return `${amount} ${offsetMs > 0 ? 'slow' : 'fast'}`;
 }
