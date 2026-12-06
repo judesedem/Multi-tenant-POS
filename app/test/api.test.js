@@ -4,7 +4,8 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { createApp } from '../src/server.js';
-import { adminPool, withTenant, appPool, closePools } from '../src/db.js';
+import { adminPool, withTenant, appPool, closePools, jobPool, runAsJob, isDatabaseBusy } from '../src/db.js';
+import { runJob } from '../src/jobs.js';
 import { migrate } from '../src/migrate.js';
 import { outbox } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
@@ -3849,4 +3850,57 @@ test('local-first till: an offline sale keeps the price the till charged; the ap
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------- F2 database pools (docs/failure-analysis.md)
+
+test('F2: every pool has a connect timeout, a statement timeout and an idle-in-transaction timeout', () => {
+  for (const pool of [jobPool, appPool]) {
+    assert.ok(pool.options.connectionTimeoutMillis > 0);
+    assert.ok(pool.options.statement_timeout > 0);
+    assert.ok(pool.options.idle_in_transaction_session_timeout > 0);
+    assert.ok(pool.listenerCount('error') >= 1, 'an idle connection error must not crash the process');
+  }
+  assert.ok(isDatabaseBusy(new Error('timeout exceeded when trying to connect')));
+  assert.ok(isDatabaseBusy(Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })));
+  assert.ok(!isDatabaseBusy(Object.assign(new Error('duplicate key'), { code: '23505' })));
+});
+
+test('F2: background jobs use their own pool, so a full job pool never blocks sign-in or checkout', async () => {
+  // Every job connection is taken, as by webhook runs waiting on slow endpoints.
+  const held = await runAsJob(() => Promise.all(Array.from({ length: config.db.pools.job }, () => adminPool.connect())));
+  try {
+    assert.equal(jobPool.totalCount, config.db.pools.job);
+    const started = Date.now();
+    const me = await call('/auth/me', { token: A.token });
+    assert.equal(me.status, 200);
+    const sale = await call('/sales', { token: A.token, method: 'POST', body: {
+      idempotency_key: `f2-${run}`, register_id: A.register, lines: [{ product_id: A.product, qty: 1 }],
+      payments: [{ method: 'cash', amount_cents: 2000 }] } });
+    assert.ok([201, 409].includes(sale.status), JSON.stringify(sale.data)); // 409 only if no shift is open
+    assert.ok(Date.now() - started < 3000, 'requests did not wait for the job pool');
+    // A job, meanwhile, queues for the job pool rather than taking a request connection.
+    const before = jobPool.waitingCount;
+    const waiting = runJob('test', () => adminPool.query('SELECT 1'));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(jobPool.waitingCount, before + 1);
+    held.pop().release();
+    await waiting;
+  } finally {
+    for (const c of held) c.release();
+  }
+});
+
+test('F2: when the request pool is full, a request gets 503 with Retry-After instead of hanging', async () => {
+  const held = await Promise.all(Array.from({ length: config.db.pools.admin }, () => adminPool.connect()));
+  try {
+    const started = Date.now();
+    const res = await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${A.token}` } });
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get('retry-after'), '2');
+    assert.ok(Date.now() - started < config.db.limits.request.connectionTimeoutMillis + 3000);
+  } finally {
+    for (const c of held) c.release();
+  }
+  assert.equal((await call('/auth/me', { token: A.token })).status, 200);
 });
