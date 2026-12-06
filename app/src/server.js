@@ -3,7 +3,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
-import { adminPool, closePools } from './db.js';
+import { adminPool, closePools, isDatabaseBusy, runAsJob } from './db.js';
 import { authenticate, authenticateBackground, requireTenant } from './auth.js';
 import { HttpError } from './http.js';
 import authRoutes from './routes/auth.js';
@@ -59,6 +59,7 @@ import { openapi } from './openapi.js';
 import { requireFeature } from './flags.js';
 import { tx } from './http.js';
 import { serviceWorker } from './offlineShell.js';
+import { every, stopJobs } from './jobs.js';
 
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 
@@ -200,6 +201,14 @@ export function createApp() {
     if (err.type === 'entity.parse.failed') err = new HttpError(400, 'Request body is not valid JSON');
     // US-1401: row-level security refused a write (another store's rows).
     if (err.code === '42501' && /row-level security/.test(err.message)) err = new HttpError(403, 'You do not have access to that store');
+    // F2: the database is busy (no free connection, a statement or transaction
+    // ran too long). Retryable: tills queue the sale, the API client backs off.
+    if (!err.status && isDatabaseBusy(err)) {
+      res.set('Retry-After', '2');
+      captureError(err, req, 503);
+      console.error(`[error] ${req.method} ${req.path} tenant=${req.auth?.tenantId || '-'} request=${req.id} database busy: ${err.message}`);
+      return res.status(503).json({ error: 'The service is busy right now. Please try again in a moment.', retry_after: 2 });
+    }
     const status = err.status || 500;
     if (status >= 500) {
       // US-1303: tagged with the business and request, stored for the platform console.
@@ -218,44 +227,45 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   for (const signal of ['SIGTERM', 'SIGINT']) {
     process.once(signal, () => {
       console.log(`[server] ${signal}: shutting down gracefully`);
+      stopJobs();
       drain(server, { beforeExit: async () => { await flushMetrics().catch(() => {}); await closePools().catch(() => {}); } })
         .then(() => process.exit(0), (err) => { console.error('[server] shutdown failed', err); process.exit(1); });
     });
   }
+  // Background jobs (src/jobs.js): each runs on the job pool, apart from requests (F2).
   // US-503: catch lost mobile money webhooks and expire unanswered requests.
-  setInterval(() => reconcilePending().catch((err) => console.error('[momo] reconciliation failed', err)), 30_000).unref();
+  every('momo reconciliation', 30_000, reconcilePending);
   // US-502: the simulated card gateway sends its webhooks here; abandoned card charges are refunded.
   cardGateway.webhookUrl ||= `http://127.0.0.1:${config.port}/api/card-webhooks/stripe`;
-  setInterval(() => refundOrphans().catch((err) => console.error('[cards] refunds failed', err)), 300_000).unref();
+  every('card orphan refunds', 300_000, refundOrphans);
   // TE-03: idempotency keys are kept for 24 hours.
-  setInterval(() => pruneIdempotencyKeys().catch((err) => console.error('[idempotency] prune failed', err)), 3_600_000).unref();
+  every('idempotency prune', 3_600_000, pruneIdempotencyKeys);
   // US-1303: request metrics are written every minute; old ones are pruned daily.
-  setInterval(() => flushMetrics().catch((err) => console.error('[metrics] flush failed', err)), 60_000).unref();
-  setInterval(() => pruneObservability().catch((err) => console.error('[metrics] prune failed', err)), 86_400_000).unref();
+  every('metrics flush', 60_000, flushMetrics);
+  every('metrics prune', 86_400_000, pruneObservability);
   // US-1404: daily backups of each business, to storage in its own region.
-  setInterval(() => runBackups().catch((err) => console.error('[backups] failed', err)), 3_600_000).unref();
+  every('backups', 3_600_000, runBackups);
   // US-904: alert managers about registers in use that stopped reporting in.
-  setInterval(() => checkSilentRegisters().catch((err) => console.error('[registers] check failed', err)), 60_000).unref();
+  every('silent registers', 60_000, checkSilentRegisters);
   // US-903: capture offline card payments once the gateway can be reached.
-  setInterval(() => capturePending().catch((err) => console.error('[cards] capture failed', err)), 30_000).unref();
+  every('card capture', 30_000, capturePending);
+  // US-107: custom domain checks and certificates.
+  every('domains', 600_000, runDomainJobs);
+  // US-1004: online store sync.
+  every('ecommerce sync', 300_000, syncAllShops);
+  // US-1003: accounting journals posted automatically.
+  every('accounting auto-post', 3_600_000, autoPost);
+  // US-705: campaign messages.
+  every('campaign delivery', 15_000, deliverCampaigns);
   // US-805: scheduled report emails.
-  setInterval(() => runDomainJobs().catch((err) => console.error('[domains] job failed', err)), 600_000).unref();
-  setInterval(() => syncAllShops().catch((err) => console.error('[ecommerce] sync failed', err)), 300_000).unref();
-  setInterval(() => autoPost().catch((err) => console.error('[accounting] auto-post failed', err)), 3_600_000).unref();
-  setInterval(() => deliverCampaigns().catch((err) => console.error('[campaigns] delivery failed', err)), 15_000).unref();
-  setInterval(() => runScheduledReports().catch((err) => console.error('[reports] schedule run failed', err)), 300_000).unref();
+  every('scheduled reports', 300_000, runScheduledReports);
   // US-1002: send queued webhook events.
-  setInterval(() => deliverDue().catch((err) => console.error('[webhooks] delivery failed', err)), 5_000).unref();
+  every('webhook delivery', 5_000, deliverDue);
   // US-1104/1105/1106: renew subscriptions, end cancelled ones, retry failed
   // charges, then bring the daily SaaS metrics up to date.
-  const renew = () => renewSubscriptions().then(() => runDunning()).then(() => recordMetrics())
-    .catch((err) => console.error('[billing] hourly job failed', err));
+  every('billing', 3_600_000, async () => { await renewSubscriptions(); await runDunning(); await recordMetrics(); }, { runNow: true });
   // US-1205: remind admins of personal data requests nearing their deadline.
-  const privacy = () => dataRequestHousekeeping().catch((err) => console.error('[privacy] housekeeping failed', err))
-    // US-106: delete businesses whose 30-day recovery window after closing has passed.
-    .then(() => purgeClosedAccounts()).catch((err) => console.error('[account] purge failed', err));
-  privacy();
-  setInterval(privacy, 3_600_000).unref();
-  renew();
-  setInterval(renew, 3_600_000).unref();
+  every('privacy housekeeping', 3_600_000, dataRequestHousekeeping, { runNow: true });
+  // US-106: delete businesses whose 30-day recovery window after closing has passed.
+  every('closed account purge', 3_600_000, purgeClosedAccounts, { runNow: true });
 }

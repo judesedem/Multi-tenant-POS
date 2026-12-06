@@ -44,6 +44,27 @@ export const config = {
     appPassword: secrets.DB_APP_PASSWORD,
     sslMode: (process.env.DB_SSL || 'disable').toLowerCase(),
     ssl: dbSsl(),
+    // F2: pool sizes. Two instances run side by side during a blue/green release,
+    // so 2 × (admin + app + job + jobApp) = 86 must stay under PostgreSQL's max_connections (100).
+    pools: {
+      admin: Number(process.env.DB_POOL_ADMIN || 15),
+      app: Number(process.env.DB_POOL_APP || 20),
+      job: Number(process.env.DB_POOL_JOB || 5),
+      jobApp: Number(process.env.DB_POOL_JOB_APP || 3),
+    },
+    limits: {
+      request: {
+        connectionTimeoutMillis: Number(process.env.DB_CONNECT_TIMEOUT_MS || 5_000),
+        statement_timeout: Number(process.env.DB_STATEMENT_TIMEOUT_MS || 60_000),
+        idle_in_transaction_session_timeout: Number(process.env.DB_IDLE_TX_TIMEOUT_MS || 30_000),
+      },
+      // Jobs (backups, exports, metrics) may run longer statements, and wait longer for a connection.
+      job: {
+        connectionTimeoutMillis: Number(process.env.DB_JOB_CONNECT_TIMEOUT_MS || 30_000),
+        statement_timeout: Number(process.env.DB_JOB_STATEMENT_TIMEOUT_MS || 300_000),
+        idle_in_transaction_session_timeout: Number(process.env.DB_JOB_IDLE_TX_TIMEOUT_MS || 120_000),
+      },
+    },
   },
   jwtSecret: secrets.JWT_SECRET,
   backupKey: secrets.BACKUP_ENCRYPTION_KEY,
