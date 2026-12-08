@@ -3888,7 +3888,7 @@ test('F2: background jobs use their own pool, so a full job pool never blocks si
     const me = await call('/auth/me', { token: A.token });
     assert.equal(me.status, 200);
     const sale = await call('/sales', { token: A.token, method: 'POST', body: {
-      idempotency_key: `f2-${run}`, register_id: A.register, lines: [{ product_id: A.product, qty: 1 }],
+      idempotency_key: `f2-${run}`, register_id: A.register, idempotency_key: crypto.randomUUID(), lines: [{ product_id: A.product, qty: 1 }],
       payments: [{ method: 'cash', amount_cents: 2000 }] } });
     assert.ok([201, 409].includes(sale.status), JSON.stringify(sale.data)); // 409 only if no shift is open
     assert.ok(Date.now() - started < 3000, 'requests did not wait for the job pool');
@@ -4614,7 +4614,7 @@ test('US-301: a store has its own time zone and tax rules; a register knows its 
   const shift = (await call('/shifts/open', { token: A.token, method: 'POST', body: { register_id: A.register, opening_float_cents: 0 } }));
   assert.ok([201, 409].includes(shift.status), JSON.stringify(shift.data));
   const sale = await call('/sales', { token: A.token, method: 'POST', body: {
-    register_id: A.register, lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'cash', amount_cents: 1000 }] } });
+    register_id: A.register, idempotency_key: crypto.randomUUID(), lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'cash', amount_cents: 1000 }] } });
   assert.equal(sale.status, 201, JSON.stringify(sale.data));
   assert.equal(sale.data.tax_cents, 0);
   assert.equal(sale.data.total_cents, 1000);
