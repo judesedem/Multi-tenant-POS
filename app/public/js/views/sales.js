@@ -1,8 +1,8 @@
 // Sales history, receipts and refunds (US-405, US-407).
-import { api, newKey, failedSales } from '../api.js';
+import { api, newKey, failedSales, download } from '../api.js';
 import { can, currentRegister } from '../state.js';
 import {
-  esc, money, fmtDateTime, localToday, modal, receiptHtml, printReceipt, toast, errorToast, withApproval, statusBadge,
+  esc, money, fmtDateTime, localToday, modal, receiptHtml, printReceipt, receiptSendButtons, wireReceiptSend, toast, errorToast, withApproval, statusBadge,
   formValues,
 } from '../ui.js';
 
@@ -94,9 +94,10 @@ async function openSale(id, reload) {
     title: `${sale.kind === 'refund' ? 'Refund' : 'Sale'} ${sale.receipt_no}`,
     body: `${receiptHtml(sale)}
       ${sale.refunds?.length ? `<p class="muted small" style="margin-top:1rem">Refunds: ${sale.refunds.map((r) => `${esc(r.receipt_no)} (${money(r.total_cents)})`).join(', ')}</p>` : ''}`,
-    foot: `<button class="btn" data-print>Print</button>${refundable ? '<button class="btn danger" data-refund>Refund items</button>' : ''}<button class="btn primary" data-close>Close</button>`,
+    foot: `<button class="btn" data-print>Print</button>${receiptSendButtons(sale)}${refundable ? '<button class="btn danger" data-refund>Refund items</button>' : ''}<button class="btn primary" data-close>Close</button>`,
     onOpen: (el, close) => {
       el.querySelector('[data-print]').addEventListener('click', () => printReceipt(sale));
+      wireReceiptSend(el, sale, { api, download });
       el.querySelector('[data-refund]')?.addEventListener('click', () => { close(); refund(sale, reload); });
     },
   });

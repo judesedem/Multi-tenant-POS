@@ -336,3 +336,39 @@ export async function payInvoice(client, id, actor, { idempotencyKey = null } = 
   await recovered(client, inv, charge.reference, actor);
   return (await client.query('SELECT * FROM subscription_invoices WHERE id = $1', [id])).rows[0];
 }
+
+// US-1103: emails on days 7, 12 and 14 of the free trial (day 1 is sign-up).
+export const TRIAL_REMINDER_DAYS = [7, 12, 14];
+
+export async function sendTrialReminders(now = new Date()) {
+  const due = (await adminPool.query(
+    `SELECT t.id, t.name, t.trial_ends_at, t.trial_reminders_sent,
+            floor(extract(epoch FROM $1::timestamptz - (t.trial_ends_at - interval '14 days')) / 86400)::int + 1 AS day
+       FROM tenants t
+      WHERE t.subscription_status = 'trialing' AND t.status = 'active' AND t.closed_at IS NULL
+        AND t.trial_ends_at > $1::timestamptz - interval '1 day'`, [now])).rows;
+  let sent = 0;
+  for (const t of due) {
+    const days = TRIAL_REMINDER_DAYS.filter((d) => d <= t.day && !t.trial_reminders_sent.includes(d));
+    if (!days.length) continue;
+    // Marked first, in one statement, so two instances cannot both send. A job
+    // that was off for days sends one email, not a backlog.
+    const claimed = await adminPool.query(
+      'UPDATE tenants SET trial_reminders_sent = trial_reminders_sent || $2::int[] WHERE id = $1 AND NOT trial_reminders_sent && $2::int[]',
+      [t.id, days]);
+    if (!claimed.rowCount) continue;
+    const owners = (await adminPool.query(
+      `SELECT u.email, u.full_name FROM memberships m JOIN users u ON u.id = m.user_id
+        WHERE m.tenant_id = $1 AND m.role = 'owner' AND m.active`, [t.id])).rows;
+    const ends = t.trial_ends_at.toISOString().slice(0, 10);
+    for (const o of owners) {
+      await sendMail({
+        to: o.email,
+        subject: `Your TillCloud free trial ends on ${ends}`,
+        text: `Hi ${o.full_name},\n\nThe free trial for ${t.name} ends on ${ends}. Choose a plan to keep selling:\n\n${config.appUrl}/#/settings\n\n`
+          + 'Your data is kept for at least 30 days after the trial ends.',
+      }).then(() => { sent += 1; }, (err) => console.error('[billing] trial reminder failed', err.message));
+    }
+  }
+  return sent;
+}

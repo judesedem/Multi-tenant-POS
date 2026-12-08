@@ -66,6 +66,9 @@ services:
       DB_APP_PASSWORD: ${DB_APP_PASSWORD:?Run ./build.sh to create .env}
       JWT_SECRET: ${JWT_SECRET:?Run ./build.sh to create .env}
       APP_URL: ${APP_URL:-http://localhost:${APP_PORT:-8080}}
+      # Email delivery; unset, messages are only written to the log.
+      SMTP_URL: ${SMTP_URL:-}
+      MAIL_FROM: ${MAIL_FROM:-}
       # US-1202: TLS to the database, with the server's certificate checked.
       DB_SSL: verify-full
       DB_SSL_CA: /certs/ca.crt

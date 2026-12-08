@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import { emailReceipt, receiptPdf, smsReceipt } from '../receipts.js';
+import { throttled } from '../emailTokens.js';
 import crypto from 'node:crypto';
 import { requirePermission, resolveApproval } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, int, notFound, str, tx, uuid, date } from '../http.js';
@@ -360,13 +362,18 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
       await audit(client, req, 'sale.offline_price_kept', 'sale', sale.id, { sold_at: soldAt.toISOString(), lines: offlinePriceKept });
     }
     if (b.customer_email) {
-      // Stand-in for the email provider (US-407).
       await audit(client, req, 'receipt.emailed', 'sale', sale.id, { to: b.customer_email });
     }
     // US-1002: queued in this transaction, so the event exists if and only if the sale does.
     await emitEvent(client, 'sale.created', await loadSale(client, sale.id));
     return { id: sale.id, replayed: false, alert };
   }, { retries: 2, retryOn: sameSaleRecordedMeanwhile });
+  // US-407: sent once the sale is committed, and not again for a replay.
+  if (b.customer_email && !result.replayed) {
+    tx(req, (c) => receiptFor(c, result.id))
+      .then((r) => emailReceipt(String(b.customer_email).trim(), r.sale, r.tenant, r.timezone))
+      .catch((err) => console.error('[receipt] email failed', err.message));
+  }
   if (result.alert) sendLowStockAlert(result.alert.recipients, result.alert.store, result.alert.items);
 
   // US-903: try to capture offline card payments straight away; the
@@ -502,6 +509,40 @@ export async function verifyLedger(c) {
 }
 router.get('/ledger/verify', requirePermission('reports.view'), async (req, res) => {
   res.json(await tx(req, (c) => verifyLedger(c)));
+});
+
+async function receiptFor(c, id) {
+  const sale = await loadSale(c, id);
+  const tenant = (await c.query('SELECT name, currency, locale, address, phone, receipt_header, receipt_footer FROM tenants')).rows[0];
+  const timezone = (await c.query('SELECT store_tz($1) AS tz', [sale.store_id])).rows[0].tz;
+  return { sale, tenant, timezone };
+}
+
+// US-407: the receipt as an A4 PDF, or sent again by email or text.
+router.get('/:id/receipt.pdf', requirePermission('sales.view'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const { sale, tenant, timezone } = await tx(req, (c) => receiptFor(c, id));
+  res.set('Content-Type', 'application/pdf');
+  res.set('Content-Disposition', `attachment; filename="${sale.receipt_no}.pdf"`);
+  res.send(receiptPdf(sale, tenant, timezone));
+});
+
+router.post('/:id/receipt', requirePermission('pos.sell'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const email = str(req.body?.email, { field: 'Email', max: 200 });
+  const phone = str(req.body?.phone, { field: 'Phone', max: 40 });
+  if (Boolean(email) === Boolean(phone)) throw badRequest('Give an email address or a phone number');
+  if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw badRequest('Enter a valid email address');
+  // Receipts cannot be used to flood an inbox or run up an SMS bill.
+  if (throttled(`receipt:${id}`, 5)) throw new HttpError(429, 'This receipt has been sent several times. Try again later.');
+  const { sale, tenant, timezone } = await tx(req, (c) => receiptFor(c, id));
+  if (email) await emailReceipt(email, sale, tenant, timezone);
+  else {
+    const sent = await smsReceipt(phone, sale, tenant, timezone);
+    if (sent.status !== 'delivered') throw badRequest(sent.error || 'The message could not be sent');
+  }
+  await tx(req, (c) => audit(c, req, email ? 'receipt.emailed' : 'receipt.sms', 'sale', id, { to: email || phone }));
+  res.json({ ok: true });
 });
 
 router.get('/:id', requirePermission('sales.view'), async (req, res) => {

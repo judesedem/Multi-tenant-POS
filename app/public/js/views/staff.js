@@ -88,16 +88,9 @@ export async function render(root) {
           const v = formValues(f);
           const r = await api('/staff', { method: 'POST', body: { ...v, role: undefined, ...roleBody(v.role) } });
           close();
-          if (r.temp_password) {
-            modal({
-              title: 'Staff member added',
-              body: `<p>Give these sign-in details to ${esc(r.email)}. The password is shown only once.</p>
-                <div class="card"><b>Email:</b> ${esc(r.email)}<br><b>Temporary password:</b> <code>${esc(r.temp_password)}</code></div>`,
-              foot: '<button class="btn primary" data-close>Done</button>',
-            });
-          } else {
-            toast(`${r.email} already had an account and can now sign in to this business`, 'ok');
-          }
+          if (r.invited === null) toast(`${r.email} was added, but the email could not be sent. Use Resend invite.`, 'error');
+          else if (r.invited) toast(`Invitation emailed to ${r.email}. It is valid for 7 days.`, 'ok');
+          else toast(`${r.email} already had an account and can now sign in to this business`, 'ok');
           render(root);
         } catch (err) { el.querySelector('[data-err]').textContent = err.message; }
       }),

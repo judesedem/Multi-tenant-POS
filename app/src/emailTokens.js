@@ -2,7 +2,7 @@
 // SHA-256 hash is stored, so a database leak does not expose working links.
 import crypto from 'node:crypto';
 
-const TABLES = { reset: 'password_resets', verify: 'email_verifications' };
+const TABLES = { reset: 'password_resets', verify: 'email_verifications', invite: 'staff_invites' };
 
 const hash = (token) => crypto.createHash('sha256').update(token).digest('hex');
 
