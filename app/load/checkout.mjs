@@ -13,6 +13,12 @@
 // sale with a payment, exactly as the till does. The run fails (exit 1) if the
 // error rate or the latency percentiles break the thresholds below. The load
 // tenants are deleted at the end.
+//
+// Each till rings one unmeasured sale first (cold connections and caches are
+// not what is being tested). Even the quick run lasts a minute: with 20 seconds
+// (67 sales) p95 was the 4th slowest sale, so one stall of about a second on a
+// shared CI machine failed it. The slowest sales are listed with when they
+// started, to tell a one-off stall from slowness throughout.
 import crypto from 'node:crypto';
 import { adminPool, closePools } from '../src/db.js';
 
@@ -24,7 +30,7 @@ const opts = {
   registers: env('LOAD_REGISTERS', 2),
   peakPerRegisterPerMin: env('LOAD_PEAK_SALES_PER_REGISTER_MIN', 1),
   multiplier: env('LOAD_MULTIPLIER', 10),
-  seconds: env('LOAD_SECONDS', quick ? 20 : 60),
+  seconds: env('LOAD_SECONDS', 60),
   catalogEvery: env('LOAD_CATALOG_EVERY', 10),
 };
 const thresholds = {
@@ -98,7 +104,7 @@ function percentile(sorted, p) {
   return sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)];
 }
 
-async function checkout(tenant, registerId, n, results) {
+async function checkout(tenant, registerId, n, results, at = 0) {
   const started = performance.now();
   try {
     if (n % opts.catalogEvery === 0) {
@@ -111,7 +117,9 @@ async function checkout(tenant, registerId, n, results) {
       idempotency_key: crypto.randomUUID(), register_id: registerId, lines,
       payments: [{ method: 'cash', amount_cents: 1000000 }] } });
     if (r.status !== 201) throw new Error(`sale HTTP ${r.status} ${r.data?.error || ''}`);
-    results.ok.push(performance.now() - started);
+    const ms = performance.now() - started;
+    results.ok.push(ms);
+    results.timed.push({ ms: Math.round(ms), at_s: Number(at.toFixed(1)) });
   } catch (err) {
     results.errors.push(err.message);
     results.failedMs.push(performance.now() - started);
@@ -138,7 +146,12 @@ async function main() {
   const tills = tenants.flatMap((t) => t.registers.map((r) => ({ tenant: t, registerId: r })));
   console.log(`  set up ${tenants.length} businesses, ${tills.length} registers`);
 
-  const results = { ok: [], errors: [], failedMs: [] };
+  // Warm-up, not measured: one sale on every till.
+  const warmup = { ok: [], timed: [], errors: [], failedMs: [] };
+  for (const till of tills) await checkout(till.tenant, till.registerId, 0, warmup);
+  if (warmup.errors.length) throw new Error(`warm-up sale failed: ${warmup.errors[0]}`);
+
+  const results = { ok: [], timed: [], errors: [], failedMs: [] };
   const total = Math.round(ratePerSec * opts.seconds);
   const intervalMs = 1000 / ratePerSec;
   const inflight = [];
@@ -148,7 +161,7 @@ async function main() {
     const wait = due - performance.now();
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     const till = tills[n % tills.length];
-    inflight.push(checkout(till.tenant, till.registerId, Math.floor(n / tills.length), results));
+    inflight.push(checkout(till.tenant, till.registerId, Math.floor(n / tills.length), results, (n * intervalMs) / 1000));
   }
   await Promise.all(inflight);
   const elapsed = (performance.now() - t0) / 1000;
@@ -174,6 +187,7 @@ async function main() {
   if (report.achieved_per_sec < ratePerSec * thresholds.throughput) failures.push(`throughput ${report.achieved_per_sec.toFixed(1)}/s < ${(ratePerSec * thresholds.throughput).toFixed(1)}/s`);
 
   console.log(JSON.stringify(report, null, 2));
+  console.log(`slowest (ms @ seconds into the run): ${[...results.timed].sort((a, b) => b.ms - a.ms).slice(0, 10).map((s) => `${s.ms}@${s.at_s}`).join(', ')}`);
   if (results.errors.length) {
     const counts = {};
     for (const e of results.errors) counts[e] = (counts[e] || 0) + 1;
