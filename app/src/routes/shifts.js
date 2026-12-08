@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { requirePermission, resolveApproval } from '../auth.js';
-import { audit, badRequest, conflict, int, notFound, str, tx, uuid } from '../http.js';
+import { HttpError, audit, badRequest, conflict, int, notFound, str, tx, uuid } from '../http.js';
 
 const router = Router();
 
@@ -135,14 +135,28 @@ router.post('/:id/close', requirePermission('shift.operate'), async (req, res) =
   const out = await tx(req, async (client) => {
     const summary = await shiftSummary(client, id);
     if (summary.closed_at) throw conflict('This shift is already closed');
+    // US-504: not while a sale is in progress: a payment still waiting on a card
+    // reader or a phone, or baskets on hold that nobody has said to discard.
+    const waiting = (await client.query(
+      `SELECT (SELECT count(*) FROM card_payment_intents WHERE register_id = $1 AND sale_id IS NULL AND status = 'processing'
+                  AND created_at > now() - interval '10 minutes')
+            + (SELECT count(*) FROM momo_requests WHERE register_id = $1 AND sale_id IS NULL AND status = 'pending'
+                  AND created_at > now() - interval '10 minutes') AS n`, [summary.register_id])).rows[0].n;
+    if (Number(waiting)) throw conflict('A payment is still in progress on this register. Finish or cancel it first.');
+    const held = (await client.query('SELECT count(*)::int AS n FROM held_baskets WHERE register_id = $1', [summary.register_id])).rows[0].n;
+    if (held && req.body?.discard_held !== true) {
+      throw new HttpError(409, `${held} basket${held === 1 ? ' is' : 's are'} on hold on this register. Finish or discard ${held === 1 ? 'it' : 'them'} before closing.`,
+        { held_baskets: held });
+    }
     await client.query(
       `UPDATE shifts SET closed_at = now(), closed_by = $1, expected_cash_cents = $2, counted_cash_cents = $3, notes = $4
         WHERE id = $5`, [req.auth.memberId, summary.expected_cash_cents, counted, notes, id]);
-    // Any baskets left on hold belong to the shift that is ending.
+    // Only reached with baskets on hold when the person chose to discard them.
     await client.query('DELETE FROM held_baskets WHERE register_id = $1', [summary.register_id]);
     await audit(client, req, 'shift.closed', 'shift', id, {
       expected_cash_cents: summary.expected_cash_cents, counted_cash_cents: counted,
       variance_cents: counted - summary.expected_cash_cents,
+      discarded_held_baskets: held || undefined,
     });
     return shiftSummary(client, id);
   });
