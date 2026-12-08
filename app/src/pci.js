@@ -42,7 +42,7 @@ export function maskPans(text) {
 
 // Not checked: secrets the person typed (never stored as typed), and fields that
 // are long numbers by nature (phone numbers, EAN/UPC barcodes, a barcode typed into search).
-const SKIP = /^(password|new_password|current_password|pin|owner_pin|approval_pin|code|token|secret|client_secret|phone|msisdn|barcode|q|external_order_id|csv)$/;
+const SKIP = /^(password|new_password|current_password|pin|owner_pin|approval_pin|code|token|secret|client_secret|phone|msisdn|barcode|q|external_order_id|csv|logo|device_id)$/;
 
 function walk(value, key, depth = 0) {
   if (depth > 8 || value == null) return null;

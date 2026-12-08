@@ -60,6 +60,10 @@ export async function render(root) {
         <label class="field"><span>Currency</span><input type="text" name="currency" maxlength="3" value="${esc(t.currency)}"></label>
         <label class="field"><span>Timezone</span><select name="timezone">${zones.map((z) => `<option ${z === t.timezone ? 'selected' : ''}>${esc(z)}</option>`).join('')}</select></label>
       </div>
+      <label class="field"><span>Number and date format (e.g. en-GH, fr-FR; empty: the device's)</span>
+        <input type="text" name="locale" maxlength="35" value="${esc(t.locale || '')}" style="max-width:10rem"></label>
+      <label class="field"><span>Logo for receipts (PNG or JPEG, up to 100 KB)</span><input type="file" data-logo accept="image/png,image/jpeg"></label>
+      ${t.logo ? `<div class="row"><img src="${esc(t.logo)}" alt="Current logo" style="max-height:48px"><label class="checkbox"><input type="checkbox" data-nologo> Remove logo</label></div>` : ''}
       <label class="field"><span>Address</span><input type="text" name="address" value="${esc(t.address)}"></label>
       <label class="field"><span>Receipt header</span><input type="text" name="receipt_header" value="${esc(t.receipt_header)}"></label>
       <label class="field"><span>Receipt footer</span><input type="text" name="receipt_footer" value="${esc(t.receipt_footer)}"></label>
@@ -74,7 +78,18 @@ export async function render(root) {
     el.querySelector('form').addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
-        await api('/tenant', { method: 'PUT', body: formValues(e.target) });
+        const body = formValues(e.target);
+        const file = e.target.querySelector('[data-logo]').files[0];
+        if (e.target.querySelector('[data-nologo]')?.checked) body.logo = '';
+        if (file) {
+          body.logo = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(new Error('The file could not be read'));
+            reader.readAsDataURL(file);
+          });
+        }
+        await api('/tenant', { method: 'PUT', body });
         await loadMe();
         toast('Saved', 'ok');
       } catch (err) { errorToast(err); }
@@ -291,12 +306,37 @@ export async function render(root) {
     const [data, lists] = await Promise.all([api('/stores'), api('/price-lists')]);
     el.innerHTML = `<div class="row end" style="margin-bottom:1rem">
         <a class="btn" href="#/registers">Register status</a><button class="btn" data-add-store>Add store</button><button class="btn primary" data-add-reg>Add register</button></div>
-      <div class="grid-2">${data.stores.map((s) => `<div class="card"><h2>${esc(s.name)}</h2><p class="muted small">${esc(s.address)}</p>
+      <div class="grid-2">${data.stores.map((s) => `<div class="card"><h2>${esc(s.name)}</h2><p class="muted small">${esc(s.address)}${s.timezone ? ` · ${esc(s.timezone)}` : ''}</p>
+        <button class="btn sm" data-store-edit="${s.id}" style="margin-bottom:.75rem">Time zone and tax rules</button>
         <label class="field" style="margin-bottom:.75rem"><span>Prices</span><select data-store-list="${s.id}">
           <option value="">Normal prices</option>${lists.map((l) => `<option value="${l.id}" ${l.id === s.price_list_id ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}
         </select></label>
         <table><tbody>${data.registers.filter((r) => r.store_id === s.id).map((r) => `<tr><td>${esc(r.name)}</td>
           <td class="muted small">${r.id === currentRegister()?.id ? 'this device' : ''}</td></tr>`).join('') || '<tr><td class="muted">No registers</td></tr>'}</tbody></table></div>`).join('')}</div>`;
+    // US-301
+    el.querySelectorAll('[data-store-edit]').forEach((b) => b.addEventListener('click', () => {
+      const s = data.stores.find((x) => x.id === b.dataset.storeEdit);
+      const rate = (r) => `${esc(r.name)} ${Number((r.rate * 100).toFixed(2))}%`;
+      modal({
+        title: s.name,
+        body: `<form class="stack" data-f>
+          <label class="field"><span>Time zone</span><select name="timezone"><option value="">Same as the business</option>
+            ${Intl.supportedValuesOf('timeZone').map((z) => `<option ${z === s.timezone ? 'selected' : ''}>${esc(z)}</option>`).join('')}</select></label>
+          <p class="muted small">Tax in this store: charge a different rate from the product's own.</p>
+          ${data.tax_rates.map((r) => `<label class="field"><span>Products at ${rate(r)} are charged</span><select data-rule="${r.id}">
+            <option value="">${rate(r)} (unchanged)</option>
+            ${data.tax_rates.filter((x) => x.id !== r.id).map((x) => `<option value="${x.id}" ${data.tax_rules.some((u) => u.store_id === s.id && u.tax_rate_id === r.id && u.applied_tax_rate_id === x.id) ? 'selected' : ''}>${rate(x)}</option>`).join('')}</select></label>`).join('')}
+          <p class="error-text" data-err></p></form>`,
+        foot: '<button class="btn" data-close>Cancel</button><button class="btn primary" data-ok>Save</button>',
+        onOpen: (m, close) => m.querySelector('[data-ok]').addEventListener('click', async () => {
+          const tax_rules = [...m.querySelectorAll('[data-rule]')].filter((x) => x.value).map((x) => ({ tax_rate_id: x.dataset.rule, applied_tax_rate_id: x.value }));
+          try {
+            await api(`/stores/${s.id}`, { method: 'PUT', body: { timezone: m.querySelector('[name=timezone]').value, tax_rules } });
+            close(); await loadMe(); toast('Store updated', 'ok'); stores(el);
+          } catch (err) { m.querySelector('[data-err]').textContent = err.message; }
+        }),
+      });
+    }));
     // US-306: which price list each store sells from.
     el.querySelectorAll('[data-store-list]').forEach((sel) => sel.addEventListener('change', async () => {
       try {

@@ -49,6 +49,32 @@ router.get('/tenants', async (req, res) => {
   res.json({ tenants: rows, totals });
 });
 
+// US-104: support can change a currency that sales have locked. Recorded amounts are not converted.
+router.post('/tenants/:id/currency', async (req, res) => {
+  const id = uuid(req.params.id);
+  const currency = str(req.body?.currency, { field: 'Currency', required: true }).toUpperCase();
+  const reason = str(req.body?.reason, { field: 'Reason', max: 200, required: true });
+  if (!/^[A-Z]{3}$/.test(currency)) throw badRequest('Currency must be a 3-letter ISO code');
+  const client = await adminPool.connect();
+  try {
+    await client.query('BEGIN');
+    const old = (await client.query('SELECT currency FROM tenants WHERE id = $1 FOR NO KEY UPDATE', [id])).rows[0];
+    if (!old) throw notFound('Business not found');
+    await client.query('UPDATE tenants SET currency = $1 WHERE id = $2', [currency, id]);
+    await client.query(
+      `INSERT INTO audit_log (tenant_id, actor_name, action, entity, entity_id, details)
+       VALUES ($1, $2, 'tenant.currency_overridden', 'tenant', $3, $4)`,
+      [id, `${req.auth.name} (TillCloud support)`, id, { from: old.currency, to: currency, reason }]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+  res.json({ currency });
+});
+
 async function setStatus(req, res, status) {
   const id = uuid(req.params.id);
   const reason = str(req.body?.reason, { field: 'Reason', max: 200 }) || 'not given';

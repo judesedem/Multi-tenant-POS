@@ -6,7 +6,7 @@ export function esc(value) {
 }
 
 export function money(cents, currency = state.me?.tenant?.currency || 'USD') {
-  return formatMoney(cents, currency);
+  return formatMoney(cents, currency, locale());
 }
 
 /** Parse a typed amount ("12.50") into integer minor units. */
@@ -20,11 +20,12 @@ export function fromCents(cents) {
 }
 
 const tz = () => state.me?.tenant?.timezone || undefined;
-export function fmtDateTime(v) {
-  return v ? new Date(v).toLocaleString(undefined, { timeZone: tz(), dateStyle: 'medium', timeStyle: 'short' }) : '';
+const locale = () => state.me?.tenant?.locale || undefined;
+export function fmtDateTime(v, timeZone = tz()) {
+  return v ? new Date(v).toLocaleString(locale(), { timeZone, dateStyle: 'medium', timeStyle: 'short' }) : '';
 }
 export function fmtDate(v) {
-  return v ? new Date(v).toLocaleDateString(undefined, { timeZone: tz(), dateStyle: 'medium' }) : '';
+  return v ? new Date(v).toLocaleDateString(locale(), { timeZone: tz(), dateStyle: 'medium' }) : '';
 }
 /** Today as YYYY-MM-DD in the business's timezone. */
 export function localToday(offsetDays = 0) {
@@ -156,10 +157,12 @@ export function receiptDoc(sale) {
   const t = state.me.tenant;
   const cur = t.currency;
   const isRefund = sale.kind === 'refund';
+  // US-301: the time at the store that made the sale.
+  const store = state.me.stores?.find((s) => s.id === (sale.store_id || state.me.registers?.find((r) => r.id === sale.register_id)?.store_id));
   const rows = [{ c: t.receipt_header || t.name, big: true }];
   if (t.address) rows.push({ c: t.address });
   if (t.phone) rows.push({ c: t.phone });
-  rows.push({ hr: true }, { l: isRefund ? 'REFUND' : 'Receipt', r: sale.receipt_no }, { l: fmtDateTime(sale.sold_at), r: sale.register_name || '' },
+  rows.push({ hr: true }, { l: isRefund ? 'REFUND' : 'Receipt', r: sale.receipt_no }, { l: fmtDateTime(sale.sold_at, store?.timezone || t.timezone), r: sale.register_name || '' },
     { t: `Served by ${sale.cashier_name || ''}` });
   if (sale.customer_name) rows.push({ t: `Customer: ${sale.customer_name}` });
   if (sale.offline_pending) rows.push({ c: 'OFFLINE: will sync when connected', bold: true });
@@ -201,7 +204,8 @@ export function receiptDoc(sale) {
 }
 
 export function receiptHtml(sale) {
-  return `<div class="receipt">${receiptDoc(sale).map((row) => {
+  const logo = state.me.tenant.logo ? `<img class="logo" src="${esc(state.me.tenant.logo)}" alt="" style="display:block;margin:0 auto .5rem;max-width:60%;max-height:80px">` : '';
+  return `<div class="receipt">${logo}${receiptDoc(sale).map((row) => {
     if (row.hr) return '<hr>';
     if (row.c !== undefined) return `<div class="c${row.big ? ' big' : ''}">${row.bold ? `<b>${esc(row.c)}</b>` : esc(row.c)}</div>`;
     if (row.l !== undefined) return `<div class="r${row.big ? ' big' : ''}"><span>${esc(row.l).replace(/^ +/, (m) => '&nbsp;'.repeat(m.length))}</span><span>${esc(row.r)}</span></div>`;

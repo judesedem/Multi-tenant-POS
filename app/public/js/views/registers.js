@@ -37,7 +37,7 @@ export async function render(root) {
         <thead><tr><th>Register</th><th>Store</th><th>Status</th><th>Last report</th><th>Shift</th><th>Hardware</th><th class="num">Offline sales waiting</th></tr></thead>
         <tbody>${d.registers.map((r) => `<tr>
           <td><b>${esc(r.name)}</b></td><td>${esc(r.store_name)}</td>
-          <td>${statusBadge(STATUS[r.status][0], STATUS[r.status][1])}${r.clock_drift ? `<div class="small"><span class="badge warn">Clock ${clockDrift(r.clock_offset_ms)}</span></div>` : ''}</td>
+          <td>${statusBadge(STATUS[r.status][0], STATUS[r.status][1])}${r.device_id ? `<div class="small muted">Device ${esc(r.device_id.slice(0, 8))}</div>` : ''}${r.clock_drift ? `<div class="small"><span class="badge warn">Clock ${clockDrift(r.clock_offset_ms)}</span></div>` : ''}</td>
           <td>${r.last_seen_at ? `${since(r.silent_seconds)}<div class="muted small">${esc(r.last_seen_by_name || '')}</div>` : '<span class="muted">—</span>'}</td>
           <td>${r.shift_id ? `Open since ${esc(fmtDateTime(r.shift_opened_at))}<div class="muted small">${esc(r.shift_opened_by || '')}</div>` : '<span class="muted">Closed</span>'}</td>
           <td class="small">${r.hardware ? (r.hardware.devices.length ? r.hardware.devices.map((d) => `${esc(d.kind)}: ${esc(d.model || d.name)}${d.supported ? '' : ' <span class="badge warn">unlisted</span>'}`).join('<br>')

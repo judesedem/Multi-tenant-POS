@@ -32,6 +32,7 @@ export async function render(root) {
           : t.status === 'active' ? statusBadge('active', 'ok') : statusBadge('suspended', 'danger')}</td>
         <td class="nowrap">${t.status === 'active'
           ? `<button class="btn sm" data-impersonate="${t.id}" data-name="${esc(t.name)}">Sign in as…</button>
+             <button class="btn sm" data-currency="${t.id}" data-name="${esc(t.name)}">Currency…</button>
              <button class="btn sm danger" data-suspend="${t.id}" data-name="${esc(t.name)}">Suspend</button>`
           : `<button class="btn sm" data-reactivate="${t.id}" data-name="${esc(t.name)}">Reactivate</button>`}</td></tr>`).join('')}
       </tbody></table></div>
@@ -59,6 +60,18 @@ export async function render(root) {
   root.querySelector('[data-tenants] tbody').addEventListener('click', async (e) => {
     const imp = e.target.closest('[data-impersonate]');
     if (imp) { impersonate(imp.dataset.impersonate, imp.dataset.name); return; }
+    const cur = e.target.closest('[data-currency]');
+    if (cur) {
+      const currency = prompt(`New currency code for ${cur.dataset.name}. Recorded amounts are not converted.`);
+      const reason = currency && prompt('Reason (kept in their audit log):');
+      if (!reason) return;
+      try {
+        await api(`/platform/tenants/${cur.dataset.currency}/currency`, { method: 'POST', body: { currency, reason } });
+        toast('Currency changed', 'ok');
+        render(root);
+      } catch (err) { errorToast(err); }
+      return;
+    }
     const s = e.target.closest('[data-suspend]');
     const r = e.target.closest('[data-reactivate]');
     const btn = s || r;
