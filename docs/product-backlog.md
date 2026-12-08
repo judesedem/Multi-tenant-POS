@@ -4,6 +4,59 @@
 
 ---
 
+## Status and next steps (8 December 2026)
+
+**All 85 stories and 6 enablers have been built to some degree, but the MVP is not finished: 9 P0 stories (53 points) miss part of their acceptance criteria, and external services are still simulated.** CI passes on `dev`. `main` has not received this work.
+
+"Built" for the other 76 stories rests on the README and the automated tests. They have not been re-audited criterion by criterion.
+
+### Partly done (P0)
+
+| ID | Story | Done | Missing | Points |
+|---|---|---|---|---|
+| US-201 | Staff invitations | Owner adds staff with a role; one-time temporary password shown on screen | Emailed invite, 7-day expiry, invitee sets their own password | 5 |
+| US-407 | Receipts | Thermal (ESC/POS) and browser print | Emailed receipt (only an audit entry is written), SMS receipt, A4 PDF file | 8 |
+| US-1103 | Free trial | 14-day trial, selling stops when it ends | Reminder emails at day 7, 12 and 14 | 5 |
+| US-1301 | Tenant console | Tenant list with plan, status, last sale and owner email | Search by name, domain or email; last login; last sync in the list | 8 |
+| US-802 | Sales reports | Date and store filters, CSV export | Register filter, PDF export on demand | 8 |
+| US-1201 | Audit log | Append-only log, filter by action | Search by person, date or record | 8 |
+| US-301 | Stores and registers | Store name and address; registers belong to one store | Timezone and tax rule set per store, device ID per register | 5 |
+| US-104 | Business profile | Address, receipt header and footer, currency lock | Logo, locale, admin override for the currency lock | 3 |
+| US-402 | Live basket totals | Totals update live | Logging of removed lines | 3 |
+
+### Built, but simulated
+
+These work end to end against stand-ins. No real business can rely on them yet.
+
+| Area | Stories affected |
+|---|---|
+| Email and SMS delivery (written to the server log) | US-101, 407, 603, 604, 705, 805, 1103, 1105 |
+| Card gateway and offline card capture | US-502, 903 |
+| Mobile money | US-503 |
+| Subscription payments | US-1102, 1104, 1105 |
+| Accounting and online store connections | US-1003, 1004 |
+| TLS certificates for custom domains, regional backup storage | US-107, 1404 |
+
+### Not yet measured
+
+- US-304: 10,000-row import in under 2 minutes.
+- US-401: barcode scan adds an item in under 300 ms.
+- Success metric: a 5-item checkout in under 20 seconds for a cashier. The load test (TE-05) measures the server only.
+
+### What to do next, in order
+
+1. **Send real email.** Choose a provider and replace the stand-in in `app/src/mailer.js`. Sign-up confirmation and password reset depend on it.
+2. **Finish what email unblocks:** US-201 invitations, US-407 emailed receipts, US-1103 trial reminders.
+3. **Close the other P0 gaps:** US-1301, US-802, US-1201, US-301, US-104, US-402.
+4. **Choose and connect real providers** (open questions 3 and 5): card gateway, mobile money, subscription billing, SMS.
+5. **Deploy to production:** managed secrets, real TLS, off-site backups, and a decision on database failover (F12 in `docs/failure-analysis.md`).
+6. **Take the measurements above**, then release `dev` to `main`.
+7. **Start the pilot:** 3 businesses for 30 days with no data loss and no tenant isolation incidents (MVP exit criteria, section 7).
+
+Steps 1 to 3 need only code and an email provider account. Steps 4, 5 and 7 need business decisions and accounts.
+
+---
+
 ## 1. Product Vision
 
 A cloud point-of-sale platform that any type of small or mid-size business (retail shops, restaurants, pharmacies, salons, wholesalers) can sign up for, configure to its own needs, and run from any browser, tablet or till. One codebase serves many businesses (tenants). Each tenant's data, staff, branding, tax rules and billing are fully isolated from every other tenant.
