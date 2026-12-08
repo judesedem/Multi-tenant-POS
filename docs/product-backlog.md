@@ -6,54 +6,47 @@
 
 ## Status and next steps (8 December 2026)
 
-**All 85 stories and 6 enablers have been built to some degree, but the MVP is not finished: 9 P0 stories (53 points) miss part of their acceptance criteria, and external services are still simulated.** CI passes on `dev`. `main` has not received this work.
+**The P0 gaps found in the code audit are closed. What stands between this and a pilot is real providers, a production deployment and the pilot itself.** All 85 stories and 6 enablers are built, with the limits below. `main` has not received this work.
 
-"Built" for the other 76 stories rests on the README and the automated tests. They have not been re-audited criterion by criterion.
+### Closed on 8 December
 
-### Partly done (P0)
+US-104, 201, 301, 402, 407, 802, 1103, 1201 and 1301, then US-504 (a shift no longer closes over a sale in progress) and US-505 (configurable cash difference limit).
 
-| ID | Story | Done | Missing | Points |
-|---|---|---|---|---|
-| US-201 | Staff invitations | Owner adds staff with a role; one-time temporary password shown on screen | Emailed invite, 7-day expiry, invitee sets their own password | 5 |
-| US-407 | Receipts | Thermal (ESC/POS) and browser print | Emailed receipt (only an audit entry is written), SMS receipt, A4 PDF file | 8 |
-| US-1103 | Free trial | 14-day trial, selling stops when it ends | Reminder emails at day 7, 12 and 14 | 5 |
-| US-1301 | Tenant console | Tenant list with plan, status, last sale and owner email | Search by name, domain or email; last login; last sync in the list | 8 |
-| US-802 | Sales reports | Date and store filters, CSV export | Register filter, PDF export on demand | 8 |
-| US-1201 | Audit log | Append-only log, filter by action | Search by person, date or record | 8 |
-| US-301 | Stores and registers | Store name and address; registers belong to one store | Timezone and tax rule set per store, device ID per register | 5 |
-| US-104 | Business profile | Address, receipt header and footer, currency lock | Logo, locale, admin override for the currency lock | 3 |
-| US-402 | Live basket totals | Totals update live | Logging of removed lines | 3 |
+### How far this has been checked
 
-### Built, but simulated
+- The stories above, and others where the code looked thin, were checked against their acceptance criteria. The rest rest on the README and the automated tests, not a criterion-by-criterion audit.
+- New screens (console search, store time zone and tax rules, receipt sending, invitation page, removed-line logging) are covered by server tests only. Nobody has clicked through them in a browser.
 
-These work end to end against stand-ins. No real business can rely on them yet.
+### Known limits
 
-| Area | Stories affected |
-|---|---|
-| Email and SMS delivery (written to the server log) | US-101, 407, 603, 604, 705, 805, 1103, 1105 |
-| Card gateway and offline card capture | US-502, 903 |
-| Mobile money | US-503 |
-| Subscription payments | US-1102, 1104, 1105 |
-| Accounting and online store connections | US-1003, 1004 |
-| TLS certificates for custom domains, regional backup storage | US-107, 1404 |
+- Store time zones apply to sales reports, the dashboard, journals and receipts. Head office, forecast and settlements still count days in the business's time zone.
+- The logo prints on screen and browser receipts, not on thermal printers, PDF or emailed receipts.
 
-### Not yet measured
+### Still simulated
 
-- US-304: 10,000-row import in under 2 minutes.
-- US-401: barcode scan adds an item in under 300 ms.
-- Success metric: a 5-item checkout in under 20 seconds for a cashier. The load test (TE-05) measures the server only.
+| Area | Stories affected | What it needs |
+|---|---|---|
+| Email | US-101, 201, 407, 603, 604, 705, 805, 1103, 1105 | Built: set `SMTP_URL` and `MAIL_FROM` with a real provider and verify delivery |
+| SMS | US-407, 705 | Choose a provider, then connect it in `app/src/sms.js` |
+| Card gateway and offline capture | US-502, 903 | Provider account and integration |
+| Mobile money | US-503 | Provider account and integration |
+| Subscription payments | US-1102, 1104, 1105 | Provider account and integration |
+| Accounting and online store | US-1003, 1004 | Xero or QuickBooks and Shopify apps |
+| Domain certificates, regional backup storage | US-107, 1404 | Production hosting |
+
+### Measurements
+
+- US-304: 10,000 rows imported in 102 seconds on a development laptop (target: under 2 minutes). The margin is small.
+- US-401 (scan in under 300 ms on the till) and the 20-second cashier checkout: **not measured**. Both need a real till and a person.
 
 ### What to do next, in order
 
-1. **Send real email.** Choose a provider and replace the stand-in in `app/src/mailer.js`. Sign-up confirmation and password reset depend on it.
-2. **Finish what email unblocks:** US-201 invitations, US-407 emailed receipts, US-1103 trial reminders.
-3. **Close the other P0 gaps:** US-1301, US-802, US-1201, US-301, US-104, US-402.
-4. **Choose and connect real providers** (open questions 3 and 5): card gateway, mobile money, subscription billing, SMS.
-5. **Deploy to production:** managed secrets, real TLS, off-site backups, and a decision on database failover (F12 in `docs/failure-analysis.md`).
-6. **Take the measurements above**, then release `dev` to `main`.
-7. **Start the pilot:** 3 businesses for 30 days with no data loss and no tenant isolation incidents (MVP exit criteria, section 7).
-
-Steps 1 to 3 need only code and an email provider account. Steps 4, 5 and 7 need business decisions and accounts.
+1. **Click through the new screens** in a browser.
+2. **Set up an email provider** and send a real invitation, receipt and password reset.
+3. **Choose providers** (open questions 3 and 5): card gateway, mobile money, subscription billing, SMS.
+4. **Deploy to production:** managed secrets, real TLS, off-site backups, and a decision on database failover (F12 in `docs/failure-analysis.md`).
+5. **Time the till** (US-401 and the checkout metric), then release `dev` to `main`.
+6. **Start the pilot:** 3 businesses for 30 days with no data loss and no tenant isolation incidents (MVP exit criteria, section 7).
 
 ---
 
