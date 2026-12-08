@@ -1,4 +1,4 @@
-import { api, flushQueue, queuedSales, ping } from './api.js';
+import { api, flushQueue, flushRemovals, queuedSales, ping } from './api.js';
 import { state, setToken, can, currentRegister, restorePlatformToken } from './state.js';
 import { esc, pinPad, toast, errorToast } from './ui.js';
 import { openHelp } from './help.js';
@@ -275,10 +275,18 @@ setInterval(() => {
 
 // US-904: a device that is a register reports in every minute (also while
 // locked), with the number of offline sales it is holding.
+// US-301: made once per browser and kept, so a register knows which device it runs on.
+function deviceId() {
+  let id = localStorage.getItem('pos.device');
+  if (!id) localStorage.setItem('pos.device', (id = crypto.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`));
+  return id;
+}
+
 function registerHeartbeat() {
   const reg = state.me?.scope === 'tenant' && can('pos.sell') ? currentRegister() : null;
   if (!reg || !state.online) return;
-  api(`/registers/${reg.id}/heartbeat`, { method: 'POST', body: { queued_sales: queuedSales().length, app_version: '1',
+  flushRemovals();
+  api(`/registers/${reg.id}/heartbeat`, { method: 'POST', body: { queued_sales: queuedSales().length, app_version: '1', device_id: deviceId(),
     // F11: the server compares this with its own clock and flags a till that has drifted.
     client_time: new Date().toISOString() } }).catch(() => {});
 }

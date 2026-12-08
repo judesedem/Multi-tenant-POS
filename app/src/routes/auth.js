@@ -411,7 +411,7 @@ router.get('/me', async (req, res) => {
   }
   const data = await tx(req, async (client) => {
     const tenant = (await client.query(
-      `SELECT t.id, t.slug, t.name, t.business_type, t.currency, t.timezone, t.address, t.phone, t.receipt_header,
+      `SELECT t.id, t.slug, t.name, t.business_type, t.currency, t.timezone, t.locale, t.logo, t.address, t.phone, t.receipt_header,
               t.receipt_footer, t.allow_negative_stock, t.require_mfa, t.idle_lock_minutes, t.loyalty_enabled, t.loyalty_points_per_unit,
               t.loyalty_point_value_cents, t.loyalty_min_redeem_points, t.loyalty_max_redeem_pct, t.offline_card_limit_cents, t.status, t.plan_code, t.subscription_status, t.trial_ends_at, p.name AS plan_name,
               t.closed_at, t.deletion_due_at, t.region_code, rg.name AS region_name, rg.location AS region_location
@@ -419,7 +419,7 @@ router.get('/me', async (req, res) => {
     )).rows[0];
     // has_tables (US-409): the store uses table service, so the till shows Tables and Kitchen.
     const stores = (await client.query(
-      `SELECT s.id, s.name, s.address, s.price_list_id,
+      `SELECT s.id, s.name, s.address, s.price_list_id, s.timezone,
               EXISTS (SELECT 1 FROM dining_tables d WHERE d.store_id = s.id AND d.active) AS has_tables
          FROM stores s WHERE s.active AND ($1::uuid[] IS NULL OR s.id = ANY ($1)) ORDER BY s.created_at`, [req.auth.storeIds])).rows;
     const registers = (await client.query(

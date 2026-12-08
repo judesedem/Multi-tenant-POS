@@ -3888,7 +3888,7 @@ test('F2: background jobs use their own pool, so a full job pool never blocks si
     const me = await call('/auth/me', { token: A.token });
     assert.equal(me.status, 200);
     const sale = await call('/sales', { token: A.token, method: 'POST', body: {
-      idempotency_key: `f2-${run}`, register_id: A.register, lines: [{ product_id: A.product, qty: 1 }],
+      idempotency_key: `f2-${run}`, register_id: A.register, idempotency_key: crypto.randomUUID(), lines: [{ product_id: A.product, qty: 1 }],
       payments: [{ method: 'cash', amount_cents: 2000 }] } });
     assert.ok([201, 409].includes(sale.status), JSON.stringify(sale.data)); // 409 only if no shift is open
     assert.ok(Date.now() - started < 3000, 'requests did not wait for the job pool');
@@ -4561,4 +4561,79 @@ test('US-1301: the console finds a business by name or email and shows its last 
   const [a] = await search(A.slug);
   assert.ok(a.last_login_at, 'last sign-in');
   assert.ok('last_sync_at' in a && 'queued_sales' in a);
+});
+
+test('US-104: a logo and locale are kept, bad ones refused, and support can override a locked currency', async () => {
+  const me = (await call('/auth/me', { token: A.token })).data.tenant;
+  const body = { name: me.name, currency: me.currency, timezone: me.timezone };
+  const png = `data:image/png;base64,${Buffer.from('89504e470d0a1a0a', 'hex').toString('base64')}`;
+  const put = (extra) => call('/tenant', { token: A.token, method: 'PUT', body: { ...body, ...extra } });
+  assert.equal((await put({ logo: png, locale: 'en-gh' })).status, 200);
+  assert.equal((await put({})).status, 200);
+  let t = (await call('/auth/me', { token: A.token })).data.tenant;
+  assert.equal(t.logo, png, 'left alone when not sent');
+  assert.equal(t.locale, 'en-GH');
+  assert.equal((await put({ logo: 'data:image/png;base64,aGVsbG8=' })).status, 400, 'not a picture');
+  assert.equal((await put({ logo: 'data:image/svg+xml;base64,PHN2Zz4=' })).status, 400);
+  assert.equal((await put({ locale: 'not a locale!' })).status, 400);
+  assert.equal((await put({ logo: '', locale: '' })).status, 200);
+  assert.equal((await put({ currency: 'EUR' })).status, 409);
+
+  const email = `currency-admin-${run}@example.test`;
+  await adminPool.query(`INSERT INTO users (email, password_hash, full_name, is_platform_admin, email_verified_at)
+                         VALUES ($1, $2, 'Currency Admin', true, now())`, [email, await bcrypt.hash('admin-pass-1', 4)]);
+  const admin = (await call('/auth/login', { method: 'POST', body: { email, password: 'admin-pass-1' } })).data.token;
+  const override = (currency, token = admin, reason = 'Chosen wrongly at sign-up') =>
+    call(`/platform/tenants/${A.id}/currency`, { token, method: 'POST', body: { currency, reason } });
+  assert.equal((await override('EUR', A.token)).status, 403, 'not the business itself');
+  assert.equal((await override('EUR', admin, '')).status, 400, 'needs a reason');
+  assert.equal((await override('EUR')).status, 200);
+  assert.ok((await call('/audit?action=tenant.currency_overridden', { token: A.token })).data.length);
+  assert.equal((await override(me.currency)).status, 200);
+});
+
+test('US-301: a store has its own time zone and tax rules; a register knows its device', async () => {
+  const rate = await adminPool.query(
+    `INSERT INTO tax_rates (tenant_id, name, rate, inclusive) VALUES ($1, 'Free zone', 0, false) RETURNING id`, [A.id]);
+  const free = rate.rows[0].id;
+  const info = (await call('/stores', { token: A.token })).data;
+  const vat = info.tax_rates.find((r) => r.name === 'VAT').id;
+  const save = (body, token = A.token) => call(`/stores/${A.store}`, { token, method: 'PUT', body });
+  assert.equal((await save({ timezone: 'Mars/Olympus' })).status, 400);
+  const other = await save({ timezone: 'Asia/Tokyo' }, B.token);
+  assert.ok([403, 404].includes(other.status), `not another business: ${JSON.stringify(other.data)}`);
+  assert.equal((await adminPool.query('SELECT timezone FROM stores WHERE id = $1', [A.store])).rows[0].timezone, null);
+  assert.equal((await save({ timezone: 'Asia/Tokyo', tax_rules: [{ tax_rate_id: vat, applied_tax_rate_id: free }] })).status, 200);
+  const rows = (await call(`/products?till=1&store_id=${A.store}`, { token: A.token })).data;
+  assert.equal(rows.find((p) => p.id === A.product).tax_name, 'Free zone', 'the till prices with the store rule');
+  const day = await withTenant(A.id, async (c) => (await c.query('SELECT store_tz($1) AS tz', [A.store])).rows[0].tz);
+  assert.equal(day, 'Asia/Tokyo');
+  assert.equal((await call('/reports/dashboard', { token: A.token })).status, 200);
+  assert.equal((await call('/reports/sales?group=day', { token: A.token })).status, 200);
+
+  const shift = (await call('/shifts/open', { token: A.token, method: 'POST', body: { register_id: A.register, opening_float_cents: 0 } }));
+  assert.ok([201, 409].includes(shift.status), JSON.stringify(shift.data));
+  const sale = await call('/sales', { token: A.token, method: 'POST', body: {
+    register_id: A.register, idempotency_key: crypto.randomUUID(), lines: [{ product_id: A.product, qty: 1 }], payments: [{ method: 'cash', amount_cents: 1000 }] } });
+  assert.equal(sale.status, 201, JSON.stringify(sale.data));
+  assert.equal(sale.data.tax_cents, 0);
+  assert.equal(sale.data.total_cents, 1000);
+  assert.equal((await save({ timezone: '', tax_rules: [] })).status, 200);
+
+  const beat = (device_id) => call(`/registers/${A.register}/heartbeat`, { token: A.token, method: 'POST', body: { queued_sales: 0, device_id } });
+  assert.equal((await beat('device-one')).status, 204);
+  assert.equal((await beat('device-two')).status, 204);
+  const reg = (await adminPool.query('SELECT device_id, device_changed_at FROM registers WHERE id = $1', [A.register])).rows[0];
+  assert.equal(reg.device_id, 'device-two');
+  assert.ok(reg.device_changed_at);
+  assert.ok((await call('/audit?action=register.device_changed', { token: A.token })).data.length);
+});
+
+test('US-402: lines removed from a basket are logged', async () => {
+  const send = (removals) => call('/sales/line-removals', { token: A.token, method: 'POST', body: { removals } });
+  assert.equal((await send([])).status, 400);
+  assert.equal((await send([{ product_id: A.product, register_id: A.register, qty: 2, at: new Date().toISOString() }])).status, 204);
+  const [entry] = (await call('/audit?action=basket.line_removed', { token: A.token })).data;
+  assert.equal(entry.details.qty, 2);
+  assert.equal(entry.details.product, 'Widget');
 });

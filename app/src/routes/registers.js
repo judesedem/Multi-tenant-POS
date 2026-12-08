@@ -25,17 +25,24 @@ export async function heartbeat(req, res) {
   const clientTime = req.body?.client_time ? new Date(req.body.client_time) : null;
   const offset = clientTime && !Number.isNaN(clientTime.getTime())
     ? Math.max(-2_000_000_000, Math.min(2_000_000_000, Date.now() - clientTime.getTime())) : null;
+  // US-301: the browser the till runs in names itself.
+  const device = str(req.body?.device_id, { field: 'Device ID', max: 64 });
   await tx(req, async (c) => {
     const r = (await c.query(
       `UPDATE registers r SET last_seen_at = now(), last_seen_by = $2, queued_sales = $3, app_version = $4,
               clock_offset_ms = coalesce($5, r.clock_offset_ms), clock_checked_at = CASE WHEN $5::int IS NULL THEN r.clock_checked_at ELSE now() END,
               -- F12: since when sales have been waiting on this till.
               queued_since = CASE WHEN $3 = 0 THEN NULL ELSE coalesce(r.queued_since, now()) END,
-              queue_alerted_at = CASE WHEN $3 = 0 THEN NULL ELSE r.queue_alerted_at END
+              queue_alerted_at = CASE WHEN $3 = 0 THEN NULL ELSE r.queue_alerted_at END,
+              device_id = CASE WHEN $6 = '' THEN r.device_id ELSE $6 END,
+              device_changed_at = CASE WHEN $6 <> '' AND r.device_id <> '' AND r.device_id <> $6 THEN now() ELSE r.device_changed_at END
         FROM registers old WHERE r.id = $1 AND r.active AND old.id = r.id
-        RETURNING r.name, r.silence_alerted_at AS alerted, old.queue_alerted_at AS queue_was_alerted`,
-      [id, req.auth.memberId, queued, version, offset])).rows[0];
+        RETURNING r.name, r.silence_alerted_at AS alerted, old.queue_alerted_at AS queue_was_alerted, old.device_id AS old_device`,
+      [id, req.auth.memberId, queued, version, offset, device])).rows[0];
     if (!r) throw notFound('Register not found');
+    if (device && r.old_device && r.old_device !== device) {
+      await audit(c, req, 'register.device_changed', 'register', id, { register: r.name, from: r.old_device, to: device });
+    }
     if (r.queue_was_alerted && queued === 0) {
       await audit(c, req, 'register.queue_cleared', 'register', id, { register: r.name });
     }
@@ -74,7 +81,7 @@ router.get('/status', requirePermission('reports.view'), async (req, res) => {
   res.json(await tx(req, async (c) => {
     const { register_silence_minutes: minutes } = (await c.query('SELECT register_silence_minutes FROM tenants')).rows[0];
     const rows = (await c.query(
-      `SELECT r.id, r.name, st.name AS store_name, r.last_seen_at, r.queued_sales, r.app_version, r.silence_alerted_at, r.hardware, r.hardware_reported_at,
+      `SELECT r.id, r.name, r.device_id, r.device_changed_at, st.name AS store_name, r.last_seen_at, r.queued_sales, r.app_version, r.silence_alerted_at, r.hardware, r.hardware_reported_at,
               r.clock_offset_ms, r.clock_checked_at, r.queued_since,
               (r.queued_since < now() - make_interval(mins => $1)) AS queue_stuck,
               extract(epoch FROM now() - r.last_seen_at)::int AS silent_seconds, u.full_name AS last_seen_by_name,

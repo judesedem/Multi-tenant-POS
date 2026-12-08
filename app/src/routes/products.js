@@ -35,15 +35,23 @@ router.get('/', async (req, res) => {
             so.price_cents AS store_price_cents, coalesce(so.available, true) AS available_here,
             (SELECT coalesce(jsonb_object_agg(i.price_list_id, i.price_cents), '{}')
                FROM price_list_items i WHERE i.product_id = x.id) AS list_prices,
-            ${modifierGroupsSql('x')} AS modifier_groups
+            ${modifierGroupsSql('x')} AS modifier_groups,
+            -- US-301: what this store's tax rules charge instead.
+            st.name AS store_tax_name, st.rate AS store_tax_rate, st.inclusive AS store_tax_inclusive
        FROM (${SELECT}
      WHERE ($1 OR p.active)
        AND ($2::text IS NULL OR lower(p.name) LIKE $2 OR lower(p.sku) LIKE $2 OR p.barcode LIKE $2)) x
        LEFT JOIN stock_levels sl ON sl.product_id = x.id AND sl.store_id = $3
        LEFT JOIN store_product_overrides so ON so.product_id = x.id AND so.store_id = $3
+       LEFT JOIN store_tax_rules sr ON sr.tax_rate_id = x.tax_rate_id AND sr.store_id = $3
+       LEFT JOIN tax_rates st ON st.id = sr.applied_tax_rate_id
      WHERE NOT ($4 AND so.available IS FALSE)
      ORDER BY (SELECT sort_order FROM categories WHERE id = x.category_id) NULLS LAST, x.name, x.variant_name`,
     [includeInactive, q, storeId, till])).rows);
+  for (const r of rows) {
+    if (r.store_tax_rate != null) Object.assign(r, { tax_name: r.store_tax_name, tax_rate: r.store_tax_rate, tax_inclusive: r.store_tax_inclusive });
+    delete r.store_tax_name; delete r.store_tax_rate; delete r.store_tax_inclusive;
+  }
   res.json(rows);
 });
 

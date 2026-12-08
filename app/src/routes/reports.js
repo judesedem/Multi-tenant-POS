@@ -19,7 +19,7 @@ function filters(req) {
   return { from, to, storeId, registerId };
 }
 
-const LOCAL = '(s.sold_at AT TIME ZONE t.timezone)';
+const LOCAL = '(s.sold_at AT TIME ZONE store_tz(s.store_id))';  // US-301: each store's own day
 const RANGE = `${LOCAL}::date BETWEEN $1::date AND $2::date AND ($3::uuid IS NULL OR s.store_id = $3) AND ($4::uuid IS NULL OR s.register_id = $4)`;
 
 // US-801: today at a glance, plus the last 30 days for context.
@@ -34,7 +34,7 @@ router.get('/dashboard', async (req, res) => {
               coalesce(sum(s.discount_cents), 0)::int AS discounts_cents,
               coalesce(sum(s.tax_cents), 0)::int AS tax_cents
          FROM sales s CROSS JOIN (SELECT timezone FROM tenants) t
-        WHERE ${LOCAL}::date = (now() AT TIME ZONE t.timezone)::date AND ($1::uuid IS NULL OR s.store_id = $1)`,
+        WHERE ${LOCAL}::date = (now() AT TIME ZONE store_tz(s.store_id))::date AND ($1::uuid IS NULL OR s.store_id = $1)`,
       [storeId])).rows[0];
     today.avg_basket_cents = today.transactions ? Math.round(today.gross_sales_cents / today.transactions) : 0;
 
@@ -42,7 +42,7 @@ router.get('/dashboard', async (req, res) => {
       `SELECT coalesce(sum(s.total_cents), 0)::int AS net_sales_cents,
               count(*) FILTER (WHERE s.kind = 'sale')::int AS transactions
          FROM sales s CROSS JOIN (SELECT timezone FROM tenants) t
-        WHERE ${LOCAL}::date = (now() AT TIME ZONE t.timezone)::date - 1
+        WHERE ${LOCAL}::date = (now() AT TIME ZONE store_tz(s.store_id))::date - 1
           AND ${LOCAL}::time <= (now() AT TIME ZONE t.timezone)::time
           AND ($1::uuid IS NULL OR s.store_id = $1)`, [storeId])).rows[0];
 
@@ -64,20 +64,20 @@ router.get('/dashboard', async (req, res) => {
          LEFT JOIN (
            SELECT extract(hour FROM ${LOCAL})::int AS hour, sum(s.total_cents) AS net_cents
              FROM sales s CROSS JOIN (SELECT timezone FROM tenants) t
-            WHERE ${LOCAL}::date = (now() AT TIME ZONE t.timezone)::date AND ($1::uuid IS NULL OR s.store_id = $1)
+            WHERE ${LOCAL}::date = (now() AT TIME ZONE store_tz(s.store_id))::date AND ($1::uuid IS NULL OR s.store_id = $1)
             GROUP BY 1) x ON x.hour = h
         ORDER BY h`, [storeId])).rows;
 
     const top = (await c.query(
       `SELECT l.name, sum(l.qty)::int AS qty, sum(l.total_cents)::int AS net_cents
          FROM sale_lines l JOIN sales s ON s.id = l.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
-        WHERE ${LOCAL}::date > (now() AT TIME ZONE t.timezone)::date - 7 AND ($1::uuid IS NULL OR s.store_id = $1)
+        WHERE ${LOCAL}::date > (now() AT TIME ZONE store_tz(s.store_id))::date - 7 AND ($1::uuid IS NULL OR s.store_id = $1)
         GROUP BY l.name ORDER BY net_cents DESC LIMIT 5`, [storeId])).rows;
 
     const tenders = (await c.query(
       `SELECT p.method, sum(p.amount_cents - p.change_cents)::int AS net_cents
          FROM payments p JOIN sales s ON s.id = p.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
-        WHERE ${LOCAL}::date = (now() AT TIME ZONE t.timezone)::date AND ($1::uuid IS NULL OR s.store_id = $1)
+        WHERE ${LOCAL}::date = (now() AT TIME ZONE store_tz(s.store_id))::date AND ($1::uuid IS NULL OR s.store_id = $1)
         GROUP BY p.method ORDER BY net_cents DESC`, [storeId])).rows;
 
     // US-603: items at or below their reorder point.

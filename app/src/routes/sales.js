@@ -111,8 +111,12 @@ router.post('/', requirePermission('pos.sell'), async (req, res) => {
     const products = new Map((await client.query(
       `SELECT p.*, c.name AS category_name, t.name AS tax_name, t.rate AS tax_rate, t.inclusive AS tax_inclusive,
               ${modifierGroupsSql('p')} AS modifier_groups
-         FROM products p LEFT JOIN categories c ON c.id = p.category_id LEFT JOIN tax_rates t ON t.id = p.tax_rate_id
-        WHERE p.id = ANY($1::uuid[])`, [ids])).rows.map((p) => [p.id, p]));
+         FROM products p LEFT JOIN categories c ON c.id = p.category_id
+         -- US-301: the store's tax rules swap one rate for another.
+         LEFT JOIN store_tax_rules sr ON sr.tax_rate_id = p.tax_rate_id
+               AND sr.store_id = (SELECT store_id FROM registers WHERE id = $2)
+         LEFT JOIN tax_rates t ON t.id = coalesce(sr.applied_tax_rate_id, p.tax_rate_id)
+        WHERE p.id = ANY($1::uuid[])`, [ids, registerId])).rows.map((p) => [p.id, p]));
 
     // US-701: the customer, locked so points cannot be spent twice at once.
     let customer = null;
@@ -422,8 +426,8 @@ router.get('/', requirePermission('sales.view'), async (req, res) => {
        JOIN memberships m ON m.id = s.cashier_id
        JOIN users u ON u.id = m.user_id
        CROSS JOIN (SELECT timezone FROM tenants) t
-      WHERE ($1::date IS NULL OR (s.sold_at AT TIME ZONE t.timezone)::date >= $1::date)
-        AND (s.sold_at AT TIME ZONE t.timezone)::date <= $2::date
+      WHERE ($1::date IS NULL OR (s.sold_at AT TIME ZONE store_tz(s.store_id))::date >= $1::date)
+        AND (s.sold_at AT TIME ZONE store_tz(s.store_id))::date <= $2::date
         AND ($3::text IS NULL OR s.receipt_no LIKE $3)
         AND ($4::text IS NULL OR s.kind = $4)
       ORDER BY s.sold_at DESC LIMIT 500`,
@@ -627,6 +631,28 @@ router.post('/void', requirePermission('pos.sell'), async (req, res) => {
     await audit(client, req, 'basket.voided', 'register', registerId || '', details);
     // TE-02: the void is also an event in the sales ledger.
     await client.query('SELECT ledger_record_void($1, $2)', [registerId, { ...details, cashier_id: req.auth.memberId }]);
+  });
+  res.status(204).end();
+});
+
+// ---------------------------------------------------------------- removed lines (US-402)
+
+// Lines taken out of a basket before payment. The till sends them when it can.
+router.post('/line-removals', requirePermission('pos.sell'), async (req, res) => {
+  const list = req.body?.removals;
+  if (!Array.isArray(list) || !list.length || list.length > 100) throw badRequest('Send between 1 and 100 removals');
+  const removals = list.map((r) => ({
+    product_id: uuid(r?.product_id, 'product_id'),
+    register_id: uuid(r?.register_id, 'register_id'),
+    qty: int(r?.qty, { field: 'Quantity', min: 1, max: 100000 }),
+    at: Number.isNaN(Date.parse(r?.at)) ? null : new Date(r.at).toISOString(),
+  }));
+  await tx(req, async (c) => {
+    for (const r of removals) {
+      const p = (await c.query('SELECT name, variant_name FROM products WHERE id = $1', [r.product_id])).rows[0];
+      await audit(c, req, 'basket.line_removed', 'product', r.product_id,
+        { product: p ? [p.name, p.variant_name].filter(Boolean).join(' ') : 'deleted product', qty: r.qty, register_id: r.register_id, removed_at: r.at });
+    }
   });
   res.status(204).end();
 });

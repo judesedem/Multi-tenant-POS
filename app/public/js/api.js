@@ -1,4 +1,4 @@
-import { state, setToken, restorePlatformToken } from './state.js';
+import { state, setToken, restorePlatformToken, tenantKey } from './state.js';
 import { outboxFor, putOutbox, deleteOutbox, reloadOutbox, failedFor, putFailed, clearFailed } from './localStore.js';
 import { newEntry, classify, afterRetry, due, nextDueIn } from '../shared/outbox.js';
 
@@ -200,4 +200,27 @@ export async function flushQueue({ now = false } = {}) {
     scheduleFlush();
   }
   if (sent) window.dispatchEvent(new CustomEvent('pos:synced', { detail: sent }));
+}
+
+// US-402: removed basket lines are kept on the device until the server has them.
+let sendingRemovals = false;
+const readRemovals = () => JSON.parse(localStorage.getItem(tenantKey('removals')) || '[]');
+export function recordRemoval(removal) {
+  localStorage.setItem(tenantKey('removals'), JSON.stringify([...readRemovals(), removal].slice(-500)));
+  flushRemovals();
+}
+export async function flushRemovals() {
+  if (sendingRemovals) return;
+  const batch = readRemovals().slice(0, 100);
+  if (!batch.length) return;
+  sendingRemovals = true;
+  try {
+    await api('/sales/line-removals', { method: 'POST', body: { removals: batch } });
+    localStorage.setItem(tenantKey('removals'), JSON.stringify(readRemovals().slice(batch.length)));
+  } catch (err) {
+    // A refusal will not change on retry; anything else is tried again later.
+    if (err.status === 400) localStorage.setItem(tenantKey('removals'), JSON.stringify(readRemovals().slice(batch.length)));
+  } finally {
+    sendingRemovals = false;
+  }
 }

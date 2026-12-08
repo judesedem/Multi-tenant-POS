@@ -33,6 +33,30 @@ async function enforceLimit(client, kind) {
 
 // ---------------------------------------------------------------- business profile (US-104)
 
+function parseLocale(value) {
+  const v = str(value, { field: 'Locale', max: 35 });
+  if (!v) return '';
+  try { return Intl.getCanonicalLocales(v)[0]; } catch { throw badRequest('Locale must look like en-GH or fr-FR'); }
+}
+
+// The picture itself is checked, not just what the browser says it is.
+function parseLogo(value) {
+  const v = String(value || '');
+  if (!v) return '';
+  const m = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/]+={0,2})$/.exec(v);
+  const bytes = m && Buffer.from(m[2], 'base64');
+  const magic = m && (m[1] === 'png' ? '89504e47' : 'ffd8ff');
+  if (!m || !bytes.toString('hex', 0, 4).startsWith(magic)) throw badRequest('The logo must be a PNG or JPEG picture');
+  if (bytes.length > 100 * 1024) throw badRequest('The logo must be 100 KB or smaller');
+  return v;
+}
+
+async function checkTimezone(client, timezone) {
+  if (!(await client.query('SELECT 1 FROM pg_timezone_names WHERE name = $1', [timezone])).rowCount) {
+    throw badRequest(`Unknown timezone ${timezone}`);
+  }
+}
+
 router.put('/tenant', requirePermission('settings.manage'), async (req, res) => {
   const b = req.body || {};
   const fields = {
@@ -47,6 +71,9 @@ router.put('/tenant', requirePermission('settings.manage'), async (req, res) => 
     // US-903: largest card sale accepted while offline (0: cards need a connection).
     offline_card_limit_cents: b.offline_card_limit == null || b.offline_card_limit === '' ? 0
       : Math.round(Number(b.offline_card_limit) * 100),
+    // US-104: left alone when not sent, so older clients do not wipe them.
+    locale: b.locale === undefined ? null : parseLocale(b.locale),
+    logo: b.logo === undefined ? null : parseLogo(b.logo),
   };
   if (!(fields.offline_card_limit_cents >= 0 && fields.offline_card_limit_cents <= 100_000_000)) {
     throw badRequest('The offline card limit must be a positive amount');
@@ -58,14 +85,13 @@ router.put('/tenant', requirePermission('settings.manage'), async (req, res) => 
       const sold = (await client.query('SELECT 1 FROM sales LIMIT 1')).rowCount;
       if (sold) throw conflict('Currency cannot be changed after the first sale. Contact support for help.');
     }
-    if (!(await client.query('SELECT 1 FROM pg_timezone_names WHERE name = $1', [fields.timezone])).rowCount) {
-      throw badRequest(`Unknown timezone ${fields.timezone}`);
-    }
+    await checkTimezone(client, fields.timezone);
     const row = (await client.query(
       `UPDATE tenants SET name=$1, address=$2, phone=$3, receipt_header=$4, receipt_footer=$5, timezone=$6, currency=$7,
-              allow_negative_stock=$8, offline_card_limit_cents=$9
+              allow_negative_stock=$8, offline_card_limit_cents=$9,
+              locale=coalesce($10, locale), logo=coalesce($11, logo)
        RETURNING id, name`, Object.values(fields))).rows[0];
-    await audit(client, req, 'settings.updated', 'tenant', row.id, fields);
+    await audit(client, req, 'settings.updated', 'tenant', row.id, { ...fields, logo: fields.logo === null ? undefined : fields.logo ? 'changed' : 'removed' });
     return row;
   });
   res.json(tenant);
@@ -122,7 +148,39 @@ router.get('/stores', async (req, res) => {
   res.json(await tx(req, async (client) => ({
     stores: (await client.query('SELECT * FROM stores ORDER BY created_at')).rows,
     registers: (await client.query('SELECT * FROM registers ORDER BY created_at')).rows,
+    tax_rates: (await client.query('SELECT id, name, rate, inclusive FROM tax_rates ORDER BY name')).rows,
+    tax_rules: (await client.query('SELECT store_id, tax_rate_id, applied_tax_rate_id FROM store_tax_rules')).rows,
   })));
+});
+
+// US-301: a store's own time zone (empty: the business's) and tax rules.
+router.put('/stores/:id', requirePermission('settings.manage'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const timezone = str(req.body?.timezone, { field: 'Timezone', max: 60 }) || null;
+  const rules = req.body?.tax_rules;
+  if (rules !== undefined && (!Array.isArray(rules) || rules.length > 50)) throw badRequest('tax_rules must be a list');
+  const row = await tx(req, async (client) => {
+    if (timezone) await checkTimezone(client, timezone);
+    const r = (await client.query('UPDATE stores SET timezone = $1 WHERE id = $2 RETURNING *', [timezone, id])).rows[0];
+    if (!r) throw notFound('Store not found');
+    if (rules) {
+      await client.query('DELETE FROM store_tax_rules WHERE store_id = $1', [id]);
+      for (const rule of rules) {
+        const from = uuid(rule?.tax_rate_id, 'tax_rate_id');
+        const to = uuid(rule?.applied_tax_rate_id, 'applied_tax_rate_id');
+        if (from === to) continue;
+        // Both rates must be this business's own (row-level security hides others).
+        const own = (await client.query('SELECT count(*)::int AS n FROM tax_rates WHERE id = ANY($1::uuid[])', [[from, to]])).rows[0].n;
+        if (own !== 2) throw notFound('Tax rate not found');
+        await client.query(
+          `INSERT INTO store_tax_rules (tenant_id, store_id, tax_rate_id, applied_tax_rate_id) VALUES (current_tenant_id(), $1, $2, $3)
+           ON CONFLICT (store_id, tax_rate_id) DO UPDATE SET applied_tax_rate_id = EXCLUDED.applied_tax_rate_id`, [id, from, to]);
+      }
+    }
+    await audit(client, req, 'store.updated', 'store', id, { timezone, tax_rules: rules?.length });
+    return r;
+  });
+  res.json(row);
 });
 
 router.post('/stores', requirePermission('settings.manage'), async (req, res) => {

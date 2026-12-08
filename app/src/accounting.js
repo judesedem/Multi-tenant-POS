@@ -67,7 +67,7 @@ export async function buildJournal(c, { storeId, date }) {
   const settings = (await c.query('SELECT * FROM accounting_settings')).rows[0];
   const acc = accountsFor(settings);
   const catAcc = settings?.category_accounts || {};
-  const window = `(s.sold_at AT TIME ZONE t.timezone)::date = $2::date AND s.store_id = $1`;
+  const window = `(s.sold_at AT TIME ZONE store_tz(s.store_id))::date = $2::date AND s.store_id = $1`;
   const tenders = (await c.query(
     `SELECT p.method, sum(p.amount_cents - p.change_cents)::bigint AS net
        FROM payments p JOIN sales s ON s.id = p.sale_id CROSS JOIN (SELECT timezone FROM tenants) t

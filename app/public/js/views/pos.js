@@ -2,7 +2,7 @@
 // hold & recall, void, split tenders, receipts, and offline selling.
 import { hardware } from '../hardware.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '/shared/calc.js';
-import { api, newKey, enqueueSale } from '../api.js';
+import { api, newKey, enqueueSale, recordRemoval } from '../api.js';
 import { queueAfterOnlineFailure } from '/shared/outbox.js';
 import { getSnapshot, setSnapshot } from '../localStore.js';
 import { pickModifiers } from '../modifierPicker.js';
@@ -443,12 +443,17 @@ export async function render(root) {
     if (dec) {
       const l = basket.lines[dec.dataset.dec];
       if (l.qty > 1) l.qty--;
-      else basket.lines.splice(dec.dataset.dec, 1);
+      else removeLine(Number(dec.dataset.dec));
       return drawBasket();
     }
     const row = e.target.closest('[data-line]');
     if (row) editLine(Number(row.dataset.line));
   });
+
+  function removeLine(i) {
+    const [l] = basket.lines.splice(i, 1);
+    if (l) recordRemoval({ product_id: l.product_id, qty: l.qty, register_id: currentRegister()?.id, at: new Date().toISOString() });
+  }
 
   function editLine(i) {
     const l = basket.lines[i];
@@ -468,7 +473,7 @@ export async function render(root) {
           close();
           chooseModifiers(p, l.modifier_ids || [], (ids) => { l.modifier_ids = ids; drawBasket(); });
         });
-        el.querySelector('[data-remove]').addEventListener('click', () => { basket.lines.splice(i, 1); close(); drawBasket(); });
+        el.querySelector('[data-remove]').addEventListener('click', () => { removeLine(i); close(); drawBasket(); });
         el.querySelector('[data-save]').addEventListener('click', () => {
           const f = el.querySelector('[data-f]');
           const qty = Math.max(1, Math.floor(Number(f.qty.value) || 1));
