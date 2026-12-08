@@ -25,7 +25,6 @@ CREATE POLICY tenant_isolation ON store_tax_rules USING (tenant_id = current_ten
 CREATE POLICY store_scope ON store_tax_rules AS RESTRICTIVE
   USING (current_store_ids() IS NULL OR store_id = ANY (current_store_ids()))
   WITH CHECK (current_store_ids() IS NULL OR store_id = ANY (current_store_ids()));
-GRANT SELECT, INSERT, UPDATE, DELETE ON store_tax_rules TO pos_app;
 
 -- The time zone a store's days are counted in.
 CREATE FUNCTION store_tz(uuid) RETURNS text LANGUAGE sql STABLE AS $$
