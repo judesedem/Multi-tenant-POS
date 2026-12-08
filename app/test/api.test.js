@@ -4516,3 +4516,49 @@ test('F12: a till online with offline sales waiting over an hour alerts managers
   assert.equal(r.queued_since, null);
   assert.equal((await adminPool.query('SELECT queue_alerted_at FROM registers WHERE id = $1', [A.register])).rows[0].queue_alerted_at, null);
 });
+
+test('US-802: reports filter by register and download as PDF', async () => {
+  const get = (q) => call(`/reports/sales?group=day${q}`, { token: A.token });
+  const all = await get('');
+  const mine = await get(`&register_id=${A.register}`);
+  const none = await get(`&register_id=${B.register}`);
+  assert.equal(mine.status, 200, JSON.stringify(mine.data));
+  assert.ok(all.data.length >= mine.data.length);
+  assert.deepEqual(none.data, [], 'another register has none of these sales');
+  assert.equal((await call(`/reports/tax?register_id=${B.register}`, { token: A.token })).data.length, 0);
+  for (const path of ['/reports/sales?group=product&format=pdf', '/reports/tax?format=pdf']) {
+    const res = await fetch(`${base}/api${path}`, { headers: { Authorization: `Bearer ${A.token}` } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/pdf');
+    assert.equal(Buffer.from(await res.arrayBuffer()).subarray(0, 5).toString(), '%PDF-');
+  }
+});
+
+test('US-1201: the audit log is searchable by person, action, record, text and date', async () => {
+  const find = async (q, t = A) => (await call(`/audit?${q}`, { token: t.token })).data;
+  const [first] = await find('limit=1');
+  assert.ok(first, 'there is something to find');
+  assert.ok((await find(`actor=${encodeURIComponent(first.actor_name.slice(0, 3))}`)).length);
+  assert.ok((await find(`action=${encodeURIComponent(first.action)}`)).every((r) => r.action.startsWith(first.action)));
+  assert.ok((await find(`q=${encodeURIComponent(first.action)}`)).length);
+  assert.deepEqual(await find('q=%25'), await find('q=%25'));
+  assert.deepEqual(await find('q=no-such-thing-anywhere'), []);
+  assert.deepEqual(await find('actor=_%25_'), [], 'wildcards are taken literally');
+  assert.deepEqual(await find('to=2000-01-01'), []);
+  assert.ok((await find('from=2000-01-01')).length);
+  if (first.entity_id) assert.ok((await find(`entity_id=${first.entity_id}`)).every((r) => r.entity_id === first.entity_id));
+});
+
+test('US-1301: the console finds a business by name or email and shows its last sign-in and sync', async () => {
+  const email = `console-admin-${run}@example.test`;
+  await adminPool.query(`INSERT INTO users (email, password_hash, full_name, is_platform_admin, email_verified_at)
+                         VALUES ($1, $2, 'Console Admin', true, now())`, [email, await bcrypt.hash('admin-pass-1', 4)]);
+  const token = (await call('/auth/login', { method: 'POST', body: { email, password: 'admin-pass-1' } })).data.token;
+  const search = async (q) => (await call(`/platform/tenants?q=${encodeURIComponent(q)}`, { token })).data.tenants;
+  assert.deepEqual((await search(A.email)).map((t) => t.id), [A.id]);
+  assert.deepEqual((await search(B.slug.toUpperCase())).map((t) => t.id), [B.id]);
+  assert.deepEqual(await search('%_nothing'), []);
+  const [a] = await search(A.slug);
+  assert.ok(a.last_login_at, 'last sign-in');
+  assert.ok('last_sync_at' in a && 'queued_sales' in a);
+});

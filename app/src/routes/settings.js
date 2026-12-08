@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import { adminPool, withAdmin } from '../db.js';
 import { requirePermission, revokeSessions } from '../auth.js';
-import { HttpError, audit, badRequest, conflict, notFound, str, tx, uuid, int } from '../http.js';
+import { HttpError, audit, badRequest, conflict, notFound, str, tx, uuid, int, date } from '../http.js';
 import { DISCOUNT_LIMIT_PCT, PERMISSIONS, ROLES, permissionsFor } from '../permissions.js';
 import { backupTenant } from '../regions.js';
 import { changePlan, payInvoice, previewChange, sendRecoveredMail, usage } from '../billing.js';
@@ -554,12 +554,23 @@ router.post('/billing/resume', billing, async (req, res) => {
 
 // ---------------------------------------------------------------- audit log (US-1201)
 
+// US-1201: newest first, narrowed by action, person, record, free text or date (in the business's time zone).
 router.get('/audit', requirePermission('audit.view'), async (req, res) => {
   const limit = int(req.query.limit, { field: 'limit', min: 1, max: 500, required: false }) || 200;
-  const q = req.query.action ? String(req.query.action) : null;
+  const text = (name) => str(req.query[name], { field: name, max: 100 }) || null;
+  // % and _ typed by a person are letters, not wildcards.
+  const like = (v) => v && v.replace(/[\\%_]/g, '\\$&');
+  const params = [like(text('action')), like(text('actor')), text('entity_id'), like(text('q')),
+    date(req.query.from, null), date(req.query.to, null), limit];
   res.json(await tx(req, async (c) => (await c.query(
-    `SELECT * FROM audit_log WHERE ($1::text IS NULL OR action LIKE $1 || '%') ORDER BY created_at DESC, id DESC LIMIT $2`,
-    [q, limit])).rows));
+    `SELECT a.* FROM audit_log a CROSS JOIN (SELECT timezone FROM tenants) t
+      WHERE ($1::text IS NULL OR a.action LIKE $1 || '%')
+        AND ($2::text IS NULL OR a.actor_name ILIKE '%' || $2 || '%')
+        AND ($3::text IS NULL OR a.entity_id = $3)
+        AND ($4::text IS NULL OR concat_ws(' ', a.actor_name, a.action, a.entity, a.entity_id, a.details::text) ILIKE '%' || $4 || '%')
+        AND ($5::date IS NULL OR (a.created_at AT TIME ZONE t.timezone)::date >= $5)
+        AND ($6::date IS NULL OR (a.created_at AT TIME ZONE t.timezone)::date <= $6)
+      ORDER BY a.created_at DESC, a.id DESC LIMIT $7`, params)).rows));
 });
 
 // US-1404: where the business's data lives and its backups (always in that region).

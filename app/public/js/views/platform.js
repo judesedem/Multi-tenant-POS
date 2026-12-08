@@ -12,10 +12,11 @@ export async function render(root) {
       <div class="kpi"><div class="label">On trial</div><div class="value">${totals.trialing}</div></div>
       <div class="kpi"><div class="label">Monthly recurring revenue</div><div class="value">${money(totals.mrr_cents, 'USD')}</div></div>
     </div>
-    <div class="table-wrap"><table>
+    <input type="search" data-q placeholder="Search by name, business ID, domain or email" aria-label="Search businesses" style="max-width:28rem;margin-bottom:.75rem">
+    <div class="table-wrap"><table data-tenants>
       <thead><tr><th>Business</th><th>Owner</th><th>Region</th><th>Plan</th><th>Subscription</th><th class="num">Stores / regs / staff</th>
-        <th class="num">Sales (30d)</th><th>Last sale</th><th>Status</th><th></th></tr></thead>
-      <tbody>${tenants.map((t) => `<tr>
+        <th class="num">Sales (30d)</th><th>Last sale</th><th>Last sign-in</th><th>Last sync</th><th>Status</th><th></th></tr></thead>
+      <tbody>${tenants.map((t) => `<tr data-id="${t.id}">
         <td><b>${esc(t.name)}</b><br><span class="muted small">${esc(t.slug)} · ${esc(t.business_type)} · ${esc(t.currency)} · since ${esc(fmtDate(t.created_at))}</span></td>
         <td class="small">${esc(t.owner_email || '')}</td>
         <td title="${t.last_backup_at ? `Last backup ${new Date(t.last_backup_at).toLocaleString()}` : 'No backup yet'}">${esc(t.region_code)}</td><td>${esc(t.plan_code)}</td>
@@ -24,6 +25,9 @@ export async function render(root) {
         <td class="num">${t.stores} / ${t.registers} / ${t.users}</td>
         <td class="num">${t.sales_30d}</td>
         <td class="small">${t.last_sale_at ? esc(fmtDateTime(t.last_sale_at)) : '<span class="muted">never</span>'}</td>
+        <td class="small">${t.last_login_at ? esc(fmtDateTime(t.last_login_at)) : '<span class="muted">never</span>'}</td>
+        <td class="small">${t.last_sync_at ? esc(fmtDateTime(t.last_sync_at)) : '<span class="muted">never</span>'}
+          ${t.queued_sales ? `<br>${statusBadge(`${t.queued_sales} waiting`, 'warn')}` : ''}</td>
         <td>${t.closed_at ? `${statusBadge('closed', 'danger')}<div class="muted small">deleted ${esc(fmtDate(t.deletion_due_at))}</div>`
           : t.status === 'active' ? statusBadge('active', 'ok') : statusBadge('suspended', 'danger')}</td>
         <td class="nowrap">${t.status === 'active'
@@ -38,7 +42,21 @@ export async function render(root) {
   dunning(root.querySelector('[data-dunning]')).catch(errorToast);
   supportSessions(root.querySelector('[data-support]')).catch(errorToast);
 
-  root.querySelector('tbody').addEventListener('click', async (e) => {
+  // The server decides what matches; the table just hides the rest.
+  let timer;
+  root.querySelector('[data-q]').addEventListener('input', (e) => {
+    clearTimeout(timer);
+    const term = e.target.value.trim();
+    timer = setTimeout(async () => {
+      try {
+        const found = new Set((await api(`/platform/tenants?q=${encodeURIComponent(term)}`)).tenants.map((t) => t.id));
+        if (term !== e.target.value.trim()) return;
+        for (const tr of root.querySelectorAll('[data-tenants] tbody tr')) tr.classList.toggle('hidden', !found.has(tr.dataset.id));
+      } catch (err) { errorToast(err); }
+    }, 250);
+  });
+
+  root.querySelector('[data-tenants] tbody').addEventListener('click', async (e) => {
     const imp = e.target.closest('[data-impersonate]');
     if (imp) { impersonate(imp.dataset.impersonate, imp.dataset.name); return; }
     const s = e.target.closest('[data-suspend]');
