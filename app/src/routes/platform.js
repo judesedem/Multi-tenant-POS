@@ -17,7 +17,9 @@ import { invalidateFlags, resolve } from '../flags.js';
 const router = Router();
 router.use(requirePlatformAdmin);
 
-router.get('/tenants', async (_req, res) => {
+// US-1301: ?q= finds a business by name, business ID, custom domain or any staff email.
+router.get('/tenants', async (req, res) => {
+  const q = str(req.query.q, { field: 'Search', max: 100 }).replace(/[\\%_]/g, '\\$&');
   const { rows } = await adminPool.query(`
     SELECT t.id, t.slug, t.name, t.business_type, t.currency, t.status, t.plan_code, t.subscription_status,
            t.trial_ends_at, t.created_at, t.closed_at, t.deletion_due_at, t.region_code,
@@ -27,9 +29,17 @@ router.get('/tenants', async (_req, res) => {
            (SELECT count(*)::int FROM memberships m WHERE m.tenant_id = t.id AND m.active) AS users,
            (SELECT count(*)::int FROM sales s WHERE s.tenant_id = t.id AND s.sold_at > now() - interval '30 days') AS sales_30d,
            (SELECT max(s.created_at) FROM sales s WHERE s.tenant_id = t.id) AS last_sale_at,
+           (SELECT max(x.created_at) FROM sessions x WHERE x.tenant_id = t.id AND x.method <> 'impersonation') AS last_login_at,
+           (SELECT max(r.last_seen_at) FROM registers r WHERE r.tenant_id = t.id) AS last_sync_at,
+           (SELECT coalesce(sum(r.queued_sales), 0)::int FROM registers r WHERE r.tenant_id = t.id AND r.active) AS queued_sales,
            (SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id
              WHERE m.tenant_id = t.id AND m.role = 'owner' ORDER BY m.created_at LIMIT 1) AS owner_email
-      FROM tenants t ORDER BY t.created_at`);
+      FROM tenants t
+     WHERE $1 = '' OR t.name ILIKE '%' || $1 || '%' OR t.slug ILIKE '%' || $1 || '%'
+        OR EXISTS (SELECT 1 FROM custom_domains d WHERE d.tenant_id = t.id AND d.domain ILIKE '%' || $1 || '%')
+        OR EXISTS (SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id
+                    WHERE m.tenant_id = t.id AND u.email ILIKE '%' || $1 || '%')
+     ORDER BY t.created_at`, [q]);
   const totals = (await adminPool.query(`
     SELECT count(*)::int AS tenants,
            count(*) FILTER (WHERE status = 'active')::int AS active,

@@ -1,24 +1,26 @@
 import { Router } from 'express';
 import { requirePermission } from '../auth.js';
 import { badRequest, date, tx, uuid } from '../http.js';
+import { pdfReport } from '../pdf.js';
 import { settlementReport } from '../settlements.js';
 import { addDays, backtest, forecastDays, staffingGuide, stockCover, WEEKDAYS } from '../forecast.js';
 
 const router = Router();
 router.use(requirePermission('reports.view'));
 
-// Filters shared by all reports: tenant-local date range and optional store.
+// Filters shared by all reports: tenant-local date range, optional store and register.
 function filters(req) {
   const today = new Date().toISOString().slice(0, 10);
   const from = date(req.query.from, new Date(Date.now() - 29 * 86_400_000).toISOString().slice(0, 10));
   const to = date(req.query.to, today);
   if (from > to) throw badRequest('"From" must be on or before "to"');
   const storeId = req.query.store_id ? uuid(req.query.store_id, 'store_id') : null;
-  return { from, to, storeId };
+  const registerId = req.query.register_id ? uuid(req.query.register_id, 'register_id') : null;
+  return { from, to, storeId, registerId };
 }
 
 const LOCAL = '(s.sold_at AT TIME ZONE t.timezone)';
-const RANGE = `${LOCAL}::date BETWEEN $1::date AND $2::date AND ($3::uuid IS NULL OR s.store_id = $3)`;
+const RANGE = `${LOCAL}::date BETWEEN $1::date AND $2::date AND ($3::uuid IS NULL OR s.store_id = $3) AND ($4::uuid IS NULL OR s.register_id = $4)`;
 
 // US-801: today at a glance, plus the last 30 days for context.
 router.get('/dashboard', async (req, res) => {
@@ -107,7 +109,7 @@ const GROUPS = {
 export const SALES_GROUPS = Object.keys(GROUPS);
 
 /** Sales grouped one way over a tenant-local date range (also used by scheduled emails, US-805). */
-export async function salesReport(c, { from, to, storeId = null, group = 'product' }) {
+export async function salesReport(c, { from, to, storeId = null, registerId = null, group = 'product' }) {
   const g = GROUPS[group];
   let sql;
   if (g.lines) {
@@ -138,18 +140,18 @@ export async function salesReport(c, { from, to, storeId = null, group = 'produc
              CROSS JOIN (SELECT timezone FROM tenants) t
             WHERE ${RANGE} GROUP BY ${g.key} ORDER BY ${group === 'day' ? g.key : 'net_cents DESC'}`;
   }
-  return (await c.query(sql, [from, to, storeId])).rows;
+  return (await c.query(sql, [from, to, storeId, registerId])).rows;
 }
 
 router.get('/sales', async (req, res) => {
-  const { from, to, storeId } = filters(req);
+  const f = filters(req);
   const group = GROUPS[req.query.group] ? req.query.group : 'product';
-  const rows = await tx(req, (c) => salesReport(c, { from, to, storeId, group }));
-  send(req, res, rows, `sales-by-${group}-${from}-to-${to}`);
+  const rows = await tx(req, (c) => salesReport(c, { ...f, group }));
+  await send(req, res, rows, `sales-by-${group}-${f.from}-to-${f.to}`, { title: `Sales by ${group}`, ...f });
 });
 
 // US-803: tax collected by rate. Net of refunds, so it matches receipts exactly.
-export async function taxReport(c, { from, to, storeId = null }) {
+export async function taxReport(c, { from, to, storeId = null, registerId = null }) {
   return (await c.query(
     `SELECT coalesce(nullif(l.tax_name, ''), 'No tax') AS label, (l.tax_rate * 100)::numeric(6,2) AS rate_pct,
             l.tax_inclusive AS inclusive,
@@ -158,13 +160,13 @@ export async function taxReport(c, { from, to, storeId = null }) {
             sum(l.total_cents)::int AS gross_cents
        FROM sale_lines l JOIN sales s ON s.id = l.sale_id CROSS JOIN (SELECT timezone FROM tenants) t
       WHERE ${RANGE}
-      GROUP BY 1, 2, 3 ORDER BY 1`, [from, to, storeId])).rows;
+      GROUP BY 1, 2, 3 ORDER BY 1`, [from, to, storeId, registerId])).rows;
 }
 
 router.get('/tax', async (req, res) => {
-  const { from, to, storeId } = filters(req);
-  const rows = await tx(req, (c) => taxReport(c, { from, to, storeId }));
-  send(req, res, rows, `tax-${from}-to-${to}`);
+  const f = filters(req);
+  const rows = await tx(req, (c) => taxReport(c, f));
+  await send(req, res, rows, `tax-${f.from}-to-${f.to}`, { title: 'Tax report', ...f });
 });
 
 export function reportCsv(rows) {
@@ -178,7 +180,31 @@ export function reportCsv(rows) {
   return [cols.join(','), ...rows.map((r) => cols.map((c) => cell(r[c])).join(','))].join('\n');
 }
 
-function send(req, res, rows, name) {
+/** The same rows as the screen and the CSV, laid out as a table with money in whole units. */
+async function sendPdf(req, res, rows, name, { title, from, to }) {
+  const tenant = await tx(req, async (c) => (await c.query('SELECT name, currency FROM tenants')).rows[0]);
+  const keys = rows.length ? Object.keys(rows[0]) : ['label'];
+  const money = (k) => k.endsWith('_cents');
+  const cell = (k, v) => (money(k) ? (Number(v || 0) / 100).toFixed(2) : typeof v === 'boolean' ? (v ? 'yes' : 'no') : String(v ?? ''));
+  const table = rows.map((r) => Object.fromEntries(keys.map((k) => [k, cell(k, r[k])])));
+  if (rows.length > 1) {
+    table.push({ _total: true, ...Object.fromEntries(keys.map((k, i) => [k,
+      i === 0 ? 'Total' : money(k) ? cell(k, rows.reduce((s, r) => s + (Number(r[k]) || 0), 0)) : ''])) });
+  }
+  res.set('Content-Type', 'application/pdf');
+  res.set('Content-Disposition', `attachment; filename="${name}.pdf"`);
+  res.send(pdfReport({
+    title: `${title}: ${tenant.name}`,
+    lines: [`${from} to ${to}`, `Amounts in ${tenant.currency}.`],
+    columns: keys.map((k) => ({ key: k, label: k === 'label' ? 'Name' : k.replace(/_cents$/, '').replace(/_pct$/, ' %').replace(/_/g, ' '),
+      align: k === 'label' ? 'left' : 'right' })),
+    rows: table,
+    footer: `TillCloud - ${tenant.name}`,
+  }));
+}
+
+async function send(req, res, rows, name, pdf) {
+  if (pdf && req.query.format === 'pdf') return sendPdf(req, res, rows, name, pdf);
   if (req.query.format !== 'csv') return res.json(rows);
   const body = reportCsv(rows);
   res.set('Content-Type', 'text/csv; charset=utf-8');

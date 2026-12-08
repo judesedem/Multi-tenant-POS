@@ -486,9 +486,25 @@ export async function render(root) {
         <span class="small muted">${ledger.events} events in an unbroken hash chain${ledger.bad_hash || ledger.broken_links ? ` (broken from event ${ledger.first_bad_seq})` : ''};
           net sales ${money(ledger.ledger_net_cents)} in the ledger and ${money(ledger.sales_net_cents)} in sales${ledger.sales_missing_events ? `; ${ledger.sales_missing_events} sales missing` : ''}.</span></div>` : '';
     el.innerHTML = `${ledgerCard}<p class="muted small">Every price change, refund, void, discount approval, cash movement, staff and settings change. Entries cannot be edited or deleted.</p>
+      <form class="row" data-af style="align-items:flex-end;margin-bottom:.75rem">
+        <label class="field"><span>Search</span><input type="search" name="q" maxlength="100" placeholder="Receipt, amount, name…"></label>
+        <label class="field"><span>Who</span><input name="actor" maxlength="100"></label>
+        <label class="field"><span>Action starts with</span><input name="action" maxlength="100" placeholder="sale."></label>
+        <label class="field"><span>From</span><input type="date" name="from"></label>
+        <label class="field"><span>To</span><input type="date" name="to"></label>
+        <button class="btn">Search</button></form>
       <div class="table-wrap"><table><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Details</th></tr></thead>
-      <tbody>${rows.map((r) => `<tr><td style="white-space:nowrap">${esc(fmtDateTime(r.created_at))}</td><td>${esc(r.actor_name)}</td>
-        <td><code>${esc(r.action)}</code></td><td class="small muted">${esc(describe(r.details))}</td></tr>`).join('')}</tbody></table></div>`;
+      <tbody data-rows></tbody></table></div>`;
+    const draw = (list) => {
+      el.querySelector('[data-rows]').innerHTML = list.length ? list.map((r) => `<tr><td style="white-space:nowrap">${esc(fmtDateTime(r.created_at))}</td><td>${esc(r.actor_name)}</td>
+        <td><code>${esc(r.action)}</code></td><td class="small muted">${esc(describe(r.details))}</td></tr>`).join('') : '<tr><td colspan="4" class="muted">Nothing matches.</td></tr>';
+    };
+    draw(rows);
+    el.querySelector('[data-af]').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const qs = new URLSearchParams([...new FormData(e.target)].filter(([, v]) => v));
+      try { draw(await api(`/audit?limit=300&${qs}`)); } catch (err) { errorToast(err); }
+    });
   }
 
   // ---------------------------------------------------------------- device

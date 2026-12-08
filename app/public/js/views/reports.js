@@ -24,8 +24,11 @@ export async function render(root) {
           <option value="cashier">Sales by cashier</option><option value="store">Sales by store</option>
           <option value="day">Sales by day</option><option value="payment">Payments by method</option>
           <option value="tax">Tax report</option></select></label>
+        <label class="field"><span>Register</span><select name="register"><option value="">All registers</option>
+          ${(state.me.registers || []).map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join('')}</select></label>
         <button class="btn primary" style="align-self:flex-end">Run</button>
         <button class="btn" type="button" data-csv style="align-self:flex-end">Download CSV</button>
+        <button class="btn" type="button" data-pdf style="align-self:flex-end">Download PDF</button>
       </form>
       <div data-report style="margin-top:1rem"></div>
     </div>
@@ -93,7 +96,7 @@ export async function render(root) {
   function reportPath(format = '') {
     const f = new FormData($('[data-f]'));
     const group = f.get('group');
-    const qs = new URLSearchParams({ from: f.get('from'), to: f.get('to'), ...(storeId() ? { store_id: storeId() } : {}), ...(format ? { format } : {}) });
+    const qs = new URLSearchParams({ from: f.get('from'), to: f.get('to'), ...(storeId() ? { store_id: storeId() } : {}), ...(f.get('register') ? { register_id: f.get('register') } : {}), ...(format ? { format } : {}) });
     return group === 'tax' ? `/reports/tax?${qs}` : `/reports/sales?group=${group}&${qs}`;
   }
 
@@ -118,6 +121,10 @@ export async function render(root) {
   $('[data-csv]').addEventListener('click', () => {
     const f = new FormData($('[data-f]'));
     download(reportPath('csv'), `${f.get('group')}-${f.get('from')}-to-${f.get('to')}.csv`).catch(errorToast);
+  });
+  $('[data-pdf]').addEventListener('click', () => {
+    const f = new FormData($('[data-f]'));
+    download(reportPath('pdf'), `${f.get('group')}-${f.get('from')}-to-${f.get('to')}.pdf`).catch(errorToast);
   });
   $('[data-store]')?.addEventListener('change', () => { dash().catch(errorToast); report().catch(errorToast); });
   if ($('[data-schedules]')) schedules($('[data-schedules]')).catch(errorToast);
