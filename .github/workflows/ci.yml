@@ -66,10 +66,12 @@ jobs:
         run: ./build.sh build && ./build.sh up
       - name: Test
         run: ./build.sh test
-      - name: Point-in-time restore drill (US-1203)
-        run: ./build.sh restore-test
+      # Before the restore drill, which copies a base backup and starts a second
+      # database: the load test should not be timed while that disk work settles.
       - name: Checkout load test at 10x peak (TE-05)
         run: ./build.sh loadtest --quick
+      - name: Point-in-time restore drill (US-1203)
+        run: ./build.sh restore-test
       - name: Logs on failure
         if: failure()
         run: docker compose logs app --tail 200

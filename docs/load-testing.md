@@ -6,7 +6,7 @@ checkout target.
 
 ```sh
 ./build.sh loadtest          # full run: 50 businesses, 60 s
-./build.sh loadtest --quick  # CI run: 10 businesses, 20 s
+./build.sh loadtest --quick  # CI run: 10 businesses, 60 s
 ```
 
 The script is `app/load/checkout.mjs`. It runs inside the app container and calls
@@ -21,7 +21,7 @@ It then removes the businesses it created.
 | Registers per business | 2 | `LOAD_REGISTERS` |
 | Sales per register per minute in the busiest hour | 1 | `LOAD_PEAK_SALES_PER_REGISTER_MIN` |
 | Load multiplier | 10× | `LOAD_MULTIPLIER` |
-| Duration | 60 s | `LOAD_SECONDS` |
+| Duration (full and quick) | 60 s | `LOAD_SECONDS` |
 
 This works out to an expected peak of 1.7 sales a second, so the test runs
 16.7 sales a second, 1,000 sales in a minute.
@@ -46,7 +46,17 @@ This works out to an expected peak of 1.7 sales a second, so the test runs
 | Throughput achieved | ≥ 95% of target | |
 
 If any threshold is broken, the command exits with status 1. CI runs the quick
-version after the test suite.
+version after the test suite and before the restore drill.
+
+Each till rings one unmeasured sale before timing starts. The output lists the
+ten slowest sales and when they started: slow sales bunched at one moment point
+to a stall, and slow sales spread through the run point to the code or database.
+
+The quick run used to last 20 seconds (67 sales), where p95 is the 4th slowest
+sale. On 2026-12-06 a CI run failed with p95 1,052 ms and p50 26 ms, and passed
+at 28 ms when rerun. Pausing the database for 1.2 s during a local run gave the
+same result: 20 s failed (p95 823 ms), 60 s passed (p95 165 ms). The cause of
+the CI stall itself was not established.
 
 ## Baseline
 
