@@ -1,6 +1,6 @@
 // Shifts and cash drawer (US-504, US-505, US-506).
 import { api } from '../api.js';
-import { can, currentRegister } from '../state.js';
+import { can, currentRegister, state, tenantKey } from '../state.js';
 import { esc, money, toCents, fmtDateTime, toast, errorToast, withApproval, modal, methodName, statusBadge, confirmDialog } from '../ui.js';
 
 export async function render(root) {
@@ -65,9 +65,21 @@ export async function render(root) {
       e.preventDefault();
       const counted = toCents(e.target.counted.value);
       if (!(counted >= 0)) return toast('Enter the counted cash', 'error');
+      // US-504: the basket being rung up lives on this device.
+      const basket = JSON.parse(localStorage.getItem(tenantKey(`basket.${shift.register_id}`)) || 'null');
+      if (basket?.lines?.length) return toast('There is a sale in progress on the till. Take payment or void it first.', 'error');
       if (!(await confirmDialog('Close shift?', `Counted ${money(counted)} against expected ${money(shift.expected_cash_cents)}.`))) return;
       try {
-        const closed = await api(`/shifts/${shift.id}/close`, { method: 'POST', body: { counted_cash_cents: counted, notes: e.target.notes.value } });
+        const body = { counted_cash_cents: counted, notes: e.target.notes.value };
+        const close = (extra) => api(`/shifts/${shift.id}/close`, { method: 'POST', body: { ...body, ...extra } });
+        let closed;
+        try {
+          closed = await close();
+        } catch (err) {
+          if (!/on hold/.test(err.message)
+            || !(await confirmDialog('Discard held baskets?', err.message, { danger: true, confirmText: 'Discard and close' }))) throw err;
+          closed = await close({ discard_held: true });
+        }
         modal({ title: 'Shift closed', body: summaryCard(closed), foot: '<button class="btn primary" data-close>Done</button>' });
         render(root);
       } catch (err) { errorToast(err); }
@@ -98,7 +110,9 @@ export async function render(root) {
 
 function varianceBadge(v) {
   if (v === 0) return statusBadge('balanced', 'ok');
-  return statusBadge(`${v > 0 ? 'over' : 'short'} ${money(Math.abs(v))}`, Math.abs(v) > 0 ? 'danger' : 'ok');
+  // US-505: only a difference above the business's limit is flagged.
+  const flagged = Math.abs(v) > (state.me.tenant.cash_variance_threshold_cents || 0);
+  return statusBadge(`${v > 0 ? 'over' : 'short'} ${money(Math.abs(v))}`, flagged ? 'danger' : 'ok');
 }
 
 function summaryCard(s) {

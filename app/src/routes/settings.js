@@ -77,7 +77,11 @@ router.put('/tenant', requirePermission('settings.manage'), async (req, res) => 
     // US-104: left alone when not sent, so older clients do not wipe them.
     locale: b.locale === undefined ? null : parseLocale(b.locale),
     logo: b.logo === undefined ? null : parseLogo(b.logo),
+    cash_variance_threshold_cents: b.cash_variance_threshold == null || b.cash_variance_threshold === '' ? null
+      : Math.round(Number(b.cash_variance_threshold) * 100),
   };
+  const threshold = fields.cash_variance_threshold_cents;
+  if (threshold !== null && !(threshold >= 0 && threshold <= 100_000_000)) throw badRequest('The cash difference limit must be a positive amount');
   if (!(fields.offline_card_limit_cents >= 0 && fields.offline_card_limit_cents <= 100_000_000)) {
     throw badRequest('The offline card limit must be a positive amount');
   }
@@ -92,7 +96,8 @@ router.put('/tenant', requirePermission('settings.manage'), async (req, res) => 
     const row = (await client.query(
       `UPDATE tenants SET name=$1, address=$2, phone=$3, receipt_header=$4, receipt_footer=$5, timezone=$6, currency=$7,
               allow_negative_stock=$8, offline_card_limit_cents=$9,
-              locale=coalesce($10, locale), logo=coalesce($11, logo)
+              locale=coalesce($10, locale), logo=coalesce($11, logo),
+              cash_variance_threshold_cents=coalesce($12, cash_variance_threshold_cents)
        RETURNING id, name`, Object.values(fields))).rows[0];
     await audit(client, req, 'settings.updated', 'tenant', row.id, { ...fields, logo: fields.logo === null ? undefined : fields.logo ? 'changed' : 'removed' });
     return row;

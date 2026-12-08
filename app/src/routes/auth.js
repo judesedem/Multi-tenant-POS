@@ -428,7 +428,7 @@ router.get('/me', async (req, res) => {
   }
   const data = await tx(req, async (client) => {
     const tenant = (await client.query(
-      `SELECT t.id, t.slug, t.name, t.business_type, t.currency, t.timezone, t.locale, t.logo, t.address, t.phone, t.receipt_header,
+      `SELECT t.id, t.slug, t.name, t.business_type, t.currency, t.timezone, t.locale, t.logo, t.cash_variance_threshold_cents, t.address, t.phone, t.receipt_header,
               t.receipt_footer, t.allow_negative_stock, t.require_mfa, t.idle_lock_minutes, t.loyalty_enabled, t.loyalty_points_per_unit,
               t.loyalty_point_value_cents, t.loyalty_min_redeem_points, t.loyalty_max_redeem_pct, t.offline_card_limit_cents, t.status, t.plan_code, t.subscription_status, t.trial_ends_at, p.name AS plan_name,
               t.closed_at, t.deletion_due_at, t.region_code, rg.name AS region_name, rg.location AS region_location

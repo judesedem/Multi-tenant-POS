@@ -68,6 +68,8 @@ export async function render(root) {
       <label class="field"><span>Receipt header</span><input type="text" name="receipt_header" value="${esc(t.receipt_header)}"></label>
       <label class="field"><span>Receipt footer</span><input type="text" name="receipt_footer" value="${esc(t.receipt_footer)}"></label>
       <p class="muted small">The currency cannot change after the first sale.</p>
+      <label class="field"><span>Flag a cash drawer difference larger than (${esc(t.currency)})</span>
+        <input type="text" inputmode="decimal" name="cash_variance_threshold" value="${((t.cash_variance_threshold_cents || 0) / 100).toFixed(2)}" style="max-width:10rem"></label>
       <label class="checkbox"><input type="checkbox" name="allow_negative_stock" ${t.allow_negative_stock ? 'checked' : ''}>
         Allow selling items the system shows as out of stock (stock can go below zero)</label>
       <label class="field"><span>Largest card sale to accept while offline (${esc(t.currency)})</span>

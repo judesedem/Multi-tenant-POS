@@ -4724,3 +4724,25 @@ test('email goes through SMTP when a transport is set, but never to .test addres
   }
   assert.deepEqual(sent.map((m) => m.to), ['someone@example.com']);
 });
+
+test('US-504: a shift cannot close over a held basket or a payment in progress', async () => {
+  const opened = await call('/shifts/open', { token: A.token, method: 'POST', body: { register_id: A.register, opening_float_cents: 0 } });
+  assert.ok([201, 409].includes(opened.status));
+  const shift = (await call(`/shifts/current?register_id=${A.register}`, { token: A.token })).data;
+  const held = await call('/sales/held', { token: A.token, method: 'POST', body: {
+    register_id: A.register, label: 'Waiting', payload: { lines: [{ product_id: A.product, qty: 1 }] } } });
+  assert.ok(held.status < 300, JSON.stringify(held.data));
+  const close = (extra = {}) => call(`/shifts/${shift.id}/close`, { token: A.token, method: 'POST', body: { counted_cash_cents: shift.expected_cash_cents, ...extra } });
+  // A mobile money request still waiting on a customer's phone blocks the close.
+  await adminPool.query(`INSERT INTO momo_requests (tenant_id, store_id, register_id, provider, provider_ref, phone, amount_cents, currency)
+    VALUES ($1, $2, $3, 'mock_momo', $4, '0244000000', 100, 'USD')`, [A.id, A.store, A.register, `wait-${run}`]);
+  const paying = await close({ discard_held: true });
+  assert.equal(paying.status, 409);
+  assert.match(paying.data.error, /payment is still in progress/);
+  await adminPool.query("UPDATE momo_requests SET status = 'failed' WHERE register_id = $1 AND status = 'pending'", [A.register]);
+  await adminPool.query("UPDATE card_payment_intents SET status = 'canceled' WHERE register_id = $1 AND status = 'processing'", [A.register]);
+  const refused = await close();
+  assert.equal(refused.status, 409);
+  assert.match(refused.data.error, /on hold/);
+  assert.equal((await close({ discard_held: true })).status, 200);
+});
