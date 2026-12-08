@@ -228,3 +228,22 @@ export async function printReceipt(sale, { openDrawer = false } = {}) {
 export function methodName(m) {
   return { cash: 'Cash', card: 'Card', mobile_money: 'Mobile money', other: 'Other' }[m] || m;
 }
+
+/** US-407: send a recorded sale's receipt, or save it as a PDF. */
+export function receiptSendButtons(sale) {
+  return sale.id && !sale.offline_pending
+    ? '<button class="btn" data-rpdf>PDF</button><button class="btn" data-remail>Email</button><button class="btn" data-rsms>SMS</button>' : '';
+}
+export function wireReceiptSend(el, sale, { api, download }) {
+  el.querySelector('[data-rpdf]')?.addEventListener('click', () => download(`/sales/${sale.id}/receipt.pdf`, `${sale.receipt_no}.pdf`).catch(errorToast));
+  for (const [selector, field, label] of [['[data-remail]', 'email', 'Email address'], ['[data-rsms]', 'phone', 'Phone number']]) {
+    el.querySelector(selector)?.addEventListener('click', async () => {
+      const value = prompt(`${label} to send the receipt to:`, (field === 'email' && sale.customer_email) || '');
+      if (!value) return;
+      try {
+        await api(`/sales/${sale.id}/receipt`, { method: 'POST', body: { [field]: value.trim() } });
+        toast('Receipt sent', 'ok');
+      } catch (err) { errorToast(err); }
+    });
+  }
+}

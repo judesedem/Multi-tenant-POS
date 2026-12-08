@@ -72,8 +72,9 @@ export async function eraseCustomer({ tenantId, customerId, requestId, actorName
     outcome.audit_entries_redacted = await run(
       `UPDATE audit_log SET details = jsonb_build_object('redacted', $3::text)
         WHERE tenant_id = $1 AND ((entity = 'customer' AND entity_id = $2::text)
-           OR ($4 <> '' AND action = 'receipt.emailed' AND lower(details->>'to') = $4))`,
-      [tenantId, customerId, note, cu.email]);
+           OR ($4 <> '' AND action = 'receipt.emailed' AND lower(details->>'to') = $4)
+           OR ($5 <> '' AND action = 'receipt.sms' AND right(regexp_replace(details->>'to', '\\D', '', 'g'), 9) = right($5, 9)))`,
+      [tenantId, customerId, note, cu.email, cu.phone_digits || '']);
     outcome.webhook_payloads_redacted = await run(
       `UPDATE webhook_deliveries SET payload = jsonb_build_object('id', payload->'id', 'type', payload->'type', 'redacted', true)
         WHERE tenant_id = $1 AND payload::text LIKE '%' || $2::text || '%'`, [tenantId, customerId]);

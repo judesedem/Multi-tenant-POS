@@ -144,6 +144,23 @@ router.post('/reset', async (req, res) => {
   res.json({ ok: true });
 });
 
+// US-201: accepting an invitation proves the address and sets the first password.
+router.post('/invite', async (req, res) => {
+  const password = String(req.body?.password || '');
+  if (password.length < 8) throw badRequest('Password must be at least 8 characters');
+  const passwordHash = await bcrypt.hash(password, 10);
+  const email = await withAdmin(async (client) => {
+    const userId = await consumeToken(client, 'invite', req.body?.token);
+    if (!userId) throw new HttpError(400, 'This invitation is invalid or has expired. Ask your manager to send it again.');
+    const user = (await client.query(
+      `UPDATE users SET password_hash = $1, password_changed_at = now(), email_verified_at = coalesce(email_verified_at, now())
+        WHERE id = $2 RETURNING full_name, email`, [passwordHash, userId])).rows[0];
+    await auditForUser(client, userId, user.full_name, 'auth.invite_accepted');
+    return user.email;
+  });
+  res.json({ ok: true, email });
+});
+
 // ---------------------------------------------------------------- email verification (US-101)
 
 async function sendVerification(client, user) {

@@ -28,7 +28,7 @@ import platformRoutes from './routes/platform.js';
 import apiKeyRoutes, { apiKeyAuth, rateLimit } from './routes/apiKeys.js';
 import webhookRoutes from './routes/webhooks.js';
 import { deliverDue } from './webhooks.js';
-import { renewSubscriptions, runDunning } from './billing.js';
+import { renewSubscriptions, runDunning, sendTrialReminders } from './billing.js';
 import { recordMetrics } from './metrics.js';
 import dataRequestRoutes, { dataRequestHousekeeping } from './routes/dataRequests.js';
 import accountRoutes, { purgeClosedAccounts } from './routes/account.js';
@@ -268,7 +268,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   every('webhook delivery', 5_000, deliverDue, { singleton: false });
   // US-1104/1105/1106: renew subscriptions, end cancelled ones, retry failed
   // charges, then bring the daily SaaS metrics up to date.
-  every('billing', 3_600_000, async () => { await renewSubscriptions(); await runDunning(); await recordMetrics(); }, { runNow: true });
+  every('billing', 3_600_000, async () => { await renewSubscriptions(); await runDunning(); await sendTrialReminders(); await recordMetrics(); }, { runNow: true });
   // US-1205: remind admins of personal data requests nearing their deadline.
   every('privacy housekeeping', 3_600_000, dataRequestHousekeeping, { runNow: true });
   // US-106: delete businesses whose 30-day recovery window after closing has passed.

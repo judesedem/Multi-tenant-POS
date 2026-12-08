@@ -7,7 +7,7 @@ import { createApp } from '../src/server.js';
 import { adminPool, withTenant, appPool, closePools, jobPool, runAsJob, isDatabaseBusy } from '../src/db.js';
 import { runJob, every, stopJobs, holder as jobHolder, jobStats } from '../src/jobs.js';
 import { migrate } from '../src/migrate.js';
-import { outbox } from '../src/mailer.js';
+import { outbox, sendMail, setTransport } from '../src/mailer.js';
 import { totp, currentStep, fromBase32 } from '../src/mfa.js';
 import { acquirer, capturePending, captureKey, CAPTURE_LEASE_SECONDS } from '../src/acquirer.js';
 import { provider as momoProvider, reconcilePending } from '../src/momo.js';
@@ -19,7 +19,7 @@ import { ledger, difference, autoPost } from '../src/accounting.js';
 import { shop, signWebhook } from '../src/ecommerce.js';
 import { resolver, acme, runDomainJobs, clearHostCache } from '../src/domains.js';
 import { invalidateFlags } from '../src/flags.js';
-import { addMonth, prorate, renewSubscriptions, runDunning, parseSchedule, gateway } from '../src/billing.js';
+import { addMonth, prorate, renewSubscriptions, runDunning, sendTrialReminders, parseSchedule, gateway } from '../src/billing.js';
 import bcrypt from 'bcryptjs';
 import { computeMetrics, reconciliation } from '../src/metrics.js';
 import { dataRequestHousekeeping } from '../src/routes/dataRequests.js';
@@ -80,6 +80,17 @@ function emailedToken(to, kind) {
   const mail = outbox.findLast((m) => m.to === to && m.text.includes(`#/${kind}/`));
   assert.ok(mail, `a ${kind} email was sent to ${to}`);
   return mail.text.match(new RegExp(`#/${kind}/([a-f0-9]{64})`))[1];
+}
+
+// US-201: accept the emailed invitation and return the password chosen.
+const accepted = new Map();
+async function acceptInvite(email, password = 'joined-pass-1') {
+  if (!accepted.has(email)) {
+    const r = await call('/auth/invite', { method: 'POST', body: { token: emailedToken(email, 'invite'), password } });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    accepted.set(email, password);
+  }
+  return accepted.get(email);
 }
 
 async function signup(t) {
@@ -491,7 +502,7 @@ test('custom roles: owner defines them, changes apply at once, no privilege esca
 
   const added = await api('/staff', 'POST', { full_name: 'Kim Clerk', email: `clerk-c-${run}@example.test`, role_id: role.data.id, pin: '1357' });
   assert.equal(added.status, 201, JSON.stringify(added.data));
-  const clerk = (await call('/auth/login', { method: 'POST', body: { email: `clerk-c-${run}@example.test`, password: added.data.temp_password } })).data.token;
+  const clerk = (await call('/auth/login', { method: 'POST', body: { email: `clerk-c-${run}@example.test`, password: await acceptInvite(added.data.email) } })).data.token;
   const me = await api('/auth/me', 'GET', undefined, clerk);
   assert.equal(me.data.user.role_name, 'Stock clerk');
   assert.deepEqual(me.data.permissions, ['inventory.manage', 'products.manage']);
@@ -515,7 +526,7 @@ test('custom roles: owner defines them, changes apply at once, no privilege esca
 
   // Only owners manage roles; a manager cannot hand out permissions they lack.
   const mgrAdd = await api('/staff', 'POST', { full_name: 'Mo Manager', email: `mgr2-c-${run}@example.test`, role: 'manager' });
-  const mgr = (await call('/auth/login', { method: 'POST', body: { email: `mgr2-c-${run}@example.test`, password: mgrAdd.data.temp_password } })).data.token;
+  const mgr = (await call('/auth/login', { method: 'POST', body: { email: `mgr2-c-${run}@example.test`, password: await acceptInvite(mgrAdd.data.email) } })).data.token;
   assert.equal((await api('/roles', 'POST', { name: 'Mine', permissions: ['pos.sell'] }, mgr)).status, 403);
   const boss = await api('/roles', 'POST', { name: 'Back office', permissions: ['settings.manage', 'reports.view'] });
   const escalate = await api('/staff', 'POST', { full_name: 'Pat', email: `pat-c-${run}@example.test`, role_id: boss.data.id }, mgr);
@@ -617,7 +628,7 @@ test('two-factor sign-in: set up, codes work once, recovery codes, enforcement f
   const owner = ok.data.token;
   assert.equal((await call('/tenant/security', { token: owner, method: 'PUT', body: { require_mfa: true, idle_lock_minutes: 15 } })).status, 200);
   const added = await call('/staff', { token: owner, method: 'POST', body: { full_name: 'Max Manager', email: `manager-c-${run}@example.test`, role: 'manager' } });
-  const mgr = await call('/auth/login', { method: 'POST', body: { email: `manager-c-${run}@example.test`, password: added.data.temp_password } });
+  const mgr = await call('/auth/login', { method: 'POST', body: { email: `manager-c-${run}@example.test`, password: await acceptInvite(added.data.email) } });
   assert.equal(mgr.status, 200);
   const blocked = await call('/products', { token: mgr.data.token });
   assert.equal(blocked.status, 403);
@@ -2599,7 +2610,7 @@ test('head office: every store today against last week; staff limited to their s
   const added = await api('/staff', 'POST', { full_name: 'Wes Manager', email: `mgr-l-${run}@example.test`, role: 'manager', store_ids: [west] });
   assert.equal(added.status, 201, JSON.stringify(added.data));
   assert.deepEqual(added.data.store_ids, [west]);
-  const mgr = (await call('/auth/login', { method: 'POST', body: { email: `mgr-l-${run}@example.test`, password: added.data.temp_password } })).data.token;
+  const mgr = (await call('/auth/login', { method: 'POST', body: { email: `mgr-l-${run}@example.test`, password: await acceptInvite(added.data.email) } })).data.token;
   const me = (await api('/auth/me', 'GET', undefined, mgr)).data;
   assert.deepEqual(me.stores.map((s) => s.id), [west]);
   assert.deepEqual(me.user.store_ids, [west]);
@@ -2679,7 +2690,7 @@ test('franchise catalog: central catalog, store overrides within head office rul
   // A franchisee manager for Uptown only.
   const added = await api('/staff', 'POST', { full_name: 'Uma Manager', email: `mgr-m-${run}@example.test`, role: 'manager', store_ids: [uptown] });
   assert.equal(added.status, 201);
-  const mgr = (await call('/auth/login', { method: 'POST', body: { email: `mgr-m-${run}@example.test`, password: added.data.temp_password } })).data.token;
+  const mgr = (await call('/auth/login', { method: 'POST', body: { email: `mgr-m-${run}@example.test`, password: await acceptInvite(added.data.email) } })).data.token;
   const as = (path, method = 'GET', body) => api(path, method, body, mgr);
 
   // The central catalog is head office's.
@@ -2893,7 +2904,7 @@ test('SSO: OpenID Connect sign-in with signed ID tokens, JIT provisioning, roles
 
   // Enforcement: staff on the domain cannot use a password; the owner can.
   const pw = await api('/staff', 'POST', { full_name: 'Pat Password', email: `pat@${domain}`, role: 'cashier' });
-  const patLogin = () => call('/auth/login', { method: 'POST', body: { email: `pat@${domain}`, password: pw.data.temp_password } });
+  const patLogin = async () => call('/auth/login', { method: 'POST', body: { email: `pat@${domain}`, password: await acceptInvite(pw.data.email) } });
   assert.equal((await patLogin()).status, 200);
   await api('/sso/connection', 'PUT', { ...conn, client_secret: undefined, enforce: true });
   const blocked = await patLogin();
@@ -4636,4 +4647,80 @@ test('US-402: lines removed from a basket are logged', async () => {
   const [entry] = (await call('/audit?action=basket.line_removed', { token: A.token })).data;
   assert.equal(entry.details.qty, 2);
   assert.equal(entry.details.product, 'Widget');
+});
+
+test('US-201: staff are invited by email, set their own password, and the link works once', async () => {
+  const email = `invitee-${run}@example.test`;
+  const added = await call('/staff', { token: A.token, method: 'POST', body: { email, full_name: 'New Person', role: 'cashier' } });
+  assert.equal(added.status, 201, JSON.stringify(added.data));
+  assert.equal(added.data.invited, true);
+  assert.equal(added.data.temp_password, undefined);
+  const listed = async () => (await call('/staff', { token: A.token })).data.find((m) => m.email === email);
+  assert.equal((await listed()).invite_pending, true);
+  const first = emailedToken(email, 'invite');
+  assert.equal((await call(`/staff/${added.data.id}/invite`, { token: A.token, method: 'POST' })).status, 200);
+  const token = emailedToken(email, 'invite');
+  const accept = (t, password = 'my-own-pass-1') => call('/auth/invite', { method: 'POST', body: { token: t, password } });
+  assert.equal((await accept(first)).status, 400, 'a resent invitation replaces the old one');
+  assert.equal((await accept(token, 'short')).status, 400);
+  const days = (await adminPool.query(`SELECT extract(epoch FROM i.expires_at - i.created_at) / 86400 AS d
+    FROM staff_invites i JOIN users u ON u.id = i.user_id WHERE u.email = $1`, [email])).rows[0].d;
+  assert.equal(Math.round(Number(days)), 7);
+  assert.equal((await accept(token)).status, 200);
+  assert.equal((await accept(token)).status, 400, 'once only');
+  assert.equal((await call('/auth/login', { method: 'POST', body: { email, password: 'my-own-pass-1' } })).status, 200);
+  assert.equal((await listed()).invite_pending, false);
+  assert.equal((await call(`/staff/${added.data.id}/invite`, { token: A.token, method: 'POST' })).status, 409);
+});
+
+test('US-407: a receipt can be downloaded as PDF, emailed and texted', async () => {
+  const [sale] = (await call('/sales', { token: A.token })).data;
+  assert.ok(sale, 'there is a sale');
+  const res = await fetch(`${base}/api/sales/${sale.id}/receipt.pdf`, { headers: { Authorization: `Bearer ${A.token}` } });
+  assert.equal(res.status, 200);
+  assert.equal(Buffer.from(await res.arrayBuffer()).subarray(0, 5).toString(), '%PDF-');
+  const send = (body, token = A.token) => call(`/sales/${sale.id}/receipt`, { token, method: 'POST', body });
+  assert.equal((await send({})).status, 400);
+  assert.equal((await send({ email: 'nonsense' })).status, 400);
+  const to = `buyer-${run}@example.test`;
+  assert.equal((await send({ email: to })).status, 200);
+  const mail = outbox.findLast((m) => m.to === to);
+  assert.ok(mail.text.includes('TOTAL'));
+  assert.equal(mail.attachments[0].contentType, 'application/pdf');
+  assert.equal((await send({ phone: '+233 24 400 1234' })).status, 200);
+  assert.ok(smsOutbox.at(-1).text.includes('total'));
+  assert.notEqual((await send({ email: to }, B.token)).status, 200, 'not another business');
+});
+
+test('US-1103: trial reminders go on days 7, 12 and 14, once each', async () => {
+  const at = (day) => adminPool.query(
+    `UPDATE tenants SET subscription_status = 'trialing', status = 'active', trial_ends_at = now() + interval '14 days' - make_interval(days => $2) - interval '1 hour'
+      WHERE id = $1`, [A.id, day - 1]);
+  const before = (await adminPool.query('SELECT status, subscription_status, trial_ends_at FROM tenants WHERE id = $1', [A.id])).rows[0];
+  await adminPool.query("UPDATE tenants SET trial_reminders_sent = '{}' WHERE id = $1", [A.id]);
+  const mails = async () => {
+    const from = outbox.length;
+    await sendTrialReminders();
+    return outbox.slice(from).filter((m) => m.to === A.email && /free trial/.test(m.subject)).length;
+  };
+  try {
+    for (const [day, expected] of [[6, 0], [7, 1], [7, 0], [11, 0], [12, 1], [14, 1], [14, 0]]) {
+      await at(day);
+      assert.equal(await mails(), expected, `day ${day}`);
+    }
+  } finally {
+    await adminPool.query('UPDATE tenants SET subscription_status = $2, trial_ends_at = $3, status = $4 WHERE id = $1', [A.id, before.subscription_status, before.trial_ends_at, before.status]);
+  }
+});
+
+test('email goes through SMTP when a transport is set, but never to .test addresses', async () => {
+  const sent = [];
+  setTransport({ sendMail: async (m) => sent.push(m) });
+  try {
+    await sendMail({ to: 'someone@example.com', subject: 'Hello', text: 'Hi' });
+    await sendMail({ to: 'demo@shop.test', subject: 'Hello', text: 'Hi' });
+  } finally {
+    setTransport(null);
+  }
+  assert.deepEqual(sent.map((m) => m.to), ['someone@example.com']);
 });

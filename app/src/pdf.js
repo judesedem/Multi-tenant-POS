@@ -2,8 +2,7 @@
 // text and a table, paged on A4 landscape, in the built-in Helvetica and
 // Courier fonts. No dependency; text outside Latin-1 is replaced with '?'.
 
-const W = 842;
-const H = 595;
+const A4 = [595, 842];
 const MARGIN = 40;
 
 const latin1 = (s) => String(s ?? '').replace(/[–—]/g, '-').replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
@@ -14,7 +13,8 @@ const esc = (s) => latin1(s).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replac
  * doc: { title, lines: [string], columns: [{ key, label, align }], rows: [{}], footer }
  * Returns a Buffer holding the PDF.
  */
-export function pdfReport({ title, lines = [], columns = [], rows = [], footer = '' }) {
+export function pdfReport({ title, lines = [], columns = [], rows = [], footer = '', portrait = false }) {
+  const [W, H] = portrait ? A4 : [A4[1], A4[0]];
   // Monospaced table: each column as wide as its longest cell, shrunk to fit.
   const cells = rows.map((r) => columns.map((c) => latin1(r[c.key] ?? '')));
   let widths = columns.map((c, i) => Math.max(latin1(c.label).length, ...cells.map((r) => r[i].length), 1));

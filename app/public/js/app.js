@@ -12,6 +12,7 @@ const ROUTES = {
   // Opened from an email, possibly in a browser that is already signed in.
   reset: { load: () => import('./views/reset.js'), public: true, anyone: true },
   verify: { load: () => import('./views/verify.js'), public: true, anyone: true },
+  invite: { load: () => import('./views/invite.js'), public: true, anyone: true },
   pos: { load: () => import('./views/pos.js'), label: 'Sell', perm: 'pos.sell', full: true },
   sales: { load: () => import('./views/sales.js'), label: 'Sales', perm: 'sales.view' },
   // US-409: table service, only shown when a store has tables.

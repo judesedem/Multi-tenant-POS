@@ -2,6 +2,9 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import { adminPool, withAdmin } from '../db.js';
+import { issueToken } from '../emailTokens.js';
+import { sendMail } from '../mailer.js';
+import { config } from '../config.js';
 import { requirePermission, revokeSessions } from '../auth.js';
 import { HttpError, audit, badRequest, conflict, notFound, str, tx, uuid, int, date } from '../http.js';
 import { DISCOUNT_LIMIT_PCT, PERMISSIONS, ROLES, permissionsFor } from '../permissions.js';
@@ -292,7 +295,8 @@ async function storeAccess(client, req, value, role) {
 router.get('/staff', requirePermission('staff.manage'), async (req, res) => {
   const rows = await tx(req, async (c) => (await c.query(
     `SELECT m.id, m.role, m.role_id, coalesce(r.name, m.role) AS role_name, m.active, (m.pin_hash IS NOT NULL) AS has_pin,
-            m.store_ids, m.created_at, u.full_name, u.email, (u.totp_enabled_at IS NOT NULL) AS mfa_enabled
+            m.store_ids, m.created_at, u.full_name, u.email, (u.totp_enabled_at IS NOT NULL) AS mfa_enabled,
+            (u.email_verified_at IS NULL) AS invite_pending
        FROM memberships m JOIN users u ON u.id = m.user_id LEFT JOIN roles r ON r.id = m.role_id
       ORDER BY m.active DESC, u.full_name`)).rows);
   // Sessions are kept away from the app role, so they are counted here.
@@ -376,14 +380,13 @@ router.post('/staff', requirePermission('staff.manage'), async (req, res) => {
   await tx(req, (client) => resolveRole(client, req, req.body));
 
   // Users are global, so the user row is written with the privileged pool; the
-  // membership is then written under the tenant's RLS context.
-  let tempPassword = null;
+  // membership is then written under the tenant's RLS context. A new person has
+  // no password anyone knows until they accept the invitation.
   const userId = await withAdmin(async (client) => {
     const existing = (await client.query('SELECT id FROM users WHERE email = $1', [email])).rows[0];
     if (existing) return existing.id;
-    tempPassword = crypto.randomBytes(6).toString('base64url');
-    return (await client.query('INSERT INTO users (email, password_hash, full_name) VALUES ($1, $2, $3) RETURNING id',
-      [email, await bcrypt.hash(tempPassword, 10), fullName])).rows[0].id;
+    return (await client.query('INSERT INTO users (email, password_hash, full_name, email_verified_at) VALUES ($1, $2, $3, NULL) RETURNING id',
+      [email, await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10), fullName])).rows[0].id;
   });
 
   const member = await tx(req, async (client) => {
@@ -401,7 +404,51 @@ router.post('/staff', requirePermission('staff.manage'), async (req, res) => {
     await audit(client, req, 'staff.added', 'membership', row.id, { email, role: target.name });
     return row;
   });
-  res.status(201).json({ ...member, email, temp_password: tempPassword });
+  const invited = await sendInvite(req, userId);
+  res.status(201).json({ ...member, email, invited });
+});
+
+// US-201: the invitation, or a note to someone who already has a password.
+const INVITE_DAYS = 7;
+async function sendInvite(req, userId) {
+  const { user, business, token } = await withAdmin(async (client) => {
+    const u = (await client.query('SELECT email, full_name, email_verified_at FROM users WHERE id = $1', [userId])).rows[0];
+    const b = (await client.query('SELECT name FROM tenants WHERE id = $1', [req.auth.tenantId])).rows[0].name;
+    return { user: u, business: b, token: u.email_verified_at ? null : await issueToken(client, 'invite', userId, INVITE_DAYS * 24 * 60) };
+  });
+  try {
+    await sendMail(token ? {
+      to: user.email,
+      subject: `You are invited to ${business} on TillCloud`,
+      text: `Hi ${user.full_name},\n\n${req.auth.name} added you to ${business}. Open this link within ${INVITE_DAYS} days to choose your password:\n\n`
+        + `${config.appUrl}/#/invite/${token}\n\nIf you were not expecting this, ignore it.`,
+    } : {
+      to: user.email,
+      subject: `You now have access to ${business} on TillCloud`,
+      text: `Hi ${user.full_name},\n\n${req.auth.name} added you to ${business}. Sign in with your usual password at ${config.appUrl}.`,
+    });
+  } catch (err) {
+    // The person is on the staff list; the invitation can be sent again.
+    console.error('[invite] could not send', err.message);
+    return null;
+  }
+  return Boolean(token);
+}
+
+router.post('/staff/:id/invite', requirePermission('staff.manage'), async (req, res) => {
+  const id = uuid(req.params.id);
+  const member = await tx(req, async (c) => {
+    const m = (await c.query(
+      `SELECT m.id, m.user_id, m.role, m.role_id, u.email_verified_at FROM memberships m JOIN users u ON u.id = m.user_id
+        WHERE m.id = $1 AND m.active`, [id])).rows[0];
+    if (!m) throw notFound('Staff member not found');
+    checkWithinOwnPermissions(req, await currentPermissions(c, m), 'invite someone who has');
+    if (m.email_verified_at) throw conflict('They have already accepted');
+    await audit(c, req, 'staff.invite_resent', 'membership', id);
+    return m;
+  });
+  if (await sendInvite(req, member.user_id) === null) throw new HttpError(502, 'The email could not be sent. Try again.');
+  res.json({ ok: true });
 });
 
 router.put('/staff/:id', requirePermission('staff.manage'), async (req, res) => {

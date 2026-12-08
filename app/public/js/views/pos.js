@@ -2,13 +2,13 @@
 // hold & recall, void, split tenders, receipts, and offline selling.
 import { hardware } from '../hardware.js';
 import { computeBasket, settlePayments, rewardBase, maxRedeemablePoints, pointsEarned, resolvePrice, applyModifiers } from '/shared/calc.js';
-import { api, newKey, enqueueSale, recordRemoval } from '../api.js';
+import { api, newKey, enqueueSale, recordRemoval, download } from '../api.js';
 import { queueAfterOnlineFailure } from '/shared/outbox.js';
 import { getSnapshot, setSnapshot } from '../localStore.js';
 import { pickModifiers } from '../modifierPicker.js';
 import { state, can, currentRegister, setRegister, tenantKey, storeName } from '../state.js';
 import {
-  esc, money, toCents, fromCents, modal, toast, errorToast, withApproval, receiptHtml, printReceipt,
+  esc, money, toCents, fromCents, modal, toast, errorToast, withApproval, receiptHtml, printReceipt, receiptSendButtons, wireReceiptSend,
   methodName, confirmDialog,
 } from '../ui.js';
 
@@ -892,8 +892,11 @@ export async function render(root) {
     modal({
       title: change ? `Change due: ${money(change)}` : 'Sale complete',
       body: receiptHtml(sale),
-      foot: `<button class="btn" data-print>Print receipt</button><button class="btn primary lg" data-close>${sale.split_remaining ? 'Next person' : 'New sale'}</button>`,
-      onOpen: (el) => el.querySelector('[data-print]').addEventListener('click', () => printReceipt(sale)),
+      foot: `<button class="btn" data-print>Print receipt</button>${receiptSendButtons(sale)}<button class="btn primary lg" data-close>${sale.split_remaining ? 'Next person' : 'New sale'}</button>`,
+      onOpen: (el) => {
+        el.querySelector('[data-print]').addEventListener('click', () => printReceipt(sale));
+        wireReceiptSend(el, sale, { api, download });
+      },
     }).done.then(() => {
       // Split by item: go straight on to the next person's items.
       if (sale.split_remaining && basket.lines.length) splitByItem();
