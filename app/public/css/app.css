@@ -144,7 +144,8 @@ tr.clickable:hover td { background: #f8fafb; }
 .pos-catalog { display: flex; flex-direction: column; min-height: 0; padding: 1rem; gap: .75rem; }
 .pos-search { display: flex; gap: .5rem; }
 .pos-search input { min-height: 48px; font-size: 1.05rem; }
-.chips { display: flex; gap: .4rem; overflow-x: auto; padding-bottom: .2rem; }
+/* flex: none, or a long product list squashes the row and cuts the pills in half. */
+.chips { display: flex; flex: none; gap: .4rem; overflow-x: auto; padding-bottom: .2rem; }
 .chip { border: 1px solid var(--line); background: var(--surface); border-radius: 99px; padding: .4rem .85rem; cursor: pointer; white-space: nowrap; font-weight: 500; }
 .chip.active { background: var(--ink); color: #fff; border-color: var(--ink); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: .6rem; overflow-y: auto; align-content: start; padding: 2px; }
